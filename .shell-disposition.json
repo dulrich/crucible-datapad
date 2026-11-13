@@ -1,0 +1,9 @@
+{
+  "exclude": [
+    {"path":"references/spikes/","reason":"frozen device-only reference spikes (busybox ash, run from /mnt/us/documents); the mode guard matches the tracked repo path and needs realpath, so it would refuse them on the Kindle; never executed by any gate. Disposition if ever revived: sh, exec."}
+  ],
+  "entries": [
+    {"path":"scripts/deploy.sh","disposition":"sh","modes":["exec"]},
+    {"path":"scripts/gates.sh","disposition":"sh","modes":["exec"]}
+  ]
+}
