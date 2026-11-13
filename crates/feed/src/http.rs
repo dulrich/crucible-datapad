@@ -74,7 +74,7 @@ fn post_id(path: &str) -> Option<&str> {
 }
 
 fn error(status: u16, msg: &str) -> Response {
-    resp(status, &format!("{{\"error\":\"{msg}\"}}"))
+    resp(status, &serde_json::json!({ "error": msg }).to_string())
 }
 
 fn reason(status: u16) -> &'static str {
