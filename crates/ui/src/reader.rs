@@ -10,9 +10,14 @@ const M: i32 = 40;
 const BODY_TOP: i32 = 170;
 /// Body bottom sits this far above the frame bottom (1340 in portrait).
 const BODY_FOOT: i32 = 108;
-/// Index row pitch: portrait 166 (7 rows); landscape 158 so five rows fit above the footer.
+/// Index row pitch for a two-line title: portrait 166; landscape 158 (five fit above the footer).
+/// A one-line title row is one title line (42 px) shorter, so short titles pack more rows a page.
 const ROW_H: i32 = 166;
 const ROW_H_LANDSCAPE: i32 = 158;
+const TITLE_LINE: i32 = 42;
+/// Title wrap width: the busy row's inset measure, so a row's height never changes when it
+/// turns busy.
+const TITLE_W: i32 = MEASURE - 32;
 /// Text measure: the portrait content width, kept in landscape so lines stay readable.
 const MEASURE: i32 = 1072 - 2 * M;
 
@@ -51,12 +56,19 @@ impl Geo {
     }
 }
 
-fn rows_per_page(g: Geo) -> usize {
-    ((g.body_bottom() - BODY_TOP) / g.row_h()) as usize
-}
-
-fn pages_for(n: usize, per: usize) -> usize {
-    n.div_ceil(per).max(1)
+/// Pack rows of the given heights into pages: the start index of each page (at least one page).
+fn row_pages(g: Geo, heights: &[i32]) -> Vec<usize> {
+    let avail = g.body_bottom() - BODY_TOP;
+    let mut starts = vec![0];
+    let mut used = 0;
+    for (i, h) in heights.iter().enumerate() {
+        if used + h > avail && used > 0 {
+            starts.push(i);
+            used = 0;
+        }
+        used += h;
+    }
+    starts
 }
 
 /// Mark-read button: sits left of the exit corner on every item page.
@@ -164,9 +176,19 @@ pub fn reading_index(
         .iter()
         .filter(|e| !read.contains(&e.id))
         .collect();
-    let per = rows_per_page(g);
-    let count = pages_for(entries.len(), per);
+    // Titles wrap once: their line count (1 or 2 shown) sets each row's height and the paging.
+    let titles: Vec<Vec<String>> = entries
+        .iter()
+        .map(|e| fonts.wrap(Weight::Bold, &e.title, 34.0, TITLE_W))
+        .collect();
+    let heights: Vec<i32> = titles
+        .iter()
+        .map(|l| g.row_h() - TITLE_LINE * (2 - l.len().clamp(1, 2) as i32))
+        .collect();
+    let starts = row_pages(g, &heights);
+    let count = starts.len();
     let page = page.min(count - 1);
+    let end = starts.get(page + 1).copied().unwrap_or(entries.len());
     let header = feed.note().map_or("Reading queue".to_string(), |n| {
         format!("Reading queue · {n}")
     });
@@ -184,24 +206,21 @@ pub fn reading_index(
     } else if entries.is_empty() {
         fonts.draw(&mut s, Weight::Medium, "queue empty", 36.0, g.tx, 600, 0x50);
     }
-    for (k, e) in entries.iter().skip(page * per).take(per).enumerate() {
-        let y = BODY_TOP + k as i32 * g.row_h();
+    let mut y = BODY_TOP;
+    for k in starts[page]..end {
+        let (e, lines, row_h) = (entries[k], &titles[k], heights[k]);
         let busy = pending == Some(e.id.as_str());
         // A busy row is filled black and its text inset 16 px, so it stays inside the measure.
         let (inset, ink, sub) = if busy { (16, 255, 0xD0) } else { (0, 0, 0x50) };
         if busy {
-            s.fill_rect(
-                Rect::new(g.tx, y + 2, MEASURE as u32, g.row_h() as u32 - 6),
-                0,
-            );
+            s.fill_rect(Rect::new(g.tx, y + 2, MEASURE as u32, row_h as u32 - 6), 0);
         } else {
             s.fill_rect(Rect::new(g.tx, y, (MEASURE) as u32, 2), 0xB0);
         }
         let (tx, tw) = (g.tx + inset, MEASURE - 2 * inset);
-        let lines = fonts.wrap(Weight::Bold, &e.title, 34.0, tw);
         for (i, l) in lines.iter().take(2).enumerate() {
             let l = if i == 1 && lines.len() > 2 {
-                fonts.ellipsize(Weight::Bold, &format!("{l} …"), 34.0, tw)
+                fonts.ellipsize(Weight::Bold, &format!("{l} …"), 34.0, TITLE_W)
             } else {
                 l.clone()
             };
@@ -232,9 +251,10 @@ pub fn reading_index(
             );
         }
         rows.push((
-            Rect::new(0, y, g.w as u32, g.row_h() as u32),
+            Rect::new(0, y, g.w as u32, row_h as u32),
             Target::ReadingRow(e.id.clone()),
         ));
+        y += row_h;
     }
     rows.append(&mut targets);
     (

@@ -621,3 +621,46 @@ fn pending_row_is_drawn_busy_only_for_that_row() {
         }
     }
 }
+
+#[test]
+fn index_short_titles_pack_tighter_rows() {
+    let f = Fonts::embedded();
+    // Every other title fits one line: those rows drop the empty second title line (124 vs 166 px).
+    let mut idx = common::entries(12);
+    for e in idx.items.iter_mut().step_by(2) {
+        e.title = "Short".into();
+    }
+    let feed = Feed::Fresh(feeds::cache::Cached {
+        value: idx,
+        fetched_at: 0,
+        age_secs: 5,
+    });
+    let (fr, pages) = reading_index(&f, &feed, 0, P, &none(), None);
+    let rows: Vec<_> = fr
+        .targets
+        .iter()
+        .filter(|(_, t)| matches!(t, Target::ReadingRow(_)))
+        .map(|(r, _)| *r)
+        .collect();
+    // 1170 px body: four 124 + four 166 rows = 1160 fit, versus 7 fixed rows before.
+    assert_eq!(rows.len(), 8);
+    assert_eq!(pages, 2);
+    for (i, r) in rows.iter().enumerate() {
+        assert_eq!(r.h, if i % 2 == 0 { 124 } else { 166 }, "row {i}");
+        if i > 0 {
+            assert_eq!(
+                r.y,
+                rows[i - 1].y + rows[i - 1].h as i32,
+                "rows are contiguous"
+            );
+        }
+    }
+    // Page 2 holds the remaining four.
+    let (fr2, _) = reading_index(&f, &feed, 1, P, &none(), None);
+    let n = fr2
+        .targets
+        .iter()
+        .filter(|(_, t)| matches!(t, Target::ReadingRow(_)))
+        .count();
+    assert_eq!(n, 4);
+}

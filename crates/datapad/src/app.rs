@@ -1087,6 +1087,9 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
     let mut last_tick: Option<Instant> = None;
     let mut input_alive = true;
     let mut held: Option<Held> = None;
+    // A page turn redraw blocks the loop; page input touched down before it finished is stale
+    // (hammering the zone) and dropped rather than queued into more turns.
+    let mut turn_quiet: Option<Instant> = None;
     loop {
         if STOP.load(Ordering::SeqCst) {
             logf!("signal received, exiting");
@@ -1199,7 +1202,8 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
             Some(g) if away => logf!("away: ignoring {g:?}"),
             Some(Gesture::Down(x, y)) => {
                 down_at = Some(ev_at);
-                if let Some(f) = s.frame.as_mut() {
+                let stale = turn_quiet.is_some_and(|q| ev_at < q);
+                if let Some(f) = s.frame.as_mut().filter(|_| !stale) {
                     if let Some(r) = target_rect(f, x, y) {
                         invert_outline(&mut f.surface, r, HIGHLIGHT_PX);
                         disp.flash(&f.surface, r, wf.highlight);
@@ -1221,6 +1225,7 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                 };
                 let nav = (wf.nav, UpdateMode::Full);
                 let mut draw = None;
+                let mut turned = false;
                 // Any tap abandons a pending uncached open (a row tap below may set a new one).
                 let abandoned = s.pending.take();
                 match &target {
@@ -1283,12 +1288,16 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                         }
                     }
                     Some(t) => {
-                        if let (Some(v), Some(first)) =
+                        if coalesce::turn_of(t).is_some() && turn_quiet.is_some_and(|q| t_down < q)
+                        {
+                            logf!("page turn: dropped (touched during redraw)");
+                        } else if let (Some(v), Some(first)) =
                             (navigate(&s.view, t, s.pages), coalesce::turn_of(t))
                         {
                             // Fold the already-queued page turns, then render once.
                             let p0 = page_of(&s.view);
                             let frame = &s.frame;
+                            let stale = |at: Instant| turn_quiet.is_some_and(|q| at < q);
                             let dr = coalesce::drain(
                                 first,
                                 || rx.try_recv().ok(),
@@ -1299,11 +1308,20 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                                             let hit =
                                                 frame.as_ref().and_then(|f| ui::hit_test(f, x, y));
                                             match hit.as_ref().and_then(coalesce::turn_of) {
-                                                Some(n) => coalesce::Step::Turn(n),
+                                                Some(n) => {
+                                                    if stale(at) {
+                                                        coalesce::Step::Skip
+                                                    } else {
+                                                        coalesce::Step::Turn(n)
+                                                    }
+                                                }
                                                 None => {
                                                     coalesce::Step::Barrier(Held::Gesture(g, at))
                                                 }
                                             }
+                                        }
+                                        Some(Gesture::Swipe(_)) if stale(at) => {
+                                            coalesce::Step::Skip
                                         }
                                         Some(Gesture::Swipe(Dir::Left)) => coalesce::Step::Turn(1),
                                         Some(Gesture::Swipe(Dir::Right)) => {
@@ -1324,6 +1342,7 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                             }
                             if p != p0 {
                                 s.view = with_page(v, p);
+                                turned = true;
                                 draw = Some(if turns.turn() {
                                     nav
                                 } else {
@@ -1347,6 +1366,9 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                     rendered = Some(Instant::now());
                     if let Some(f) = &s.frame {
                         timing = disp.whole(f, w, mode);
+                    }
+                    if turned {
+                        turn_quiet = Some(Instant::now());
                     }
                     sched.drawn_full();
                     highlighted = None;
