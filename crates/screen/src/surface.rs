@@ -16,6 +16,19 @@ impl Rect {
         Rect { x, y, w, h }
     }
 
+    /// Whether the point lies inside (right and bottom edges exclusive).
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w as i32 && y < self.y + self.h as i32
+    }
+
+    /// Whether the two rects share at least one pixel.
+    pub fn intersects(&self, o: &Rect) -> bool {
+        self.x < o.x + o.w as i32
+            && o.x < self.x + self.w as i32
+            && self.y < o.y + o.h as i32
+            && o.y < self.y + self.h as i32
+    }
+
     /// Intersect with `[0,width) x [0,height)`; `None` if empty. Returns (x, y, w, h).
     pub fn clip(self, width: u32, height: u32) -> Option<(usize, usize, usize, usize)> {
         let x0 = (self.x as i64).max(0);
@@ -167,6 +180,16 @@ mod tests {
 
     fn blend(bg: u8, a: u8, g: u8) -> u8 {
         ((bg as u32 * (255 - a as u32) + g as u32 * a as u32 + 127) / 255) as u8
+    }
+
+    #[test]
+    fn rect_contains_and_intersects() {
+        let r = Rect::new(10, 20, 5, 4);
+        assert!(r.contains(10, 20) && r.contains(14, 23));
+        assert!(!r.contains(15, 20) && !r.contains(10, 24) && !r.contains(9, 20));
+        assert!(r.intersects(&Rect::new(14, 23, 9, 9)));
+        assert!(!r.intersects(&Rect::new(15, 20, 3, 3)), "edge-adjacent");
+        assert!(!r.intersects(&Rect::new(10, 24, 3, 3)));
     }
 
     #[test]

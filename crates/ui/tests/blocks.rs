@@ -1,7 +1,7 @@
 mod common;
 
 use feeds::models::{Block, BlockKind};
-use ui::{parse_pgm, reading_item, reading_item_with, Fonts, Gray, Orientation};
+use ui::{parse_pgm, reading_item, Fonts, Gray, ItemLayout, Orientation};
 
 const P: Orientation = Orientation::Portrait;
 
@@ -59,9 +59,17 @@ fn image_never_splits_across_pages() {
         for _ in 0..n {
             it.blocks.insert(0, para.clone());
         }
-        let (_, pages) = reading_item_with(&f, &it, 0, P, false, &look);
+        let pages = ItemLayout::new(&f, &it, P, &look)
+            .page_frame(&f, 0, false)
+            .pages;
         let per_page: Vec<usize> = (0..pages)
-            .map(|p| solid_rows(&reading_item_with(&f, &it, p, P, false, &look).0, 0x77, 600))
+            .map(|p| {
+                solid_rows(
+                    &ItemLayout::new(&f, &it, P, &look).page_frame(&f, p, false),
+                    0x77,
+                    600,
+                )
+            })
             .collect();
         assert!(
             per_page.iter().all(|&r| r == 0 || r == 300),
@@ -81,7 +89,7 @@ fn image_never_splits_across_pages() {
 fn mismatched_or_missing_buffer_draws_placeholder() {
     let f = Fonts::embedded();
     let it = common::image_item(Some("item-0/img/0.pgm"), 600, 300, "alt text");
-    let want = reading_item(&f, &it, 0, P).0.surface.data().to_vec();
+    let want = reading_item(&f, &it, 0, P).surface.data().to_vec();
     let small = [0x77u8; 10 * 10];
     let wrong = |_: &str| {
         Some(Gray {
@@ -90,7 +98,7 @@ fn mismatched_or_missing_buffer_draws_placeholder() {
             data: &small[..],
         })
     };
-    let a = reading_item_with(&f, &it, 0, P, false, &wrong).0;
+    let a = ItemLayout::new(&f, &it, P, &wrong).page_frame(&f, 0, false);
     assert_eq!(a.surface.data(), &want[..], "wrong size == no buffer");
     let short = [0x77u8; 10];
     let trunc = |_: &str| {
@@ -100,7 +108,7 @@ fn mismatched_or_missing_buffer_draws_placeholder() {
             data: &short[..],
         })
     };
-    let b = reading_item_with(&f, &it, 0, P, false, &trunc).0;
+    let b = ItemLayout::new(&f, &it, P, &trunc).page_frame(&f, 0, false);
     assert_eq!(b.surface.data(), &want[..], "short data == no buffer");
     // src null never consults the lookup.
     let null = common::image_item(None, 600, 300, "alt text");
@@ -112,7 +120,7 @@ fn mismatched_or_missing_buffer_draws_placeholder() {
             data: &ok[..],
         })
     };
-    let c = reading_item_with(&f, &null, 0, P, false, &look).0;
+    let c = ItemLayout::new(&f, &null, P, &look).page_frame(&f, 0, false);
     assert_eq!(solid_rows(&c, 0x77, 600), 0);
 }
 
@@ -128,7 +136,8 @@ fn oversized_image_and_deep_levels_do_not_panic() {
         })
     };
     let it = common::image_item(Some("item-0/img/0.pgm"), 900, 1500, "tall");
-    let (fr, pages) = reading_item_with(&f, &it, 1, P, false, &look);
+    let fr = ItemLayout::new(&f, &it, P, &look).page_frame(&f, 1, false);
+    let pages = fr.pages;
     assert!(pages >= 2);
     assert!(solid_rows(&fr, 0x77, 600) <= 1170, "clipped to the body");
     let mut deep = common::nested_list_item();
@@ -139,4 +148,20 @@ fn oversized_image_and_deep_levels_do_not_panic() {
         ..Block::default()
     });
     let _ = reading_item(&f, &deep, 0, P);
+}
+
+#[test]
+fn cached_layout_pages_equal_fresh_renders_both_orientations() {
+    let f = Fonts::embedded();
+    let it = common::item("long", 30);
+    for o in [Orientation::Portrait, Orientation::Landscape] {
+        let layout = ItemLayout::new(&f, &it, o, &|_| None);
+        let pages = layout.page_count();
+        assert!(pages > 1, "{o:?} multi-page");
+        for p in 0..pages + 1 {
+            let (a, b) = (layout.page_frame(&f, p, false), reading_item(&f, &it, p, o));
+            assert_eq!(a.surface.data(), b.surface.data(), "{o:?} page {p}");
+            assert_eq!((a.pages, a.targets), (pages, b.targets), "{o:?} page {p}");
+        }
+    }
 }

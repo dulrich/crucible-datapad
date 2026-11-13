@@ -17,7 +17,7 @@ pub use dashboard::{busy_rects, dashboard, DashboardInput, DeviceStatus};
 pub use feeds::models::{
     Daily, Forecast, Host, RateLimits, ReadingEntry, ReadingIndex, ReadingItem, Status,
 };
-pub use reader::{parse_pgm, reading_index, reading_item, reading_item_with, Gray};
+pub use reader::{parse_pgm, reading_index, reading_item, Gray, ItemLayout};
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
 
 pub const WIDTH: u32 = 1072;
@@ -65,6 +65,8 @@ pub struct Frame {
     /// Rects that change per minute (clock, status line).
     pub dynamic: Vec<Rect>,
     pub targets: Vec<(Rect, Target)>,
+    /// Page count of a paged view (reader, index); 1 for every other frame.
+    pub pages: usize,
 }
 
 /// State of one feed as the UI sees it.
@@ -116,20 +118,23 @@ pub fn exit_rect(width: u32) -> Rect {
     Rect::new(width as i32 - EXIT_SIZE as i32, 0, EXIT_SIZE, EXIT_SIZE)
 }
 
-pub(crate) fn contains(r: Rect, x: i32, y: i32) -> bool {
-    x >= r.x && y >= r.y && x < r.x + r.w as i32 && y < r.y + r.h as i32
-}
-
-/// First matching target; `Exit` (the fixed top-right corner) is checked before the frame's own targets.
-pub fn hit_test(frame: &Frame, x: i32, y: i32) -> Option<Target> {
-    if contains(exit_rect(frame.surface.width()), x, y) {
-        return Some(Target::Exit);
+/// The one hit lookup: the target and rect under a logical point. `Exit` (the fixed top-right
+/// corner) is checked before the frame's own targets; the first matching target wins.
+pub fn hit(frame: &Frame, x: i32, y: i32) -> Option<(Target, Rect)> {
+    let exit = exit_rect(frame.surface.width());
+    if exit.contains(x, y) {
+        return Some((Target::Exit, exit));
     }
     frame
         .targets
         .iter()
-        .find(|(r, _)| contains(*r, x, y))
-        .map(|(_, t)| t.clone())
+        .find(|(r, _)| r.contains(x, y))
+        .map(|(r, t)| (t.clone(), *r))
+}
+
+/// First matching target (see [`hit`]).
+pub fn hit_test(frame: &Frame, x: i32, y: i32) -> Option<Target> {
+    hit(frame, x, y).map(|(t, _)| t)
 }
 
 // ---- shared drawing helpers ----

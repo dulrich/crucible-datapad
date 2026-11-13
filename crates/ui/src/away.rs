@@ -38,5 +38,6 @@ pub fn away(fonts: &Fonts, orientation: Orientation, left_at: &str) -> Frame {
         surface: s,
         dynamic: Vec::new(),
         targets: Vec::new(),
+        pages: 1,
     }
 }

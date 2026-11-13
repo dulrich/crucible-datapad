@@ -259,6 +259,7 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
         surface: c.s,
         dynamic,
         targets: c.targets,
+        pages: 1,
     }
 }
 

@@ -149,47 +149,16 @@ impl Fonts {
 
     /// Greedy word-wrap into lines no wider than `max_w`; words wider than `max_w` are split by character.
     pub fn wrap(&self, w: Weight, text: &str, px: f32, max_w: i32) -> Vec<String> {
-        let mut lines: Vec<String> = Vec::new();
-        let mut cur = String::new();
-        for word in text.split_whitespace() {
-            let word = &*self.clean(w, word);
-            if word.is_empty() {
-                continue;
-            }
-            let candidate = if cur.is_empty() {
-                word.to_string()
-            } else {
-                format!("{cur} {word}")
-            };
-            if self.measure(w, &candidate, px) <= max_w {
-                cur = candidate;
-                continue;
-            }
-            if !cur.is_empty() {
-                lines.push(std::mem::take(&mut cur));
-            }
-            // `word` alone: split by characters if it still does not fit.
-            let mut piece = String::new();
-            for ch in word.chars() {
-                piece.push(ch);
-                if self.measure(w, &piece, px) > max_w && piece.chars().count() > 1 {
-                    piece.pop();
-                    lines.push(std::mem::take(&mut piece));
-                    piece.push(ch);
-                }
-            }
-            cur = piece;
-        }
-        if !cur.is_empty() {
-            lines.push(cur);
-        }
-        lines
+        self.wrap_runs(&[(text, w)], px, max_w)
+            .into_iter()
+            .map(|l| l.into_iter().map(|(t, _)| t).collect())
+            .collect()
     }
 
     /// Greedy word-wrap of styled `runs` (each word fragment measured in its own weight). Words
     /// break at whitespace, which collapses to one space drawn in the weight of the preceding
     /// character; a run crossing a line break keeps its weight on both lines; words wider than
-    /// `max_w` are split by character. Plain single-weight input wraps exactly like [`Fonts::wrap`].
+    /// `max_w` are split by character. [`Fonts::wrap`] is the single-weight case.
     pub fn wrap_runs(
         &self,
         runs: &[(&str, Weight)],
@@ -300,21 +269,6 @@ mod tests {
                 text.replace(' ', ""),
                 "no text lost"
             );
-        }
-    }
-
-    #[test]
-    fn wrap_runs_plain_matches_wrap() {
-        let f = Fonts::embedded();
-        let text = "The quick brown fox jumps over the lazy dog while Supercalifragilisticexpialidocious_and_more_and_more_and_more keeps going";
-        for max in [150, 300, 600] {
-            let a = f.wrap(Weight::Regular, text, 30.0, max);
-            let b: Vec<String> = f
-                .wrap_runs(&[(text, Weight::Regular)], 30.0, max)
-                .into_iter()
-                .map(|l| l.into_iter().map(|(t, _)| t).collect())
-                .collect();
-            assert_eq!(a, b, "max {max}");
         }
     }
 

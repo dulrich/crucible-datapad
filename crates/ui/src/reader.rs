@@ -167,7 +167,7 @@ pub fn reading_index(
     orientation: Orientation,
     read: &HashSet<String>,
     pending: Option<&str>,
-) -> (Frame, usize) {
+) -> Frame {
     let g = Geo::new(orientation);
     let mut s = g.surface();
     let entries: Vec<&ReadingEntry> = feed
@@ -260,15 +260,13 @@ pub fn reading_index(
         y += row_h;
     }
     rows.append(&mut targets);
-    (
-        Frame {
-            orientation: g.o,
-            surface: s,
-            dynamic: Vec::new(),
-            targets: rows,
-        },
-        count,
-    )
+    Frame {
+        orientation: g.o,
+        surface: s,
+        dynamic: Vec::new(),
+        targets: rows,
+        pages: count,
+    }
 }
 
 /// `YYYY-MM-DD` as `Nov 11` (English 3-letter month, no leading zero, no year); `None` if malformed.
@@ -456,160 +454,139 @@ fn block_runs(text: &str, bold: &[(u32, u32)], base: Weight) -> Vec<(String, Wei
     out
 }
 
-fn build_lines<'a>(
-    f: &Fonts,
-    item: &ReadingItem,
-    images: &dyn Fn(&str) -> Option<Gray<'a>>,
-) -> Vec<Line> {
-    let mut out = Vec::new();
-    let full = MEASURE;
-    let push = |out: &mut Vec<Line>,
-                f: &Fonts,
-                runs: &[(&str, Weight)],
-                weight,
-                px: f32,
-                gray,
-                indent: i32,
-                gap: i32,
-                h,
-                bullet,
-                bar| {
-        for (i, l) in f.wrap_runs(runs, px, full - indent).into_iter().enumerate() {
-            out.push(Line {
-                runs: l,
-                weight,
-                px,
-                gray,
-                indent,
-                gap: if i == 0 { gap } else { 0 },
-                h,
-                bullet: if i == 0 { bullet } else { None },
-                bar,
-                img: None,
-            });
-        }
+/// How one wrapped block is set: its type, spacing and decoration.
+struct Style {
+    weight: Weight,
+    px: f32,
+    gray: u8,
+    indent: i32,
+    gap: i32,
+    h: i32,
+    bullet: Option<u8>,
+    bar: bool,
+}
+
+impl Style {
+    /// Body text at the standard pitch; the per-kind arms override what differs.
+    const BODY: Style = Style {
+        weight: Weight::Regular,
+        px: 30.0,
+        gray: 0,
+        indent: 0,
+        gap: PARA_GAP,
+        h: PITCH,
+        bullet: None,
+        bar: false,
     };
-    push(
-        &mut out,
-        f,
-        &[(&item.title, Weight::Bold)],
-        Weight::Bold,
-        44.0,
-        0,
-        0,
-        0,
-        58,
-        None,
-        false,
-    );
-    if let Some(p) = &item.publication {
-        push(
-            &mut out,
-            f,
-            &[(p, Weight::Medium)],
-            Weight::Medium,
-            26.0,
-            0x60,
-            0,
-            6,
-            40,
-            None,
-            false,
-        );
-    }
-    for b in &item.blocks {
-        if b.kind == BlockKind::Image {
-            out.push(image_line(b, images));
-            continue;
-        }
-        let t = b.text.trim();
-        let body = block_runs(&b.text, &b.bold, Weight::Regular);
-        let body_q = block_runs(&b.text, &b.bold, Weight::Medium);
-        let rr: Vec<(&str, Weight)> = body.iter().map(|(a, w)| (a.as_str(), *w)).collect();
-        let rq: Vec<(&str, Weight)> = body_q.iter().map(|(a, w)| (a.as_str(), *w)).collect();
-        if b.kind == BlockKind::Other || t.is_empty() {
-            continue;
-        }
+
+    /// The style of a text block of `kind` (`None`: the kind draws nothing here).
+    fn of(b: &Block) -> Option<Style> {
         let q = if b.quoted { QUOTE_INDENT } else { 0 };
-        match b.kind {
+        Some(match b.kind {
             BlockKind::Heading => {
                 let px = match b.level {
                     Some(1) => 40.0,
                     Some(2) => 34.0,
                     _ => 30.0,
                 };
-                push(
-                    &mut out,
-                    f,
-                    &[(t, Weight::Bold)],
-                    Weight::Bold,
+                Style {
+                    weight: Weight::Bold,
                     px,
-                    0,
-                    0,
-                    30,
-                    (px * 1.35) as i32,
-                    None,
-                    false,
-                );
+                    gap: 30,
+                    h: (px * 1.35) as i32,
+                    ..Style::BODY
+                }
             }
-            BlockKind::Paragraph => push(
-                &mut out,
-                f,
-                &rr,
-                Weight::Regular,
-                30.0,
-                0,
-                q,
-                PARA_GAP,
-                PITCH,
-                None,
-                b.quoted,
-            ),
+            BlockKind::Paragraph => Style {
+                indent: q,
+                bar: b.quoted,
+                ..Style::BODY
+            },
             BlockKind::ListItem => {
                 let lvl = b.level.unwrap_or(0).min(3);
-                let indent = q + 40 + LEVEL_INDENT * lvl as i32;
-                push(
-                    &mut out,
-                    f,
-                    &rr,
-                    Weight::Regular,
-                    30.0,
-                    0,
-                    indent,
-                    LIST_GAP,
-                    PITCH,
-                    Some(lvl),
-                    b.quoted,
-                );
+                Style {
+                    indent: q + 40 + LEVEL_INDENT * lvl as i32,
+                    gap: LIST_GAP,
+                    bullet: Some(lvl),
+                    bar: b.quoted,
+                    ..Style::BODY
+                }
             }
-            BlockKind::Quote => push(
-                &mut out,
-                f,
-                &rq,
-                Weight::Medium,
-                30.0,
-                0x30,
-                QUOTE_INDENT,
-                PARA_GAP,
-                PITCH,
-                None,
-                true,
-            ),
-            BlockKind::Callout => push(
-                &mut out,
-                f,
-                &rq,
-                Weight::Medium,
-                30.0,
-                0x30,
-                QUOTE_INDENT,
-                PARA_GAP,
-                PITCH,
-                None,
-                true,
-            ),
-            BlockKind::Image | BlockKind::Other => {}
+            BlockKind::Quote | BlockKind::Callout => Style {
+                weight: Weight::Medium,
+                gray: 0x30,
+                indent: QUOTE_INDENT,
+                bar: true,
+                ..Style::BODY
+            },
+            BlockKind::Image | BlockKind::Other => return None,
+        })
+    }
+}
+
+/// Wrap `runs` under `st` and push the lines (gap and bullet only on the first).
+fn push_lines(out: &mut Vec<Line>, f: &Fonts, runs: &[(&str, Weight)], st: &Style) {
+    for (i, l) in f
+        .wrap_runs(runs, st.px, MEASURE - st.indent)
+        .into_iter()
+        .enumerate()
+    {
+        out.push(Line {
+            runs: l,
+            weight: st.weight,
+            px: st.px,
+            gray: st.gray,
+            indent: st.indent,
+            gap: if i == 0 { st.gap } else { 0 },
+            h: st.h,
+            bullet: if i == 0 { st.bullet } else { None },
+            bar: st.bar,
+            img: None,
+        });
+    }
+}
+
+fn build_lines<'a>(
+    f: &Fonts,
+    item: &ReadingItem,
+    images: &dyn Fn(&str) -> Option<Gray<'a>>,
+) -> Vec<Line> {
+    let mut out = Vec::new();
+    let title = Style {
+        weight: Weight::Bold,
+        px: 44.0,
+        gap: 0,
+        h: 58,
+        ..Style::BODY
+    };
+    push_lines(&mut out, f, &[(&item.title, Weight::Bold)], &title);
+    if let Some(p) = &item.publication {
+        let publ = Style {
+            weight: Weight::Medium,
+            px: 26.0,
+            gray: 0x60,
+            gap: 6,
+            h: 40,
+            ..Style::BODY
+        };
+        push_lines(&mut out, f, &[(p, Weight::Medium)], &publ);
+    }
+    for b in &item.blocks {
+        if b.kind == BlockKind::Image {
+            out.push(image_line(b, images));
+            continue;
         }
+        let Some(st) = Style::of(b) else { continue };
+        if b.text.trim().is_empty() {
+            continue;
+        }
+        // Headings are all bold; every other kind wraps its bold ranges over the style's weight.
+        let runs = match b.kind {
+            BlockKind::Heading => vec![(b.text.trim().to_string(), Weight::Bold)],
+            _ => block_runs(&b.text, &b.bold, st.weight),
+        };
+        let refs: Vec<(&str, Weight)> = runs.iter().map(|(t, w)| (t.as_str(), *w)).collect();
+        push_lines(&mut out, f, &refs, &st);
     }
     out
 }
@@ -676,62 +653,91 @@ fn paginate(g: Geo, lines: &[Line]) -> Vec<Vec<(usize, i32)>> {
     pages
 }
 
-/// [`reading_item_with`] for an unmarked item without image buffers (every image draws its placeholder).
-pub fn reading_item(
-    fonts: &Fonts,
-    item: &ReadingItem,
-    page: usize,
-    orientation: Orientation,
-) -> (Frame, usize) {
-    reading_item_with(fonts, item, page, orientation, false, &|_| None)
+/// An item laid out once for one orientation: wrapped lines, page breaks and decoded images.
+/// Draw any page from it with [`ItemLayout::page_frame`]; a different item or orientation needs
+/// a new layout.
+pub struct ItemLayout {
+    g: Geo,
+    title: String,
+    lines: Vec<Line>,
+    pages: Vec<Vec<(usize, i32)>>,
 }
 
-/// One page of an item (title first on page 1); returns the frame and the page count.
-/// `marked` is the item's read mark: the chrome shows `Mark read` (false) or a checked `Read` (true)
-/// as `Target::MarkRead` on every page. `images` maps an image block's `src` to its pixels.
-pub fn reading_item_with<'a>(
-    fonts: &Fonts,
-    item: &ReadingItem,
-    page: usize,
-    orientation: Orientation,
-    marked: bool,
-    images: &dyn Fn(&str) -> Option<Gray<'a>>,
-) -> (Frame, usize) {
-    let g = Geo::new(orientation);
-    let lines = build_lines(fonts, item, images);
-    let pages = paginate(g, &lines);
-    let count = pages.len();
-    let page = page.min(count - 1);
-    let mut s = g.surface();
-    let targets = chrome(g, fonts, &mut s, &item.title, page, count, Some(marked));
-    for &(i, y) in &pages[page] {
-        let l = &lines[i];
-        if let Some(img) = &l.img {
-            draw_image(g, fonts, &mut s, img, y, l.h);
-            continue;
-        }
-        let x = g.tx + l.indent;
-        let baseline = y + ((l.h as f32 - l.px) / 2.0 + l.px * 0.8).round() as i32;
-        if let Some(lvl) = l.bullet {
-            draw_bullet(&mut s, fonts, lvl, g.tx + l.indent - 32, y, l, baseline);
-        }
-        if l.bar {
-            s.fill_rect(Rect::new(g.tx + 6, y, 5, l.h as u32), 0x70);
-        }
-        let mut pen = x;
-        for (t, w) in &l.runs {
-            pen += fonts.draw(&mut s, *w, t, l.px, pen, baseline, l.gray);
+impl ItemLayout {
+    /// Lay `item` out for `orientation`. `images` maps an image block's `src` to its pixels
+    /// (copied here once); a missing or mismatched image draws its placeholder.
+    pub fn new<'a>(
+        fonts: &Fonts,
+        item: &ReadingItem,
+        orientation: Orientation,
+        images: &dyn Fn(&str) -> Option<Gray<'a>>,
+    ) -> ItemLayout {
+        let g = Geo::new(orientation);
+        let lines = build_lines(fonts, item, images);
+        let pages = paginate(g, &lines);
+        ItemLayout {
+            g,
+            title: item.title.clone(),
+            lines,
+            pages,
         }
     }
-    (
+
+    pub fn orientation(&self) -> Orientation {
+        self.g.o
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// One page (clamped to the last; title first on page 1). `marked` is the item's read mark:
+    /// the chrome shows `Mark read` (false) or a checked `Read` (true) as `Target::MarkRead` on
+    /// every page. The frame carries the page count.
+    pub fn page_frame(&self, fonts: &Fonts, page: usize, marked: bool) -> Frame {
+        let g = self.g;
+        let count = self.pages.len();
+        let page = page.min(count - 1);
+        let mut s = g.surface();
+        let targets = chrome(g, fonts, &mut s, &self.title, page, count, Some(marked));
+        for &(i, y) in &self.pages[page] {
+            let l = &self.lines[i];
+            if let Some(img) = &l.img {
+                draw_image(g, fonts, &mut s, img, y, l.h);
+                continue;
+            }
+            let x = g.tx + l.indent;
+            let baseline = y + ((l.h as f32 - l.px) / 2.0 + l.px * 0.8).round() as i32;
+            if let Some(lvl) = l.bullet {
+                draw_bullet(&mut s, fonts, lvl, g.tx + l.indent - 32, y, l, baseline);
+            }
+            if l.bar {
+                s.fill_rect(Rect::new(g.tx + 6, y, 5, l.h as u32), 0x70);
+            }
+            let mut pen = x;
+            for (t, w) in &l.runs {
+                pen += fonts.draw(&mut s, *w, t, l.px, pen, baseline, l.gray);
+            }
+        }
         Frame {
             orientation: g.o,
             surface: s,
             dynamic: Vec::new(),
             targets,
-        },
-        count,
-    )
+            pages: count,
+        }
+    }
+}
+
+/// One page of an unmarked item without image buffers (every image draws its placeholder);
+/// lays the item out for just this call.
+pub fn reading_item(
+    fonts: &Fonts,
+    item: &ReadingItem,
+    page: usize,
+    orientation: Orientation,
+) -> Frame {
+    ItemLayout::new(fonts, item, orientation, &|_| None).page_frame(fonts, page, false)
 }
 
 fn draw_image(g: Geo, f: &Fonts, s: &mut Surface, img: &Img, y: i32, h: i32) {

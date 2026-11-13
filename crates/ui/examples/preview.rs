@@ -3,7 +3,7 @@
 mod common;
 
 use std::collections::HashSet;
-use ui::{away, dashboard, reading_index, reading_item, reading_item_with, Fonts, Orientation};
+use ui::{away, dashboard, reading_index, reading_item, Fonts, ItemLayout, Orientation};
 
 fn main() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ui-preview");
@@ -22,15 +22,11 @@ fn main() {
     let it = common::item("A synthetic article with a title", 14);
     write(
         "reading-item-callout",
-        &reading_item(&f, &common::callout_item(), 0, Orientation::Portrait)
-            .0
-            .surface,
+        &reading_item(&f, &common::callout_item(), 0, Orientation::Portrait).surface,
     );
     write(
         "reading-item-nested-list",
-        &reading_item(&f, &common::nested_list_item(), 0, Orientation::Portrait)
-            .0
-            .surface,
+        &reading_item(&f, &common::nested_list_item(), 0, Orientation::Portrait).surface,
     );
     let buf = common::gradient(600, 300);
     let look = |_: &str| {
@@ -43,14 +39,14 @@ fn main() {
     let im = common::image_item(Some("item-0/img/0.pgm"), 600, 300, "gradient");
     write(
         "reading-item-image",
-        &ui::reading_item_with(&f, &im, 0, Orientation::Portrait, false, &look)
-            .0
+        &ItemLayout::new(&f, &im, Orientation::Portrait, &look)
+            .page_frame(&f, 0, false)
             .surface,
     );
     let ph = common::image_item(None, 600, 300, "A missing picture");
     write(
         "reading-item-image-placeholder",
-        &reading_item(&f, &ph, 0, Orientation::Portrait).0.surface,
+        &reading_item(&f, &ph, 0, Orientation::Portrait).surface,
     );
     for (o, sfx) in [
         (Orientation::Portrait, ""),
@@ -70,20 +66,16 @@ fn main() {
         );
         write(
             &format!("reading-index{sfx}"),
-            &reading_index(&f, &idx, 0, o, &HashSet::new(), None)
-                .0
-                .surface,
+            &reading_index(&f, &idx, 0, o, &HashSet::new(), None).surface,
         );
         write(
             &format!("reading-index-pending{sfx}"),
-            &reading_index(&f, &idx, 0, o, &HashSet::new(), Some("item-1"))
-                .0
-                .surface,
+            &reading_index(&f, &idx, 0, o, &HashSet::new(), Some("item-1")).surface,
         );
         let read: HashSet<String> = ["item-0", "item-2"].iter().map(|s| s.to_string()).collect();
         write(
             &format!("reading-index-read-filtered{sfx}"),
-            &reading_index(&f, &idx, 0, o, &read, None).0.surface,
+            &reading_index(&f, &idx, 0, o, &read, None).surface,
         );
         let mut busy = common::dashboard_input(Some(30));
         busy.busy = true;
@@ -94,14 +86,14 @@ fn main() {
         for (marked, name) in [(false, "unmarked"), (true, "marked")] {
             write(
                 &format!("reading-item-{name}{sfx}"),
-                &reading_item_with(&f, &it, 0, o, marked, &|_| None)
-                    .0
+                &ItemLayout::new(&f, &it, o, &|_| None)
+                    .page_frame(&f, 0, marked)
                     .surface,
             );
         }
         write(
             &format!("reading-item-p1{sfx}"),
-            &reading_item(&f, &it, 0, o).0.surface,
+            &reading_item(&f, &it, 0, o).surface,
         );
         let name = if sfx.is_empty() {
             "away-portrait"

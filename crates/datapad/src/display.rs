@@ -106,16 +106,9 @@ pub fn invert_outline(s: &mut screen::Surface, r: Rect, border: u32) {
 /// The highlightable target rect under a logical touch-down. The exit corner and the page-turn
 /// zones are never highlighted (a page-turn zone is a whole side; the turn is its own feedback).
 pub fn target_rect(frame: &Frame, x: i32, y: i32) -> Option<Rect> {
-    let inside = |r: &Rect| x >= r.x && y >= r.y && x < r.x + r.w as i32 && y < r.y + r.h as i32;
-    if inside(&ui::exit_rect(frame.size().0)) {
-        return None;
-    }
-    frame
-        .targets
-        .iter()
-        .find(|(r, _)| inside(r))
-        .filter(|(_, t)| !matches!(t, Target::PrevPage | Target::NextPage))
-        .map(|(r, _)| *r)
+    ui::hit(frame, x, y)
+        .filter(|(t, _)| !matches!(t, Target::Exit | Target::PrevPage | Target::NextPage))
+        .map(|(_, r)| r)
 }
 
 /// Milliseconds from `from` to `to`, or "-" when that stage did not happen.
@@ -145,6 +138,7 @@ mod tests {
                 (Rect::new(0, 100, 50, 50), Target::PrevPage),
                 (ui::exit_rect(ui::WIDTH), Target::Rotate),
             ],
+            pages: 1,
         };
         assert_eq!(target_rect(&f, 15, 15), Some(r));
         assert_eq!(target_rect(&f, 500, 500), None);

@@ -11,8 +11,8 @@ use feeds::cache::{now_secs, Cache};
 use feeds::models::{item_key, parse_daily};
 use screen::{Orientation, Rect};
 use ui::{
-    CardId, Daily, DashboardInput, DeviceStatus, Feed, Fonts, Forecast, Frame, RateLimits,
-    ReadingIndex, ReadingItem, Status, Target,
+    CardId, Daily, DashboardInput, DeviceStatus, Feed, Fonts, Forecast, Frame, ItemLayout,
+    RateLimits, ReadingIndex, ReadingItem, Status, Target,
 };
 
 use crate::clock;
@@ -78,7 +78,8 @@ pub struct Session {
     pub view: View,
     /// Raw PGM bytes of the open item's images, keyed by wire `src` (loaded when it is opened).
     pub images: HashMap<String, Vec<u8>>,
-    pub pages: usize,
+    /// The open item laid out once for `orientation`; rebuilt on every open and on rotation.
+    pub layout: Option<ItemLayout>,
     pub frame: Option<Frame>,
     pub wifi_note: String,
     pub last_refresh: Option<String>,
@@ -122,7 +123,7 @@ impl Session {
             cfg,
             view: View::Dashboard,
             images: HashMap::new(),
-            pages: 1,
+            layout: None,
             frame: None,
             wifi_note: "off".into(),
             last_refresh: None,
@@ -193,36 +194,55 @@ impl Session {
             .read_set()
     }
 
+    /// Page count of the frame on screen (1 before the first render).
+    pub fn pages(&self) -> usize {
+        self.frame.as_ref().map_or(1, |f| f.pages)
+    }
+
     pub fn render(&mut self, now: u64) {
-        let (frame, pages) = match &self.view {
-            View::Dashboard => (
-                ui::dashboard(&self.fonts, &self.dashboard_input(now), self.orientation),
-                1,
-            ),
-            View::Index { page } => ui::reading_index(
-                &self.fonts,
-                &self.reading_feed(now),
-                *page,
-                self.orientation,
-                &self.read_set(),
-                self.pending.as_deref(),
-            ),
+        let frame = match &self.view {
+            View::Dashboard => {
+                self.layout = None;
+                ui::dashboard(&self.fonts, &self.dashboard_input(now), self.orientation)
+            }
+            View::Index { page } => {
+                self.layout = None;
+                ui::reading_index(
+                    &self.fonts,
+                    &self.reading_feed(now),
+                    *page,
+                    self.orientation,
+                    &self.read_set(),
+                    self.pending.as_deref(),
+                )
+            }
             View::Item { item, page, .. } => {
-                let images = &self.images;
-                let look = |src: &str| {
-                    let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
-                    Some(ui::Gray { w, h, data })
-                };
+                // The layout is per orientation; an open drops it (`open_item`), so a present
+                // one is for this item.
+                if self
+                    .layout
+                    .as_ref()
+                    .is_none_or(|l| l.orientation() != self.orientation)
+                {
+                    let images = &self.images;
+                    let look = |src: &str| {
+                        let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
+                        Some(ui::Gray { w, h, data })
+                    };
+                    self.layout = Some(ItemLayout::new(&self.fonts, item, self.orientation, &look));
+                }
                 let marked = self
                     .outbox
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .marked(&item.id);
-                ui::reading_item_with(&self.fonts, item, *page, self.orientation, marked, &look)
+                match &self.layout {
+                    Some(l) => l.page_frame(&self.fonts, *page, marked),
+                    None => unreachable!("layout built above"),
+                }
             }
         };
-        self.pages = pages.max(1);
-        self.view = std::mem::replace(&mut self.view, View::Dashboard).clamp_index(self.pages);
+        self.view = std::mem::replace(&mut self.view, View::Dashboard).clamp_index(frame.pages);
         self.frame = Some(frame);
     }
 
@@ -312,6 +332,7 @@ impl Session {
     /// Open a cached item from the current index page.
     fn open_item(&mut self, item: ReadingItem) {
         let from = self.view.page();
+        self.layout = None;
         self.view = View::Item {
             item: Box::new(item),
             page: 0,
@@ -469,12 +490,12 @@ impl Session {
                 if coalesce::turn_of(t).is_some() && is_stale(self.turn_quiet, t_down) {
                     logf!("page turn: dropped (touched during redraw)");
                 } else if let (Some(_), Some(first)) =
-                    (self.view.turned_page(t, self.pages), coalesce::turn_of(t))
+                    (self.view.turned_page(t, self.pages()), coalesce::turn_of(t))
                 {
                     // Fold the already-queued page turns, then render once.
                     let p0 = self.view.page();
                     let (delta, n) = drain(self, first);
-                    let p = coalesce::final_page(p0, delta, self.pages);
+                    let p = coalesce::final_page(p0, delta, self.pages());
                     if n > 1 {
                         logf!("page turn: coalesced {n} -> page {p}");
                     }
@@ -484,7 +505,7 @@ impl Session {
                         // Full-cadence page turns never touch the nav cadence.
                         draw = Some(self.policy.page_turn());
                     }
-                } else if let Some(v) = self.view.navigate(t, self.pages) {
+                } else if let Some(v) = self.view.navigate(t, self.pages()) {
                     self.view = v;
                     self.policy.view_changed();
                     draw = Some(Wave::Nav);
@@ -575,6 +596,17 @@ mod tests {
         T { s, dir }
     }
 
+    /// A frame that only carries a page count (page-turn tests that never render).
+    fn paged_frame(pages: usize) -> Frame {
+        Frame {
+            orientation: Orientation::Portrait,
+            surface: screen::Surface::new(1, 1, 255),
+            dynamic: Vec::new(),
+            targets: Vec::new(),
+            pages,
+        }
+    }
+
     fn cache_item(s: &Session, id: &str) {
         let body = serde_json::json!({"id": id, "title": "t", "blocks": []}).to_string();
         s.cache.write(&item_key(id), &body).unwrap();
@@ -626,7 +658,7 @@ mod tests {
         let mut t = session("turn");
         let s = &mut t.s;
         s.view = View::Index { page: 0 };
-        s.pages = 5;
+        s.frame = Some(paged_frame(5));
         let now = Instant::now();
         let r = s.on_tap(Some(&Target::NextPage), now, 0, no_drain);
         let partial = Wave::Fixed(s.cfg.waveforms.page_turn, UpdateMode::Partial);
@@ -661,7 +693,7 @@ mod tests {
             s.cfg.full_refresh_every,
         );
         s.view = View::Index { page: 0 };
-        s.pages = 2;
+        s.frame = Some(paged_frame(2));
         let r = s.on_tap(Some(&Target::NextPage), Instant::now(), 0, no_drain);
         assert_eq!(
             r.draws,
@@ -685,6 +717,48 @@ mod tests {
         assert_eq!(r.net, [NetCmd::OutboxChanged]);
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
         assert!(s.outbox.lock().unwrap().marked("a"));
+    }
+
+    #[test]
+    fn item_layout_is_per_orientation_and_dropped_on_open() {
+        let mut t = session("layout");
+        let s = &mut t.s;
+        let para =
+            "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor.";
+        let blocks: Vec<_> = (0..40)
+            .map(|_| serde_json::json!({"kind": "paragraph", "text": para}))
+            .collect();
+        let body = serde_json::json!({"id": "long", "title": "t", "blocks": blocks}).to_string();
+        s.cache.write(&item_key("long"), &body).unwrap();
+        let item = s.open_cached("long").unwrap();
+        s.open_item(item.clone());
+        assert!(s.layout.is_none(), "an open drops the layout");
+        s.render(0);
+        let pages = s.pages();
+        assert!(pages > 1, "multi-page fixture");
+        assert_eq!(
+            s.layout.as_ref().unwrap().orientation(),
+            Orientation::Portrait
+        );
+        // Rotation: page 0 and a layout for the new orientation; the frame matches a fresh render.
+        s.orientation = Orientation::Landscape;
+        s.view = std::mem::replace(&mut s.view, View::Dashboard).first_page();
+        s.render(0);
+        assert_eq!(
+            s.layout.as_ref().unwrap().orientation(),
+            Orientation::Landscape
+        );
+        let f = s.frame.as_ref().unwrap();
+        assert_eq!(f.orientation, Orientation::Landscape);
+        let fresh = ui::reading_item(&s.fonts, &item, 0, Orientation::Landscape);
+        assert_eq!(f.surface.data(), fresh.surface.data());
+        assert_eq!(f.pages, fresh.pages);
+        // Opening again (even the same id) rebuilds.
+        s.open_item(item);
+        assert!(s.layout.is_none());
+        s.view = View::Dashboard;
+        s.render(0);
+        assert!(s.layout.is_none(), "leaving the item frees it");
     }
 
     #[test]
