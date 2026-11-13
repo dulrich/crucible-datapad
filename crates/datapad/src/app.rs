@@ -963,14 +963,8 @@ fn ms_since(from: Instant, to: Option<Instant>) -> String {
 }
 
 fn set_light(ops: &mut dyn SystemOps, ok: bool, level: u8) {
-    if !ok {
-        logf!("light {level}: skipped (no valid snapshot, control off)");
-        return;
-    }
-    match ops.lipc_set(POWERD, "flIntensity", &level.to_string()) {
-        Ok(()) => logf!("light: flIntensity {level}"),
-        Err(e) => logf!("light: flIntensity {level} FAILED: {e}"),
-    }
+    // Level 0 (the dark preset) is fully off, like away.
+    sysops::apply_away_light(ops, ok, false, level);
 }
 
 fn persist(s: &Session) {

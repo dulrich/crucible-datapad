@@ -92,9 +92,10 @@ fn snapshot_light(ops: &mut dyn SystemOps) -> bool {
     }
 }
 
-/// Power-key light handling. With `ok`: sets `flIntensity` to `level`, then on away also writes sysfs
-/// brightness 0 (fully dark); on back the `flIntensity` write alone turns the light on. Failures are
-/// logged, never fatal. Without `ok` (no valid snapshot) light control is off.
+/// Light handling. With `ok`: sets `flIntensity` to `level`, then on away or at level 0 (the dark
+/// preset) also writes sysfs brightness 0 (fully dark; `flIntensity 0` alone leaves a faint glow); any
+/// other level's `flIntensity` write turns the light back on. Failures are logged, never fatal.
+/// Without `ok` (no valid snapshot) light control is off.
 pub fn apply_away_light(ops: &mut dyn SystemOps, ok: bool, away: bool, level: u8) {
     if !ok {
         logf!("light {level}: skipped (no valid snapshot, control off)");
@@ -104,7 +105,7 @@ pub fn apply_away_light(ops: &mut dyn SystemOps, ok: bool, away: bool, level: u8
         Ok(()) => logf!("light: flIntensity {level}"),
         Err(e) => logf!("light: flIntensity {level} FAILED: {e}"),
     }
-    if away {
+    if away || level == 0 {
         match ops.backlight_off() {
             Ok(()) => logf!("light: backlight off (sysfs)"),
             Err(e) => logf!("light: backlight off FAILED: {e}"),
@@ -550,6 +551,16 @@ pub(crate) mod tests {
     fn away_light_sets_intensity_then_backlight_off() {
         let mut f = Fake::default();
         apply_away_light(&mut f, true, true, 0);
+        assert_eq!(
+            f.calls,
+            ["set com.lab126.powerd flIntensity 0", "backlight off"]
+        );
+    }
+
+    #[test]
+    fn level_zero_is_fully_off_when_not_away() {
+        let mut f = Fake::default();
+        apply_away_light(&mut f, true, false, 0);
         assert_eq!(
             f.calls,
             ["set com.lab126.powerd flIntensity 0", "backlight off"]
