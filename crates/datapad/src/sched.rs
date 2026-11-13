@@ -15,6 +15,9 @@ pub enum Redraw {
 pub struct Plan {
     pub refresh_feeds: bool,
     pub redraw: Redraw,
+    /// The `Full` redraw was caused only by this tick's refresh start (nav policy applies);
+    /// any other cause (first tick, screen change, away exit, suspend gap) keeps GC16 Full.
+    pub refresh_full: bool,
     /// A suspend gap was detected this tick (feed staleness must be re-evaluated).
     pub resumed: bool,
 }
@@ -88,6 +91,7 @@ impl Scheduler {
             return Plan {
                 refresh_feeds: false,
                 redraw: Redraw::None,
+                refresh_full: false,
                 resumed,
             };
         }
@@ -98,6 +102,7 @@ impl Scheduler {
             None => true,
             Some(r) => t.wall.saturating_sub(r) >= self.refresh_secs,
         };
+        let other_full = self.need_full;
         if refresh_feeds {
             self.last_refresh = Some(t.wall);
             self.need_full = true;
@@ -122,6 +127,7 @@ impl Scheduler {
         Plan {
             refresh_feeds,
             redraw,
+            refresh_full: redraw == Redraw::Full && refresh_feeds && !other_full,
             resumed,
         }
     }
@@ -325,6 +331,37 @@ mod tests {
         let p = c.adv(SchedulerRef(&mut s), 30);
         assert_eq!(count(&p, Redraw::Full), 1, "one full redraw on return");
         assert_eq!(p[0].redraw, Redraw::Full);
+    }
+
+    #[test]
+    fn refresh_full_cause_only_for_refresh_start() {
+        let (mut s, mut c) = start();
+        assert!(!s.tick(c.t()).refresh_full, "first tick has another cause");
+        // Periodic refresh start: the only cause.
+        let p = c.adv(SchedulerRef(&mut s), 1800);
+        assert_eq!(p[1799].redraw, Redraw::Full);
+        assert!(p[1799].refresh_full);
+        assert!(p.iter().all(|p| !p.refresh_full || p.refresh_feeds));
+        // Refresh start together with a screen change: GC16 wins.
+        c.adv(SchedulerRef(&mut s), 1799);
+        s.screen_changed();
+        let p = c.adv(SchedulerRef(&mut s), 1);
+        assert!(p[0].refresh_feeds && p[0].redraw == Redraw::Full && !p[0].refresh_full);
+        // Periodic clock full (no refresh) is not the refresh cause.
+        let p = c.adv(SchedulerRef(&mut s), 60 * 11);
+        assert_eq!(count(&p, Redraw::Full), 1);
+        assert!(p.iter().all(|p| !p.refresh_full));
+        // Suspend gap and away exit are not refresh causes.
+        c.mono += 1.0;
+        c.wall += 600;
+        let p = s.tick(c.t());
+        assert!(p.resumed && p.redraw == Redraw::Full && !p.refresh_full);
+        c.saver = true;
+        c.adv(SchedulerRef(&mut s), 5);
+        c.saver = false;
+        let p = c.adv(SchedulerRef(&mut s), 1);
+        assert_eq!(p[0].redraw, Redraw::Full);
+        assert!(!p[0].refresh_full);
     }
 
     #[test]

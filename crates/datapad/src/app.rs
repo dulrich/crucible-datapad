@@ -19,7 +19,7 @@ use ui::{
 
 use crate::clock;
 use crate::coalesce;
-use crate::config::{self, clamp_levels, Config, State, Wf};
+use crate::config::{self, clamp_levels, Config, NavPolicy, State, Wf};
 use crate::input::{decode_event, is_power_press, Dir, Gesture, RawEvent, Recogniser, EVENT_SIZE};
 use crate::logf;
 use crate::net::{self, Fetched, Job, Net, NetDone, NetHandle, Outbox, RealWifi};
@@ -820,6 +820,16 @@ impl Display {
     }
 }
 
+/// The next nav redraw's waveform and mode, logged so device observations match the log.
+fn nav_redraw(p: &mut NavPolicy) -> (Waveform, UpdateMode) {
+    let r = p.next();
+    match r.1 {
+        UpdateMode::Full => logf!("nav redraw: full {:?}", r.0),
+        UpdateMode::Partial => logf!("nav redraw: partial {:?}", r.0),
+    }
+    r
+}
+
 /// Invert a `border`-px outline of `r` in place (clipped to the surface). Inversion is its own
 /// inverse, so a second call restores the surface.
 pub fn invert_outline(s: &mut screen::Surface, r: Rect, border: u32) {
@@ -905,7 +915,11 @@ pub fn run() -> i32 {
     for e in errs {
         logf!("config: {e}");
     }
-    logf!("waveforms: {wf:?}");
+    logf!(
+        "waveforms: {wf:?} (nav_mode {:?}, nav_full_every {})",
+        wf.nav_mode,
+        wf.nav_full_every
+    );
     let (glyphs, gerr) = cfg.unsupported_glyphs_policy();
     if let Some(e) = gerr {
         logf!("config: {e}");
@@ -1113,6 +1127,7 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
     }
     let mut away = false;
     let mut turns = Turns::new(wf.page_full_every);
+    let mut navp = NavPolicy::new(&wf);
     let mut down_at: Option<Instant> = None;
     let mut highlighted: Option<Rect> = None;
     let mut last_beat = Instant::now();
@@ -1191,7 +1206,8 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                 if !away && matches!(s.view, View::Dashboard | View::Index { .. }) {
                     s.render(now_secs());
                     if let Some(f) = &s.frame {
-                        disp.draw(f, Redraw::Full);
+                        let (w, m) = nav_redraw(&mut navp);
+                        disp.whole(f, w, m);
                     }
                     sched.drawn_full();
                     highlighted = None;
@@ -1216,7 +1232,8 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                     if !away {
                         s.render(now_secs());
                         if let Some(f) = &s.frame {
-                            disp.whole(f, wf.nav, UpdateMode::Full);
+                            let (w, m) = nav_redraw(&mut navp);
+                            disp.whole(f, w, m);
                         }
                         sched.drawn_full();
                         highlighted = None;
@@ -1257,6 +1274,7 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                     Gesture::Swipe(d) => (0, 0, swipe_target(&s.view, d)),
                     _ => unreachable!("matched Tap | Swipe"),
                 };
+                // Full-cadence page turns keep this tuple and never touch the nav policy.
                 let nav = (wf.nav, UpdateMode::Full);
                 let mut draw = None;
                 let mut turned = false;
@@ -1281,14 +1299,14 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                             drop(o);
                             logf!("mark-read {}: {m}", item.id);
                             net.outbox_changed();
-                            draw = Some(nav);
+                            draw = Some(nav_redraw(&mut navp));
                         }
                     }
                     Some(Target::Light(i)) if *i <= 2 => {
                         s.light = *i;
                         set_light(&mut ops, light_ok, levels[*i as usize]);
                         persist(&s);
-                        draw = Some(nav);
+                        draw = Some(nav_redraw(&mut navp));
                     }
                     Some(Target::Rotate) => {
                         s.orientation = s.orientation.toggled();
@@ -1314,11 +1332,11 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                                 from,
                             };
                             turns.reset();
-                            draw = Some(nav);
+                            draw = Some(nav_redraw(&mut navp));
                         } else if s.cfg.reading_base().is_some() {
                             s.pending = Some(id.clone());
                             net.enqueue(Job::Fetch(id.clone()));
-                            draw = Some(nav);
+                            draw = Some(nav_redraw(&mut navp));
                         } else {
                             logf!("item {id}: not cached and reading not configured");
                         }
@@ -1388,13 +1406,13 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                         } else if let Some(v) = navigate(&s.view, t, s.pages) {
                             s.view = v;
                             turns.reset();
-                            draw = Some(nav);
+                            draw = Some(nav_redraw(&mut navp));
                         }
                     }
                     None => {}
                 }
                 if draw.is_none() && abandoned.is_some() && s.pending.is_none() {
-                    draw = Some(nav); // clear the abandoned row's busy state
+                    draw = Some(nav_redraw(&mut navp)); // clear the abandoned row's busy state
                 }
                 let (mut rendered, mut timing) = (None, Timing::default());
                 if let Some((w, mode)) = draw {
@@ -1462,7 +1480,12 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
         if plan.redraw != Redraw::None {
             s.render(now_secs());
             if let Some(f) = &s.frame {
-                disp.draw(f, plan.redraw);
+                if plan.refresh_full {
+                    let (w, m) = nav_redraw(&mut navp);
+                    disp.whole(f, w, m);
+                } else {
+                    disp.draw(f, plan.redraw);
+                }
             }
         }
     }

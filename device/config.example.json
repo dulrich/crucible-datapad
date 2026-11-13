@@ -20,6 +20,8 @@
     "page_turn": "GL16",
     "page_full_every": 6,
     "highlight": "A2",
-    "clock": "DU"
+    "clock": "DU",
+    "nav_mode": "full",
+    "nav_full_every": 6
   }
 }

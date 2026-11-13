@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use screen::{Orientation, Waveform};
+use screen::{Orientation, UpdateMode, Waveform};
 use serde::Deserialize;
 use ui::UnsupportedGlyphs;
 
@@ -130,6 +130,10 @@ pub struct Waveforms {
     pub highlight: String,
     /// Minute clock partials.
     pub clock: String,
+    /// Nav redraws (view change, refresh landed, item open): `full` (default) or `partial`.
+    pub nav_mode: String,
+    /// Under `partial`, every Nth nav redraw is a GC16 full (clamped to >= 1).
+    pub nav_full_every: u32,
 }
 
 impl Default for Waveforms {
@@ -140,6 +144,8 @@ impl Default for Waveforms {
             page_full_every: 6,
             highlight: "A2".into(),
             clock: "DU".into(),
+            nav_mode: "full".into(),
+            nav_full_every: 6,
         }
     }
 }
@@ -152,6 +158,48 @@ pub struct Wf {
     pub page_full_every: u32,
     pub highlight: Waveform,
     pub clock: Waveform,
+    pub nav_mode: NavMode,
+    pub nav_full_every: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavMode {
+    Full,
+    Partial,
+}
+
+/// Nav redraw policy: which waveform and update mode the next nav redraw uses.
+#[derive(Debug)]
+pub struct NavPolicy {
+    wf: Waveform,
+    mode: NavMode,
+    every: u32,
+    n: u32,
+}
+
+impl NavPolicy {
+    pub fn new(wf: &Wf) -> NavPolicy {
+        NavPolicy {
+            wf: wf.nav,
+            mode: wf.nav_mode,
+            every: wf.nav_full_every.max(1),
+            n: 0,
+        }
+    }
+
+    /// The waveform and mode of the next nav redraw. Only nav-classified redraws call this.
+    pub fn next(&mut self) -> (Waveform, UpdateMode) {
+        if self.mode == NavMode::Full {
+            return (self.wf, UpdateMode::Full);
+        }
+        self.n += 1;
+        if self.n >= self.every {
+            self.n = 0;
+            (Waveform::Gc16, UpdateMode::Full)
+        } else {
+            (self.wf, UpdateMode::Partial)
+        }
+    }
 }
 
 pub fn parse_waveform(name: &str) -> Option<Waveform> {
@@ -186,6 +234,15 @@ impl Waveforms {
             page_full_every: self.page_full_every.max(1),
             highlight: one("highlight", &self.highlight, &d.highlight),
             clock: one("clock", &self.clock, &d.clock),
+            nav_mode: match self.nav_mode.trim().to_ascii_lowercase().as_str() {
+                "full" => NavMode::Full,
+                "partial" => NavMode::Partial,
+                v => {
+                    errs.push(format!("waveforms.nav_mode: unknown {v:?}, using full"));
+                    NavMode::Full
+                }
+            },
+            nav_full_every: self.nav_full_every.max(1),
         };
         (wf, errs)
     }
@@ -361,8 +418,46 @@ mod tests {
                 page_full_every: 6,
                 highlight: Waveform::A2,
                 clock: Waveform::Du,
+                nav_mode: NavMode::Full,
+                nav_full_every: 6,
             }
         );
+    }
+
+    #[test]
+    fn nav_mode_parse() {
+        let wf = |j: &str| Config::parse(j).0.waveforms.resolve();
+        let (w, e) = wf(r#"{"waveforms":{"nav_mode":"partial","nav_full_every":0}}"#);
+        assert_eq!(
+            (w.nav_mode, w.nav_full_every, e.len()),
+            (NavMode::Partial, 1, 0)
+        );
+        let (w, e) = wf(r#"{"waveforms":{"nav_mode":"PARTIAL","nav_full_every":4}}"#);
+        assert_eq!(
+            (w.nav_mode, w.nav_full_every, e.len()),
+            (NavMode::Partial, 4, 0)
+        );
+        let (w, e) = wf(r#"{"waveforms":{"nav_mode":"sparkle"}}"#);
+        assert_eq!(w.nav_mode, NavMode::Full);
+        assert_eq!(e.len(), 1);
+        assert!(e[0].contains("nav_mode"));
+    }
+
+    #[test]
+    fn nav_policy_sequences() {
+        let mut wf = Waveforms::default().resolve().0;
+        wf.nav = Waveform::Reagl;
+        let mut p = NavPolicy::new(&wf);
+        for _ in 0..7 {
+            assert_eq!(p.next(), (Waveform::Reagl, UpdateMode::Full));
+        }
+        wf.nav_mode = NavMode::Partial;
+        wf.nav_full_every = 3;
+        let mut p = NavPolicy::new(&wf);
+        let part = (Waveform::Reagl, UpdateMode::Partial);
+        let full = (Waveform::Gc16, UpdateMode::Full);
+        let got: Vec<_> = (0..7).map(|_| p.next()).collect();
+        assert_eq!(got, vec![part, part, full, part, part, full, part]);
     }
 
     #[test]
