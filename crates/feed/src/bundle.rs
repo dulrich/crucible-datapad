@@ -33,6 +33,7 @@ struct IndexItem<'a> {
     publication: Option<&'a str>,
     minutes: Option<u32>,
     fetched_at: &'a str,
+    rev: String,
 }
 
 #[derive(Serialize)]
@@ -52,6 +53,11 @@ pub struct Bundle {
     /// PGM P5 bytes per item id, indexed by the `n` of `<id>/img/<n>.pgm`.
     pub images: HashMap<String, Arc<Vec<Vec<u8>>>>,
     pub skipped: usize,
+    /// Vault-relative note path per served item id (the only source of write targets).
+    pub paths: HashMap<String, String>,
+    /// The cv socket to write read-state to; `Some` only when the export root is the daemon's
+    /// root (set by `fetch_bundle`), so a served document and a mutated file are the same file.
+    pub write_socket: Option<std::path::PathBuf>,
 }
 
 /// Images are scaled to fit this box (never upscaled).
@@ -457,6 +463,16 @@ pub fn item_id(path: &str) -> String {
     )
 }
 
+/// Per-item revision: lowercase hex FNV-1a 64 over the doc JSON bytes followed by each image
+/// file's bytes in ordinal order (plain concatenation, no separators).
+pub fn item_rev(doc: &str, imgs: &[Vec<u8>]) -> String {
+    let mut h = fnv1a(0xcbf2_9ce4_8422_2325, doc.as_bytes());
+    for i in imgs {
+        h = fnv1a(h, i);
+    }
+    format!("{h:016x}")
+}
+
 /// Reads each candidate's note under `vault` and renders the bundle at time `now` (epoch secs).
 pub fn build(cands: &[Candidate], vault: &Path, now: u64) -> Bundle {
     build_with(cands, vault, now, &mut NoteCache::default())
@@ -521,6 +537,7 @@ pub fn build_with(cands: &[Candidate], vault: &Path, now: u64, cache: &mut NoteC
     let mut images = HashMap::new();
     let mut skipped = 0;
     let mut metas = Vec::new();
+    let mut paths = HashMap::new();
     for c in cands {
         let id = item_id(&c.path);
         let file = resolve_under(vault, &c.path).filter(|p| {
@@ -567,15 +584,23 @@ pub fn build_with(cands: &[Candidate], vault: &Path, now: u64, cache: &mut NoteC
             images.insert(id.clone(), e.imgs.clone());
         }
         docs.insert(id.clone(), e.doc.clone());
+        paths.insert(id.clone(), c.path.clone());
         metas.push((id, c));
     }
     for (id, c) in &metas {
+        let rev = item_rev(
+            &docs[id],
+            images
+                .get(id)
+                .map_or(&[][..], |v: &Arc<Vec<Vec<u8>>>| &v[..]),
+        );
         items.push(IndexItem {
             id,
             title: &c.title,
             publication: c.publication.as_deref(),
             minutes: c.minutes,
             fetched_at: &fetched,
+            rev,
         });
     }
     cache.entries.retain(|p, _| keep.contains(p));
@@ -587,6 +612,8 @@ pub fn build_with(cands: &[Candidate], vault: &Path, now: u64, cache: &mut NoteC
         docs,
         images,
         skipped,
+        paths,
+        write_socket: None,
     }
 }
 
@@ -913,6 +940,58 @@ mod tests {
         assert_eq!((c.reused, c.rendered), (0, 2));
         build_with(&renamed[..1], &d, t + 50 + NOTE_CACHE_MAX_AGE, &mut c);
         assert_eq!(c.entries.len(), 1);
+    }
+
+    fn revs(b: &Bundle) -> HashMap<String, String> {
+        let v: serde_json::Value = serde_json::from_str(&b.index_json).unwrap();
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["id"].as_str().unwrap().to_string(),
+                    i["rev"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rev_is_stable_and_tracks_doc_and_images() {
+        // empty input is the FNV-1a 64 offset basis; images chain onto the doc bytes
+        assert_eq!(item_rev("", &[]), "cbf29ce484222325");
+        assert_eq!(item_rev("ab", &[vec![1]]), item_rev("ab\u{1}", &[]));
+        assert_ne!(item_rev("ab", &[vec![1]]), item_rev("ab", &[vec![2]]));
+        let d = vault_dir("rev");
+        image::RgbImage::new(4, 4).save(d.join("in/p.png")).unwrap();
+        fs::write(d.join("in/a.md"), "one ![p](p.png)\n").unwrap();
+        fs::write(d.join("in/b.md"), "two\n").unwrap();
+        let cands = vec![cand("in/a.md"), cand("in/b.md")];
+        let mut c = NoteCache::default();
+        let b1 = build_with(&cands, &d, 100, &mut c);
+        // a rebuild with a later fetchedAt keeps every rev; the id -> path map is complete
+        let b2 = build_with(&cands, &d, 200, &mut c);
+        let (r1, r2) = (revs(&b1), revs(&b2));
+        assert_eq!(r1, r2);
+        assert_eq!(r1.len(), 2);
+        assert!(r1.values().all(|r| r.len() == 16
+            && r.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))));
+        assert_eq!(b1.paths[&item_id("in/a.md")], "in/a.md");
+        let (ia, ib) = (item_id("in/a.md"), item_id("in/b.md"));
+        // an image change alone moves that item's rev only
+        image::RgbImage::from_fn(8, 8, |x, _| image::Rgb([x as u8 * 9, 1, 2]))
+            .save(d.join("in/p.png"))
+            .unwrap();
+        let r3 = revs(&build_with(&cands, &d, 300, &mut c));
+        assert_ne!(r3[&ia], r1[&ia]);
+        assert_eq!(r3[&ib], r1[&ib]);
+        // a doc change moves it
+        fs::write(d.join("in/b.md"), "two, edited\n").unwrap();
+        let r4 = revs(&build_with(&cands, &d, 400, &mut c));
+        assert_ne!(r4[&ib], r3[&ib]);
+        assert_eq!(r4[&ia], r3[&ia]);
     }
 
     #[test]

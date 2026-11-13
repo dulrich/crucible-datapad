@@ -1,9 +1,11 @@
 //! Single-threaded HTTP/1.1 server over std `TcpListener`: bearer auth, an in-memory bundle
 //! swapped in by a background [`Builder`] (requests never wait on a rebuild), strict
-//! per-connection timeouts.
+//! per-connection timeouts. GET serves the bundle; the one POST route, `/reading/<id>/read`,
+//! writes the note's `read` frontmatter through the cv daemon (see [`Server::handle_post`]).
 
 use crate::auth::{bearer, ct_eq};
 use crate::bundle::Bundle;
+use crate::cv;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -16,6 +18,8 @@ pub const POLL: Duration = Duration::from_secs(10);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// Largest accepted `POST` body (`{"read":true}` is 14 bytes).
+pub const MAX_BODY_BYTES: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Response {
@@ -62,6 +66,13 @@ fn valid_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// `/reading/<id>/read` -> `id` (query stripped); `None` for any other path.
+fn post_id(path: &str) -> Option<&str> {
+    let path = path.split('?').next()?;
+    let id = path.strip_prefix("/reading/")?.strip_suffix("/read")?;
+    valid_id(id).then_some(id)
+}
+
 fn error(status: u16, msg: &str) -> Response {
     resp(status, &format!("{{\"error\":\"{msg}\"}}"))
 }
@@ -73,6 +84,9 @@ fn reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",
     }
@@ -248,15 +262,132 @@ impl Server {
         }
     }
 
-    /// Serves one connection: bounded read of the request head, one response, close.
+    fn authorized(&self, auth: Option<&str>) -> bool {
+        auth.and_then(bearer)
+            .is_some_and(|t| ct_eq(t.as_bytes(), self.token.as_bytes()))
+    }
+
+    /// Checks before the body is read, in order: bearer (401), `Content-Length` present and
+    /// numeric (400), at most [`MAX_BODY_BYTES`] (413). Returns the item id and body length.
+    /// Only called for a `POST` whose path is the mark-read route.
+    fn precheck_post<'a>(
+        &self,
+        path: &'a str,
+        auth: Option<&str>,
+        content_length: Option<&str>,
+    ) -> Result<(&'a str, usize), Response> {
+        if !self.authorized(auth) {
+            return Err(error(401, "unauthorized"));
+        }
+        let id = post_id(path).ok_or_else(|| error(404, "not found"))?;
+        let len = content_length
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| error(400, "bad content-length"))?;
+        // all digits: a parse failure can only be overflow, i.e. far over the limit
+        let len = len.parse::<usize>().unwrap_or(usize::MAX);
+        if len > MAX_BODY_BYTES {
+            return Err(error(413, "body too large"));
+        }
+        Ok((id, len))
+    }
+
+    /// After the body is read, in order: body shape (400), writes enabled (503), id in the
+    /// current bundle (404), the cv write (200 / 409 / 502). Never waits on the builder.
+    fn finish_post(&self, id: &str, body: &[u8]) -> Response {
+        let Some(value) = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("read").and_then(serde_json::Value::as_bool))
+        else {
+            return error(400, "body must be {\"read\":true|false}");
+        };
+        let bundle = match self.current() {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        let Some(socket) = bundle.write_socket.as_deref() else {
+            return error(503, "writes disabled");
+        };
+        let Some(path) = bundle.paths.get(id) else {
+            return error(404, "not found");
+        };
+        let result = cv::Client::connect(socket)
+            .map_err(cv::WriteError::Other)
+            .and_then(|mut c| c.note_set_bool(path, "read", value));
+        match result {
+            Ok(hash) => resp(200, &serde_json::json!({ "hash": hash }).to_string()),
+            Err(cv::WriteError::Held) => error(409, "note is held by a job"),
+            Err(cv::WriteError::Other(e)) => {
+                eprintln!("datapad-feed: mark-read write failed: {e}");
+                error(502, "vault write failed")
+            }
+        }
+    }
+
+    /// Pure `POST /reading/<id>/read` handler over an already-read body.
+    pub fn handle_post(
+        &self,
+        path: &str,
+        auth: Option<&str>,
+        content_length: Option<&str>,
+        body: &[u8],
+    ) -> Response {
+        match self.precheck_post(path, auth, content_length) {
+            Ok((id, len)) if body.len() == len => self.finish_post(id, body),
+            Ok(_) => error(400, "body length mismatch"),
+            Err(r) => r,
+        }
+    }
+
+    fn serve_post(
+        &self,
+        stream: &mut TcpStream,
+        head: &[u8],
+        extra: &[u8],
+        path: &str,
+        auth: Option<&str>,
+        start: Instant,
+    ) -> Response {
+        let cl = header(head, "content-length");
+        let (id, len) = match self.precheck_post(path, auth, cl.as_deref()) {
+            Ok(x) => x,
+            Err(r) => {
+                // Take the (bounded) body the client is still sending so closing the socket
+                // does not reset the connection and lose this response.
+                let want = cl
+                    .and_then(|c| c.trim().parse::<usize>().ok())
+                    .unwrap_or(MAX_BODY_BYTES);
+                drain(stream, want.min(1024).saturating_sub(extra.len()));
+                return r;
+            }
+        };
+        match read_body(stream, extra, len, start) {
+            Some(body) => self.finish_post(id, &body),
+            None => error(400, "bad request body"),
+        }
+    }
+
+    /// Serves one connection: bounded read of the request head (and, for the mark-read POST,
+    /// its body, within the same deadline), one response, close.
     pub fn serve_one(&mut self, mut stream: TcpStream) {
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-        let r = match read_head(&mut stream) {
-            Some(head) => match parse_head(&head) {
-                Some((m, p, a)) => self.handle(&m, &p, a.as_deref()),
-                None => error(400, "bad request"),
-            },
+        let start = Instant::now();
+        let r = match read_head(&mut stream, start) {
+            Some(buf) => {
+                let split = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map_or(buf.len(), |i| i + 4);
+                let (head, extra) = buf.split_at(split);
+                match parse_head(head) {
+                    Some((m, p, a)) if m == "POST" && post_id(&p).is_some() => {
+                        self.serve_post(&mut stream, head, extra, &p, a.as_deref(), start)
+                    }
+                    Some((m, p, a)) => self.handle(&m, &p, a.as_deref()),
+                    None => error(400, "bad request"),
+                }
+            }
             None => return,
         };
         let head = format!(
@@ -288,8 +419,7 @@ impl Server {
 }
 
 /// Reads up to the blank line ending the request head; `None` on timeout, overflow or EOF.
-fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    let start = Instant::now();
+fn read_head(stream: &mut TcpStream, start: Instant) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -304,6 +434,47 @@ fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }
+}
+
+/// Reads exactly `len` body bytes (`extra` = bytes already received after the head); `None` on
+/// timeout, EOF or when the deadline since `start` passes.
+fn read_body(stream: &mut TcpStream, extra: &[u8], len: usize, start: Instant) -> Option<Vec<u8>> {
+    let mut body = extra.to_vec();
+    body.truncate(len);
+    let mut chunk = [0u8; 256];
+    while body.len() < len {
+        if start.elapsed() > REQUEST_DEADLINE {
+            return None;
+        }
+        let want = (len - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+        }
+    }
+    Some(body)
+}
+
+/// Best-effort discard of up to `n` more bytes (short timeout; never an error).
+fn drain(stream: &mut TcpStream, mut n: usize) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let mut chunk = [0u8; 256];
+    while n > 0 {
+        match stream.read(&mut chunk[..n.min(256)]) {
+            Ok(0) | Err(_) => return,
+            Ok(k) => n -= k,
+        }
+    }
+}
+
+/// First header named `name` (case-insensitive) in a request head.
+fn header(head: &[u8], name: &str) -> Option<String> {
+    let text = std::str::from_utf8(head).ok()?;
+    text.split("\r\n")
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim().to_string())
 }
 
 /// `(method, path, authorization)` from a request head.
@@ -422,6 +593,42 @@ mod tests {
         assert_eq!(s.handle("GET", "/reading/abc123", AUTH).status, 404);
         assert_eq!(s.handle("POST", "/reading/index.json", AUTH).status, 405);
         assert_eq!(s.handle("GET", "/reading/index.json?x=1", AUTH).status, 200);
+    }
+
+    #[test]
+    fn post_check_order_without_cv() {
+        let (s, slot) = fresh();
+        let path = "/reading/abc123/read";
+        let ok: &[u8] = br#"{"read":true}"#;
+        let cl = Some("13");
+        assert_eq!(s.handle_post(path, None, cl, ok).status, 401);
+        assert_eq!(s.handle_post(path, AUTH, None, ok).status, 400);
+        assert_eq!(s.handle_post(path, AUTH, Some("-1"), ok).status, 400);
+        assert_eq!(
+            s.handle_post(path, AUTH, Some("257"), &[b' '; 257]).status,
+            413
+        );
+        assert_eq!(
+            s.handle_post(path, AUTH, Some("99999999999999999999999"), ok)
+                .status,
+            413
+        );
+        assert_eq!(s.handle_post(path, AUTH, Some("4"), b"nope").status, 400);
+        assert_eq!(s.handle_post(path, AUTH, Some("5"), b"{}   ").status, 400);
+        // fresh() has no write socket: 503 before any id lookup
+        let r = s.handle_post("/reading/zzz/read", AUTH, cl, ok);
+        assert_eq!(
+            (r.status, r.text()),
+            (503, "{\"error\":\"writes disabled\"}".into())
+        );
+        // writes on, unknown id: 404 (no cv connection is attempted)
+        let mut b = bundle(1000, "1");
+        b.write_socket = Some("/nonexistent/cv.sock".into());
+        b.paths.insert("abc123".into(), "in/a.md".into());
+        *slot.lock().unwrap() = Some(Arc::new(b));
+        assert_eq!(s.handle_post("/reading/zzz/read", AUTH, cl, ok).status, 404);
+        // known id but the daemon is unreachable: 502
+        assert_eq!(s.handle_post(path, AUTH, cl, ok).status, 502);
     }
 
     #[test]

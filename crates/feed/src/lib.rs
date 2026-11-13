@@ -98,12 +98,41 @@ pub fn fetch_bundle(
     if !sources.is_empty() && failed == sources.len() {
         return Err("every reading source failed".into());
     }
-    Ok(bundle::build_with(
-        &bundle::merge(lists),
-        &vault,
-        now,
-        cache,
-    ))
+    let mut b = bundle::build_with(&bundle::merge(lists), &vault, now, cache);
+    let enabled = writes_enabled(&vault, client.vault_root.as_deref());
+    note_write_state(enabled);
+    if enabled {
+        b.write_socket = Some(socket.to_path_buf());
+    }
+    Ok(b)
+}
+
+/// Mark-read writes are allowed only when the exporter's effective vault root and the root the
+/// daemon reported in `hello` canonicalize to the same directory (a served document and the
+/// file the daemon mutates must be one file). Unresolvable paths disable writes.
+pub fn writes_enabled(effective: &Path, daemon_root: Option<&str>) -> bool {
+    let Some(d) = daemon_root else { return false };
+    match (std::fs::canonicalize(effective), std::fs::canonicalize(d)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Logs the write-enabled state at start and whenever it changes (not on every rebuild).
+fn note_write_state(enabled: bool) {
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let new = if enabled { 1 } else { 2 };
+    if STATE.swap(new, SeqCst) != new {
+        eprintln!(
+            "datapad-feed: mark-read writes {}",
+            if enabled {
+                "enabled"
+            } else {
+                "disabled (export root differs from the daemon vault root)"
+            }
+        );
+    }
 }
 
 /// Diagnostic: view ids, per-source row counts and the schema (column keys, roles) of each
@@ -165,4 +194,20 @@ pub fn probe_views(socket: &Path, sources: &[Source], now: u64) -> Result<String
         merged.iter().filter(|c| c.minutes.is_some()).count(),
     );
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::writes_enabled;
+
+    #[test]
+    fn write_root_guard() {
+        let d = std::env::temp_dir().join(format!("dpfeed-root-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let (a, via) = (d.clone(), d.join("sub/..")); // same directory, spelled differently
+        assert!(writes_enabled(&a, via.to_str()));
+        assert!(!writes_enabled(&a, d.join("sub").to_str()));
+        assert!(!writes_enabled(&a, None));
+        assert!(!writes_enabled(&a, Some("/nonexistent/vault")));
+    }
 }

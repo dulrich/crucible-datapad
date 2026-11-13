@@ -7,7 +7,8 @@ pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault D
 \x20      datapad-feed [--help | --build | --version]\n\
 \n\
 Serves the unread reading lists from the crucible-vault daemon as bearer-authenticated JSON for\n\
-the Kindle datapad: GET /reading/index.json and GET /reading/<id>.json.\n\
+the Kindle datapad: GET /reading/index.json and GET /reading/<id>.json, and\n\
+POST /reading/<id>/read {\"read\":true|false} (writes the note's `read` frontmatter through the daemon).\n\
 \n\
   --source SPEC    a reading source, repeatable: '<view file>#<view name>[|day][|created-desc]'\n\
                    (day: run per day note for the last 30 days; created-desc: newest first).\n\

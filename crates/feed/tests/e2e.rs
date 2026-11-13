@@ -1,7 +1,7 @@
 //! End to end: fake cv JSON-RPC server on a temp Unix socket + synthetic vault + real TCP
 //! listener on 127.0.0.1:0. All note text is invented.
 
-use datapad_feed::bundle::{default_sources, NoteCache};
+use datapad_feed::bundle::{default_sources, item_id, NoteCache};
 use datapad_feed::cv::{watch_forever, Changes};
 use datapad_feed::{fetch_bundle, http, timeutil};
 use serde_json::{json, Value};
@@ -101,6 +101,18 @@ fn works() -> Value {
     })
 }
 
+/// `note_set_bool` params the fake daemon received (only `mark_read_*` tests write).
+static WRITES: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+/// Every method the exporter may send.
+const ALLOWED_METHODS: [&str; 5] = [
+    "hello",
+    "subscribe",
+    "views_list",
+    "view_run",
+    "note_set_bool",
+];
+
 /// Fake daemon: records every method it receives; accepts connections until the process ends.
 fn fake_cv(sock: &Path, methods: Arc<Mutex<Vec<String>>>, vault_root: String) {
     let l = UnixListener::bind(sock).unwrap();
@@ -157,6 +169,22 @@ fn fake_cv(sock: &Path, methods: Arc<Mutex<Vec<String>>>, vault_root: String) {
                                 "works#Unread" => works(),
                                 other => panic!("unexpected view {other}"),
                             }
+                        }
+                        "note_set_bool" => {
+                            let p = req["params"].clone();
+                            let path = p["path"].as_str().unwrap().to_string();
+                            WRITES.lock().unwrap().push(p);
+                            // inbox/two.md is held by a job, inbox/five.md is gone
+                            let err = match path.as_str() {
+                                "inbox/two.md" => Some((1007, "held")),
+                                "inbox/five.md" => Some((1004, "not found")),
+                                _ => None,
+                            };
+                            if let Some((code, msg)) = err {
+                                writeln!(w, "{}", json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":code,"message":msg}})).unwrap();
+                                continue;
+                            }
+                            json!({"hash": format!("h-{path}")})
                         }
                         _ => {
                             writeln!(w, "{}", json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32601,"message":"nope"}})).unwrap();
@@ -342,11 +370,199 @@ fn full_stack() {
     );
     h.join().unwrap();
 
-    // only read-only methods were ever sent
+    // the GET path never writes: only the read methods were sent
     let seen = methods.lock().unwrap();
     assert!(seen
         .iter()
-        .all(|m| ["hello", "subscribe", "views_list", "view_run"].contains(&m.as_str())));
+        .all(|m| ["hello", "subscribe", "view_run"].contains(&m.as_str())));
+    // every served item carries a 16-hex rev
+    assert!(idx["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["rev"].as_str().is_some_and(|r| r.len() == 16)));
+}
+
+/// A raw HTTP exchange with explicit headers and body; returns `(status, body)`.
+fn raw(
+    addr: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    cl: Option<&str>,
+    body: &[u8],
+) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    let cl = cl.map_or(String::new(), |c| format!("Content-Length: {c}\r\n"));
+    s.write_all(format!("{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}{cl}\r\n").as_bytes())
+        .unwrap();
+    s.write_all(body).unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    (
+        head.split(' ').nth(1).unwrap().parse().unwrap(),
+        body.to_string(),
+    )
+}
+
+/// Serves `n` connections from `slot` on a thread; returns the address and the join handle.
+fn serve_n(slot: http::Slot, n: usize) -> (String, std::thread::JoinHandle<()>) {
+    let mut server = http::Server::new("sekrit".into(), slot);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let h = std::thread::spawn(move || {
+        for _ in 0..n {
+            let (s, _) = listener.accept().unwrap();
+            server.serve_one(s);
+        }
+    });
+    (addr, h)
+}
+
+fn bundle_for(sock: &Path, vault: Option<&Path>) -> http::Slot {
+    let b = fetch_bundle(
+        sock,
+        vault,
+        &default_sources(),
+        t0(),
+        &mut NoteCache::default(),
+    )
+    .unwrap();
+    Arc::new(Mutex::new(Some(Arc::new(b))))
+}
+
+#[test]
+fn mark_read_write_round_trip_and_error_mapping() {
+    let root = tmpdir("mark");
+    let vault = root.join("vault");
+    write_vault(&vault);
+    let sock = root.join("cv.sock");
+    let methods = Arc::new(Mutex::new(Vec::new()));
+    fake_cv(&sock, methods.clone(), vault.to_string_lossy().into_owned());
+    let slot = bundle_for(&sock, None);
+    let url = |n: &str| format!("/reading/{}/read", item_id(n));
+    let (one, two, five) = (
+        url("inbox/one.md"),
+        url("inbox/two.md"),
+        url("inbox/five.md"),
+    );
+    let on = br#"{"read":true}"#;
+    let (addr, h) = serve_n(slot, 17);
+    let tok = Some("sekrit");
+    let post = |path: &str, t: Option<&str>, cl: Option<&str>, body: &[u8]| {
+        raw(&addr, "POST", path, t, cl, body)
+    };
+    let len = |b: &[u8]| Some(b.len().to_string());
+
+    // 401: no / bad token (checked before the body is looked at)
+    assert_eq!(post(&one, None, len(on).as_deref(), on).0, 401);
+    assert_eq!(post(&one, Some("nope"), len(on).as_deref(), on).0, 401);
+    // 200: writes {path, key, value} with the path taken from the bundle, never the client
+    let (st, body) = post(&one, tok, len(on).as_deref(), on);
+    assert_eq!((st, body.as_str()), (200, r#"{"hash":"h-inbox/one.md"}"#));
+    let off = br#"{"read":false}"#;
+    assert_eq!(post(&one, tok, len(off).as_deref(), off).0, 200);
+    assert_eq!(
+        *WRITES.lock().unwrap(),
+        [
+            json!({"path": "inbox/one.md", "key": "read", "value": true}),
+            json!({"path": "inbox/one.md", "key": "read", "value": false}),
+        ]
+    );
+    // 404 unknown id; 409 HELD; 502 any other cv error
+    assert_eq!(
+        post("/reading/deadbeef/read", tok, len(on).as_deref(), on).0,
+        404
+    );
+    assert_eq!(post(&two, tok, len(on).as_deref(), on).0, 409);
+    assert_eq!(post(&five, tok, len(on).as_deref(), on).0, 502);
+    // 413: over 256 bytes
+    let big = vec![b' '; 257];
+    assert_eq!(post(&one, tok, len(&big).as_deref(), &big).0, 413);
+    // 400: missing / invalid Content-Length, non-JSON, wrong shape; no coercion
+    assert_eq!(post(&one, tok, None, on).0, 400);
+    assert_eq!(post(&one, tok, Some("12x"), on).0, 400);
+    assert_eq!(post(&one, tok, Some("8"), b"not json").0, 400);
+    for bad in [
+        &br#"{"read":"true"}"#[..],
+        br#"{"read":1}"#,
+        br#"{}"#,
+        br#"[true]"#,
+    ] {
+        assert_eq!(post(&one, tok, len(bad).as_deref(), bad).0, 400);
+    }
+    // order: body validation precedes the id lookup
+    assert_eq!(
+        post("/reading/deadbeef/read", tok, Some("8"), b"not json").0,
+        400
+    );
+    // 405: POST anywhere else
+    assert_eq!(
+        raw(&addr, "POST", "/reading/index.json", tok, None, b"").0,
+        405
+    );
+    h.join().unwrap();
+    assert_eq!(
+        WRITES.lock().unwrap().len(),
+        4,
+        "only valid, known, enabled requests reach cv"
+    );
+    let seen = methods.lock().unwrap();
+    assert!(seen.iter().all(|m| ALLOWED_METHODS.contains(&m.as_str())));
+    assert_eq!(seen.iter().filter(|m| *m == "note_set_bool").count(), 4);
+}
+
+#[test]
+fn mark_read_disabled_when_export_root_is_not_the_daemon_root() {
+    let root = tmpdir("mark503");
+    let vault = root.join("vault");
+    write_vault(&vault);
+    // a different directory with the same notes is what the exporter serves
+    let other = root.join("other");
+    write_vault(&other);
+    let sock = root.join("cv.sock");
+    let methods = Arc::new(Mutex::new(Vec::new()));
+    fake_cv(&sock, methods.clone(), vault.to_string_lossy().into_owned());
+    let slot = bundle_for(&sock, Some(&other));
+    let id = item_id("inbox/one.md");
+    assert!(slot
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .docs
+        .contains_key(&id));
+    let (addr, h) = serve_n(slot, 4);
+    let path = format!("/reading/{id}/read");
+    let ok = br#"{"read":true}"#;
+    let (st, body) = raw(&addr, "POST", &path, Some("sekrit"), Some("13"), ok);
+    assert_eq!((st, body.as_str()), (503, r#"{"error":"writes disabled"}"#));
+    // 503 precedes the id lookup; 400 and 401 precede 503
+    assert_eq!(
+        raw(
+            &addr,
+            "POST",
+            "/reading/deadbeef/read",
+            Some("sekrit"),
+            Some("13"),
+            ok
+        )
+        .0,
+        503
+    );
+    assert_eq!(
+        raw(&addr, "POST", &path, Some("sekrit"), Some("8"), b"not json").0,
+        400
+    );
+    assert_eq!(raw(&addr, "POST", &path, None, Some("13"), ok).0, 401);
+    h.join().unwrap();
+    assert!(
+        !methods.lock().unwrap().iter().any(|m| m == "note_set_bool"),
+        "no cv write while disabled"
+    );
 }
 
 #[test]

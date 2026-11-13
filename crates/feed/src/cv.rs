@@ -1,6 +1,8 @@
 //! Minimal crucible-vault JSON-RPC 2.0 client (newline-delimited, Unix stream) and the
-//! slice of `ViewResult` this exporter reads. Only `hello`, `subscribe`, `views_list` and
-//! `view_run` are ever sent (all read-only).
+//! slice of `ViewResult` this exporter reads. Only `hello`, `subscribe`, `views_list`,
+//! `view_run` and `note_set_bool` are ever sent. The first four are read-only; the one write is
+//! `note_set_bool` (the mark-read route sets frontmatter `read`, on a path from the exporter's
+//! own bundle).
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -65,6 +67,21 @@ impl ViewResult {
     }
 }
 
+/// A failed call: message, and the JSON-RPC error code when the daemon returned one.
+struct RpcError(String, Option<i64>);
+
+/// cv error code: a daemon job owns the note.
+pub const CODE_HELD: i64 = 1007;
+
+/// Why a `note_set_bool` failed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WriteError {
+    /// The note is held by a daemon job (`HELD`, 1007).
+    Held,
+    /// Anything else (connect failure, `NOT_FOUND`, protocol error).
+    Other(String),
+}
+
 pub struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -98,6 +115,11 @@ impl Client {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_rpc(method, params).map_err(|e| e.0)
+    }
+
+    /// Like `call`, keeping the JSON-RPC error code of an error response.
+    fn call_rpc(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
         let id = self.next_id;
         self.next_id += 1;
         let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method});
@@ -108,17 +130,18 @@ impl Client {
         line.push('\n');
         self.writer
             .write_all(line.as_bytes())
-            .map_err(|e| format!("cv write: {e}"))?;
+            .map_err(|e| RpcError(format!("cv write: {e}"), None))?;
         loop {
             let mut buf = String::new();
             let n = self
                 .reader
                 .read_line(&mut buf)
-                .map_err(|e| format!("cv read: {e}"))?;
+                .map_err(|e| RpcError(format!("cv read: {e}"), None))?;
             if n == 0 {
-                return Err("cv socket closed".into());
+                return Err(RpcError("cv socket closed".into(), None));
             }
-            let v: Value = serde_json::from_str(buf.trim()).map_err(|e| format!("cv json: {e}"))?;
+            let v: Value = serde_json::from_str(buf.trim())
+                .map_err(|e| RpcError(format!("cv json: {e}"), None))?;
             if v.get("id") != Some(&json!(id)) {
                 continue; // notification or stray frame
             }
@@ -127,7 +150,8 @@ impl Client {
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("error");
-                return Err(format!("cv {method}: {msg}"));
+                let code = err.get("code").and_then(Value::as_i64);
+                return Err(RpcError(format!("cv {method}: {msg}"), code));
             }
             return Ok(v.get("result").cloned().unwrap_or(Value::Null));
         }
@@ -137,6 +161,29 @@ impl Client {
         let r = self.call("views_list", Value::Null)?;
         let ids = r.get("view_ids").cloned().unwrap_or(Value::Null);
         serde_json::from_value(ids).map_err(|e| format!("views_list shape: {e}"))
+    }
+
+    /// Sets frontmatter `key` to a boolean on the vault-relative note `path`; returns the new
+    /// content `hash`. The exporter's only write.
+    pub fn note_set_bool(
+        &mut self,
+        path: &str,
+        key: &str,
+        value: bool,
+    ) -> Result<String, WriteError> {
+        let r = self
+            .call_rpc(
+                "note_set_bool",
+                json!({"path": path, "key": key, "value": value}),
+            )
+            .map_err(|e| match e.1 {
+                Some(CODE_HELD) => WriteError::Held,
+                _ => WriteError::Other(e.0),
+            })?;
+        r.get("hash")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| WriteError::Other("note_set_bool: no hash in response".into()))
     }
 
     pub fn view_run(
