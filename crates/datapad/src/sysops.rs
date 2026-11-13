@@ -12,6 +12,9 @@ use crate::logf;
 
 pub const PILLOW: &str = "com.lab126.pillow";
 pub const POWERD: &str = "com.lab126.powerd";
+/// Raw sysfs brightness; `0` is fully dark, any `flIntensity` write rewrites it (findings doc
+/// `references/kindle-pw3-backlight-off-2026-11-13.md`).
+pub const BACKLIGHT_BRIGHTNESS: &str = "/sys/class/backlight/max77696-bl/brightness";
 pub const APPMGRD: &str = "com.lab126.appmgrd";
 pub const HOME_APP: &str = "app://com.lab126.booklet.home";
 pub const FB: &str = "/dev/fb0";
@@ -36,6 +39,8 @@ pub trait SystemOps {
     fn light_snapshot_read(&mut self) -> Option<u8>;
     /// Remove the snapshot (absent is fine).
     fn light_snapshot_remove(&mut self) -> Result<(), String>;
+    /// Write `0` to the sysfs backlight brightness: fully dark (`flIntensity 0` leaves a faint glow).
+    fn backlight_off(&mut self) -> Result<(), String>;
 }
 
 fn step(name: &str, r: Result<(), String>) -> bool {
@@ -87,6 +92,26 @@ fn snapshot_light(ops: &mut dyn SystemOps) -> bool {
     }
 }
 
+/// Power-key light handling. With `ok`: sets `flIntensity` to `level`, then on away also writes sysfs
+/// brightness 0 (fully dark); on back the `flIntensity` write alone turns the light on. Failures are
+/// logged, never fatal. Without `ok` (no valid snapshot) light control is off.
+pub fn apply_away_light(ops: &mut dyn SystemOps, ok: bool, away: bool, level: u8) {
+    if !ok {
+        logf!("light {level}: skipped (no valid snapshot, control off)");
+        return;
+    }
+    match ops.lipc_set(POWERD, "flIntensity", &level.to_string()) {
+        Ok(()) => logf!("light: flIntensity {level}"),
+        Err(e) => logf!("light: flIntensity {level} FAILED: {e}"),
+    }
+    if away {
+        match ops.backlight_off() {
+            Ok(()) => logf!("light: backlight off (sysfs)"),
+            Err(e) => logf!("light: backlight off FAILED: {e}"),
+        }
+    }
+}
+
 /// Takeover, pinned order: remove any stale light snapshot → pillow disable → STOP awesome → STOP
 /// volumd → preventScreenSaver 1 → light snapshot → save fb → grab touch. Stops at the first failure and
 /// returns it (the caller then restores); a failed light snapshot is not a failure. `Ok(light_ok)`.
@@ -132,6 +157,8 @@ pub fn restore(ops: &mut dyn SystemOps, done: &AtomicBool) -> bool {
         "preventScreenSaver 0",
         ops.lipc_set(POWERD, "preventScreenSaver", "0"),
     );
+    // The lipc flIntensity write below also undoes `backlight_off` (measured, findings doc
+    // references/kindle-pw3-backlight-off-2026-11-13.md); no separate knob-undo write is needed.
     match ops.light_snapshot_read() {
         Some(v) => {
             step(
@@ -306,6 +333,11 @@ impl SystemOps for RealOps {
     fn light_snapshot_remove(&mut self) -> Result<(), String> {
         remove_light_file(Path::new(LIGHT_FILE))
     }
+
+    fn backlight_off(&mut self) -> Result<(), String> {
+        std::fs::write(BACKLIGHT_BRIGHTNESS, "0")
+            .map_err(|e| format!("write {BACKLIGHT_BRIGHTNESS}: {e}"))
+    }
 }
 
 #[cfg(test)]
@@ -376,6 +408,9 @@ pub(crate) mod tests {
             self.rec("snapshot remove".into())?;
             self.snapshot = None;
             Ok(())
+        }
+        fn backlight_off(&mut self) -> Result<(), String> {
+            self.rec("backlight off".into())
         }
     }
 
@@ -509,6 +544,54 @@ pub(crate) mod tests {
         f.calls.clear();
         assert!(restore(&mut f, &AtomicBool::new(false)));
         assert_eq!(f.calls, RESTORE);
+    }
+
+    #[test]
+    fn away_light_sets_intensity_then_backlight_off() {
+        let mut f = Fake::default();
+        apply_away_light(&mut f, true, true, 0);
+        assert_eq!(
+            f.calls,
+            ["set com.lab126.powerd flIntensity 0", "backlight off"]
+        );
+    }
+
+    #[test]
+    fn back_light_sets_intensity_only() {
+        let mut f = Fake::default();
+        apply_away_light(&mut f, true, false, 7);
+        assert_eq!(f.calls, ["set com.lab126.powerd flIntensity 7"]);
+    }
+
+    #[test]
+    fn light_without_snapshot_does_nothing() {
+        let mut f = Fake::default();
+        apply_away_light(&mut f, false, true, 0);
+        apply_away_light(&mut f, false, false, 7);
+        assert!(f.calls.is_empty());
+    }
+
+    #[test]
+    fn away_light_failure_is_not_fatal_and_still_goes_dark() {
+        let mut f = Fake {
+            fail: vec!["set com.lab126.powerd flIntensity 0".into()],
+            ..Fake::default()
+        };
+        apply_away_light(&mut f, true, true, 0);
+        assert_eq!(
+            f.calls,
+            ["set com.lab126.powerd flIntensity 0", "backlight off"]
+        );
+    }
+
+    #[test]
+    fn restore_after_away_undoes_dark_via_snapshot() {
+        let mut f = Fake::lit("5");
+        assert_eq!(takeover(&mut f), Ok(true));
+        apply_away_light(&mut f, true, true, 0);
+        f.calls.clear();
+        assert!(restore(&mut f, &AtomicBool::new(false)));
+        assert_eq!(f.calls, restore_with_light(5));
     }
 
     #[test]

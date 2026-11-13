@@ -962,7 +962,7 @@ fn ms_since(from: Instant, to: Option<Instant>) -> String {
     )
 }
 
-fn set_light(ops: &mut RealOps, ok: bool, level: u8) {
+fn set_light(ops: &mut dyn SystemOps, ok: bool, level: u8) {
     if !ok {
         logf!("light {level}: skipped (no valid snapshot, control off)");
         return;
@@ -1139,7 +1139,7 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
             let step = power_press(away, levels[s.light as usize]);
             away = step.away;
             logf!("power key: {}", if away { "away" } else { "back" });
-            set_light(&mut ops, light_ok, step.light);
+            sysops::apply_away_light(&mut ops, light_ok, away, step.light);
             if away {
                 net.drop_prefetch();
             }
