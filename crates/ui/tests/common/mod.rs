@@ -1,0 +1,183 @@
+//! Synthetic fixtures (no real data), shared by the tests and the preview example.
+#![allow(dead_code)]
+
+use feeds::cache::Cached;
+use feeds::models::*;
+use ui::{DashboardInput, DeviceStatus, Feed};
+
+fn cached<T>(value: T, age_secs: u64) -> Cached<T> {
+    Cached {
+        value,
+        fetched_at: 1_000_000,
+        age_secs,
+    }
+}
+
+pub fn forecast() -> Forecast {
+    let hours = (0..30)
+        .map(|h| Hour {
+            time: format!("2026-11-12T{:02}:00", (14 + h) % 24),
+            temp: Some(12.0 - (h % 9) as f64),
+            icon: None,
+        })
+        .collect();
+    let day = |d: u32, hi, lo, p| Day {
+        date: format!("2026-11-{d:02}"),
+        hi: Some(hi),
+        lo: Some(lo),
+        precip_chance: Some(p),
+        precip_mm: None,
+        sunrise: Some(format!("2026-11-{d:02}T07:08")),
+        sunset: Some(format!("2026-11-{d:02}T16:21")),
+        label: None,
+        icon: None,
+    };
+    Forecast {
+        location: Some(Location {
+            name: Some("Testville".into()),
+        }),
+        stale: false,
+        fetched_at: None,
+        now: Some(Now {
+            temp: Some(11.6),
+            label: Some("Partly cloudy".into()),
+            icon: None,
+        }),
+        days: vec![
+            day(12, 13.0, 4.0, 40.0),
+            day(13, 11.0, 3.0, 10.0),
+            day(14, 9.0, 1.0, 65.0),
+            day(15, 8.0, 0.0, 20.0),
+            day(16, 10.0, 2.0, 0.0),
+        ],
+        hours,
+        moon: Some(Moon {
+            phase: Some("waxing-gibbous".into()),
+            illumination: Some(73.0),
+        }),
+    }
+}
+
+pub fn rate_limits() -> RateLimits {
+    let w = |k: &str, p, r: Option<&str>| RateWindow {
+        window_key: k.into(),
+        label: None,
+        used_percent: Some(p),
+        resets_at: r.map(str::to_string),
+    };
+    RateLimits {
+        sources: vec![
+            RateSource {
+                source: "claude".into(),
+                windows: vec![
+                    w("primary_5h", 41.5, Some("2026-11-12T18:30:00Z")),
+                    w("week_all", 63.0, Some("2026-11-15T09:00:00Z")),
+                ],
+            },
+            RateSource {
+                source: "codex".into(),
+                windows: vec![w("primary_5h", 12.0, None), w("secondary_week", 88.0, None)],
+            },
+        ],
+    }
+}
+
+pub fn daily() -> Daily {
+    Daily {
+        total_tokens: Some(12_345_678),
+        cost_usd: Some(8.25),
+        calls: Some(412),
+    }
+}
+
+pub fn status() -> Status {
+    let host = |id: &str, ok, n| Host {
+        host_id: id.into(),
+        ok,
+        services: vec![serde_json::Value::Null; n],
+    };
+    Status {
+        hosts: vec![host("alpha", true, 12), host("beta", false, 3)],
+    }
+}
+
+pub fn entries(n: usize) -> ReadingIndex {
+    ReadingIndex {
+        items: (0..n)
+            .map(|i| ReadingEntry {
+                id: format!("item-{i}"),
+                title: format!(
+                    "Synthetic reading item number {i}: a moderately long title that wraps"
+                ),
+                publication: if i % 3 == 2 {
+                    None
+                } else {
+                    Some(format!("Publication {i}"))
+                },
+                minutes: if i % 4 == 3 { None } else { Some(3 + i as u32) },
+                fetched_at: "2026-11-12T10:00:00Z".into(),
+            })
+            .collect(),
+    }
+}
+
+/// A multi-page synthetic item: `paras` paragraphs plus a heading, list items and a quote.
+pub fn item(title: &str, paras: usize) -> ReadingItem {
+    let blk = |kind, text: &str, level| Block {
+        kind,
+        text: text.to_string(),
+        level,
+    };
+    let mut blocks = vec![blk(BlockKind::Heading, "A synthetic heading", Some(2))];
+    for i in 0..paras {
+        blocks.push(blk(
+            BlockKind::Paragraph,
+            &format!("Paragraph {i}. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat."),
+            None,
+        ));
+        if i % 4 == 1 {
+            blocks.push(blk(BlockKind::ListItem, "A list item that is long enough to need a second line when it is rendered at body size", None));
+            blocks.push(blk(
+                BlockKind::Quote,
+                "A quoted passage, set in medium weight with a bar at its left edge.",
+                None,
+            ));
+            blocks.push(blk(BlockKind::Other, "skipped", None));
+        }
+    }
+    ReadingItem {
+        id: "item-0".into(),
+        title: title.into(),
+        publication: Some("Synthetic Press".into()),
+        blocks,
+    }
+}
+
+pub fn device() -> DeviceStatus {
+    DeviceStatus {
+        battery_pct: Some(87),
+        wifi: "off".into(),
+        last_refresh: Some("14:02".into()),
+    }
+}
+
+/// `age_secs` of 0 renders every feed fresh; a large age makes every feed stale; `None` makes all missing.
+pub fn dashboard_input(age: Option<u64>) -> DashboardInput {
+    fn feed<T>(v: T, age: Option<u64>) -> Feed<T> {
+        match age {
+            None => Feed::Missing(Some("no cache yet".into())),
+            Some(a) if a >= 3600 => Feed::Stale(cached(v, a)),
+            Some(a) => Feed::Fresh(cached(v, a)),
+        }
+    }
+    DashboardInput {
+        clock: "14:05".into(),
+        date: "Thursday 12 November".into(),
+        device: device(),
+        weather: feed(forecast(), age),
+        rate_limits: feed(rate_limits(), age),
+        daily: feed(daily(), age),
+        status: feed(status(), age),
+        reading: feed(entries(5), age),
+    }
+}

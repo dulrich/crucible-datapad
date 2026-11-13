@@ -1,0 +1,466 @@
+//! Cards dashboard (layout follows `references/spikes/2026-11-12-cards`).
+
+use crate::text::{Fonts, Weight};
+use crate::{frame_rect, CardId, Feed, Frame, Target, HEIGHT, WIDTH};
+use feeds::models::{Daily, Forecast, RateLimits, ReadingIndex, Status};
+use screen::{Rect, Surface};
+
+const M: i32 = 40;
+const W: i32 = WIDTH as i32;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceStatus {
+    pub battery_pct: Option<u8>,
+    pub wifi: String,
+    pub last_refresh: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DashboardInput {
+    /// "14:05"
+    pub clock: String,
+    /// "Thursday 12 November"
+    pub date: String,
+    pub device: DeviceStatus,
+    pub weather: Feed<Forecast>,
+    pub rate_limits: Feed<RateLimits>,
+    pub daily: Feed<Daily>,
+    pub status: Feed<Status>,
+    pub reading: Feed<ReadingIndex>,
+}
+
+fn n0(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{}°", x.round() as i64),
+        None => "–".to_string(),
+    }
+}
+
+fn pct0(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{}%", x.round() as i64),
+        None => "–".to_string(),
+    }
+}
+
+fn short_time(s: &str) -> &str {
+    if s.as_bytes().get(10) == Some(&b'T') {
+        s.get(11..16).unwrap_or(s)
+    } else {
+        s
+    }
+}
+
+struct Cx<'a> {
+    s: Surface,
+    f: &'a Fonts,
+    targets: Vec<(Rect, Target)>,
+}
+
+impl Cx<'_> {
+    fn text(&mut self, w: Weight, t: &str, px: f32, x: i32, y: i32, g: u8) -> i32 {
+        self.f.draw(&mut self.s, w, t, px, x, y, g)
+    }
+    fn right(&mut self, w: Weight, t: &str, px: f32, x: i32, y: i32, g: u8) {
+        self.f.draw_right(&mut self.s, w, t, px, x, y, g)
+    }
+    /// Draw `t` ellipsized to `max_w`.
+    #[allow(clippy::too_many_arguments)]
+    fn fit(&mut self, w: Weight, t: &str, px: f32, x: i32, y: i32, max_w: i32, g: u8) {
+        let t = self.f.ellipsize(w, t, px, max_w);
+        self.text(w, &t, px, x, y, g);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn fit_right(&mut self, w: Weight, t: &str, px: f32, x: i32, y: i32, max_w: i32, g: u8) {
+        let t = self.f.ellipsize(w, t, px, max_w);
+        self.right(w, &t, px, x, y, g);
+    }
+
+    /// Card frame, title and (optional) status note; registers the hit target.
+    fn card(&mut self, id: CardId, title: &str, r: Rect, note: Option<&str>) {
+        frame_rect(&mut self.s, r, 3, 0);
+        self.text(
+            Weight::Bold,
+            &title.to_uppercase(),
+            26.0,
+            r.x + 24,
+            r.y + 44,
+            0x40,
+        );
+        if let Some(n) = note {
+            self.fit_right(
+                Weight::Medium,
+                n,
+                24.0,
+                r.x + r.w as i32 - 24,
+                r.y + 44,
+                r.w as i32 / 2,
+                0x30,
+            );
+        }
+        self.targets.push((r, Target::Card(id)));
+    }
+
+    fn unavailable(&mut self, f: &Feed<impl Sized>, r: Rect) {
+        let cy = r.y + r.h as i32 / 2 + 14;
+        let t = "unavailable";
+        let w = self.f.measure(Weight::Bold, t, 40.0);
+        self.text(Weight::Bold, t, 40.0, r.x + (r.w as i32 - w) / 2, cy, 0x50);
+        if let Feed::Missing(Some(reason)) = f {
+            let mw = r.w as i32 - 48;
+            let t = self.f.ellipsize(Weight::Regular, reason, 24.0, mw);
+            let w = self.f.measure(Weight::Regular, &t, 24.0);
+            self.text(
+                Weight::Regular,
+                &t,
+                24.0,
+                r.x + (r.w as i32 - w) / 2,
+                cy + 40,
+                0x70,
+            );
+        }
+    }
+
+    fn bar(&mut self, label: &str, reset: &str, pct: f64, x: i32, y: i32, w: i32) {
+        self.fit(Weight::Medium, label, 28.0, x, y + 28, 200, 0);
+        if !reset.is_empty() {
+            let t = format!("resets {reset}");
+            self.fit(Weight::Regular, &t, 20.0, x + 205, y + 26, 135, 0x50);
+        }
+        let bx = x + 345;
+        let bw = w - 345 - 110;
+        frame_rect(&mut self.s, Rect::new(bx, y + 4, bw as u32, 30), 2, 0);
+        let fill = ((bw - 8) as f64 * (pct / 100.0).clamp(0.0, 1.0)) as u32;
+        self.s.fill_rect(Rect::new(bx + 4, y + 8, fill, 22), 0x50);
+        self.right(Weight::Bold, &format!("{pct:.0}%"), 28.0, x + w, y + 28, 0);
+    }
+}
+
+fn status_line(d: &DeviceStatus) -> String {
+    let batt = d
+        .battery_pct
+        .map_or("Battery ?".to_string(), |b| format!("Battery {b}%"));
+    let last = d
+        .last_refresh
+        .as_deref()
+        .map_or("never refreshed".to_string(), |t| format!("refreshed {t}"));
+    format!("{batt} · Wi-Fi {} · {last}", d.wifi)
+}
+
+fn moon_words(key: &str) -> String {
+    key.replace('-', " ")
+}
+
+pub fn dashboard(fonts: &Fonts, input: &DashboardInput) -> Frame {
+    let mut c = Cx {
+        s: Surface::new(WIDTH, HEIGHT, 255),
+        f: fonts,
+        targets: Vec::new(),
+    };
+    let mut dynamic = Vec::new();
+    let (x, w) = (M, W - 2 * M);
+
+    // Header: device status line (dynamic), clock (dynamic), date. Stays clear of the exit corner.
+    let status_rect = Rect::new(M, 14, 850, 40);
+    c.fit(
+        Weight::Regular,
+        &status_line(&input.device),
+        24.0,
+        M,
+        44,
+        850,
+        0x50,
+    );
+    dynamic.push(status_rect);
+    c.text(Weight::Bold, &input.clock, 150.0, M, 190, 0);
+    dynamic.push(Rect::new(M - 4, 70, 620, 130));
+    c.fit(
+        Weight::Medium,
+        &input.date,
+        44.0,
+        M + 8,
+        250,
+        W - 2 * M - 8,
+        0x20,
+    );
+    c.targets
+        .push((Rect::new(0, 0, WIDTH, 290), Target::Card(CardId::Clock)));
+
+    weather_card(&mut c, input, Rect::new(x, 290, w as u32, 470));
+    burn_card(&mut c, input, Rect::new(x, 790, w as u32, 360));
+
+    let hw = ((w - 24) / 2) as u32;
+    fleet_card(&mut c, &input.status, Rect::new(x, 1180, hw, 210));
+    reading_card(
+        &mut c,
+        &input.reading,
+        Rect::new(x + hw as i32 + 24, 1180, hw, 210),
+    );
+
+    c.text(
+        Weight::Regular,
+        "Weather data by Open-Meteo.com",
+        22.0,
+        M,
+        HEIGHT as i32 - 22,
+        0x50,
+    );
+    Frame {
+        surface: c.s,
+        dynamic,
+        targets: c.targets,
+    }
+}
+
+fn weather_card(c: &mut Cx, input: &DashboardInput, r: Rect) {
+    let mut note = input.weather.note();
+    if let (None, Some(f)) = (&note, input.weather.value()) {
+        if f.stale {
+            note = Some("stale".to_string());
+        }
+    }
+    let loc = input
+        .weather
+        .value()
+        .and_then(|f| f.location.as_ref())
+        .and_then(|l| l.name.clone());
+    let title_note = match (&loc, &note) {
+        (Some(l), Some(n)) => Some(format!("{l} · {n}")),
+        (Some(l), None) => Some(l.clone()),
+        (None, n) => n.clone(),
+    };
+    c.card(CardId::Weather, "Weather", r, title_note.as_deref());
+    let Some(fc) = input.weather.value() else {
+        c.unavailable(&input.weather, r);
+        return;
+    };
+    let (x, y, w) = (r.x, r.y, r.w as i32);
+    let rx = x + w - 24;
+    let now = fc.now.as_ref();
+    c.text(
+        Weight::Bold,
+        &n0(now.and_then(|n| n.temp)),
+        120.0,
+        x + 24,
+        y + 180,
+        0,
+    );
+    if let Some(l) = now.and_then(|n| n.label.as_deref()) {
+        c.fit(Weight::Medium, l, 36.0, x + 28, y + 230, w / 2 - 60, 0);
+    }
+    if let Some(d0) = fc.days.first() {
+        c.right(
+            Weight::Medium,
+            &format!("H {}  L {}", n0(d0.hi), n0(d0.lo)),
+            34.0,
+            rx,
+            y + 100,
+            0,
+        );
+        c.right(
+            Weight::Regular,
+            &format!("Rain {}", pct0(d0.precip_chance)),
+            30.0,
+            rx,
+            y + 145,
+            0x20,
+        );
+        let rise = d0.sunrise.as_deref().map_or("–", short_time);
+        let set = d0.sunset.as_deref().map_or("–", short_time);
+        c.right(
+            Weight::Regular,
+            &format!("Sun {rise}–{set}"),
+            30.0,
+            rx,
+            y + 190,
+            0x20,
+        );
+    }
+    if let Some(m) = &fc.moon {
+        let phase = m.phase.as_deref().map(moon_words).unwrap_or_default();
+        let il = m.illumination.map_or(String::new(), |i| pct0(Some(i)));
+        c.right(
+            Weight::Regular,
+            format!("Moon {phase} {il}").trim_end(),
+            30.0,
+            rx,
+            y + 235,
+            0x20,
+        );
+    }
+    // Hourly strip.
+    c.s.fill_rect(Rect::new(x + 24, y + 262, (w - 48) as u32, 2), 0x90);
+    let hours: Vec<_> = fc.hours.iter().step_by(4).take(6).collect();
+    let cw = (w - 48) / hours.len().max(1) as i32;
+    for (i, h) in hours.iter().enumerate() {
+        let cx = x + 24 + i as i32 * cw;
+        c.text(
+            Weight::Regular,
+            h.time.get(11..16).unwrap_or("?"),
+            26.0,
+            cx + 10,
+            y + 302,
+            0x30,
+        );
+        c.text(Weight::Bold, &n0(h.temp), 38.0, cx + 10, y + 346, 0);
+    }
+    // Daily strip.
+    c.s.fill_rect(Rect::new(x + 24, y + 366, (w - 48) as u32, 2), 0x90);
+    let dw = (w - 48) / 4;
+    for (i, d) in fc.days.iter().skip(1).take(4).enumerate() {
+        let cx = x + 24 + i as i32 * dw;
+        c.text(
+            Weight::Medium,
+            d.date.get(5..).unwrap_or(&d.date),
+            26.0,
+            cx + 10,
+            y + 404,
+            0x30,
+        );
+        let t = format!("{}/{}  {}", n0(d.hi), n0(d.lo), pct0(d.precip_chance));
+        c.fit(Weight::Regular, &t, 28.0, cx + 10, y + 446, dw - 12, 0);
+    }
+}
+
+fn window_label(source: &str, key: &str, label: Option<&str>) -> String {
+    let short = match key {
+        "week_all" | "secondary_week" => "week",
+        "week_fable" => "week fable",
+        "primary_5h" => "5h",
+        k => label.unwrap_or(k),
+    };
+    format!("{source} {short}")
+}
+
+fn burn_card(c: &mut Cx, input: &DashboardInput, r: Rect) {
+    // A missing rate-limits feed already says so in the card body.
+    let note = match &input.rate_limits {
+        Feed::Missing(_) => None,
+        rl => rl.note().or_else(|| input.daily.note()),
+    };
+    c.card(CardId::TokenBurn, "Token burn", r, note.as_deref());
+    let (x, y, w, h) = (r.x, r.y, r.w as i32, r.h as i32);
+    match input.rate_limits.value() {
+        Some(rl) => {
+            let mut row = y + 70;
+            'outer: for src in &rl.sources {
+                for win in &src.windows {
+                    if row + 46 > y + h - 60 {
+                        break 'outer;
+                    }
+                    let label = window_label(&src.source, &win.window_key, win.label.as_deref());
+                    let reset = win.resets_at.as_deref().map_or("", short_time);
+                    c.bar(
+                        &label,
+                        reset,
+                        win.used_percent.unwrap_or(0.0),
+                        x + 24,
+                        row,
+                        w - 48,
+                    );
+                    row += 46;
+                }
+            }
+        }
+        None => c.unavailable(&input.rate_limits, Rect::new(x, y, r.w, r.h - 60)),
+    }
+    let line = match input.daily.value() {
+        Some(d) => {
+            let tok = d.total_tokens.map_or("–".to_string(), |t| {
+                format!("{:.1}M", t as f64 / 1_000_000.0)
+            });
+            let cost = d.cost_usd.map_or("–".to_string(), |v| format!("${v:.2}"));
+            let calls = d.calls.map_or("–".to_string(), |v| v.to_string());
+            format!("Today {tok} tokens · {cost} · {calls} calls")
+        }
+        None => "Today unavailable".to_string(),
+    };
+    c.fit(Weight::Bold, &line, 32.0, x + 24, y + h - 30, w - 48, 0);
+}
+
+fn fleet_card(c: &mut Cx, feed: &Feed<Status>, r: Rect) {
+    c.card(CardId::Fleet, "Fleet", r, feed.note().as_deref());
+    let (x, y, w, h) = (r.x + 24, r.y, r.w as i32 - 48, r.h as i32);
+    match feed.value() {
+        Some(st) => {
+            const MAX: usize = 3;
+            let mut row = y + 80;
+            for host in st.hosts.iter().take(MAX) {
+                let t = format!(
+                    "{} {} · {} svc",
+                    if host.ok { "OK" } else { "DOWN" },
+                    host.host_id,
+                    host.services.len()
+                );
+                let g = if host.ok { 0 } else { 0x20 };
+                let wt = if host.ok {
+                    Weight::Medium
+                } else {
+                    Weight::Bold
+                };
+                c.fit(wt, &t, 28.0, x, row, w, g);
+                row += 30;
+            }
+            if st.hosts.len() > MAX {
+                c.text(
+                    Weight::Regular,
+                    &format!("+{} more", st.hosts.len() - MAX),
+                    24.0,
+                    x,
+                    row,
+                    0x50,
+                );
+            }
+            if st.hosts.is_empty() {
+                c.text(Weight::Regular, "no hosts reported", 26.0, x, row, 0x50);
+            }
+        }
+        None => c.unavailable(feed, Rect::new(r.x, r.y, r.w, r.h - 30)),
+    }
+    c.fit(
+        Weight::Regular,
+        "/api/fleet: forbidden from 192.168.0.x",
+        20.0,
+        x,
+        r.y + h - 16,
+        w,
+        0x60,
+    );
+}
+
+fn reading_card(c: &mut Cx, feed: &Feed<ReadingIndex>, r: Rect) {
+    c.card(CardId::Reading, "Reading queue", r, feed.note().as_deref());
+    let (x, y, w) = (r.x + 24, r.y, r.w as i32 - 48);
+    match feed.value() {
+        Some(ri) => {
+            let mins: u32 = ri.items.iter().filter_map(|i| i.minutes).sum();
+            c.fit(
+                Weight::Bold,
+                &format!("{} unread · {mins} min", ri.items.len()),
+                32.0,
+                x,
+                y + 96,
+                w,
+                0,
+            );
+            match ri.items.first() {
+                Some(i) => {
+                    let t = format!("Next: {}", i.title);
+                    let lines = c.f.wrap(Weight::Regular, &t, 26.0, w);
+                    for (k, l) in lines.iter().take(2).enumerate() {
+                        let l = if k == 1 && lines.len() > 2 {
+                            c.f.ellipsize(Weight::Regular, &format!("{l} …"), 26.0, w)
+                        } else {
+                            l.clone()
+                        };
+                        c.text(Weight::Regular, &l, 26.0, x, y + 138 + 34 * k as i32, 0x20);
+                    }
+                }
+                None => {
+                    c.text(Weight::Regular, "queue empty", 26.0, x, y + 138, 0x50);
+                }
+            }
+        }
+        None => c.unavailable(feed, r),
+    }
+}
