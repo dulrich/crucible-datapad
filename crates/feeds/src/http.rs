@@ -92,6 +92,27 @@ pub fn get(url: &str, timeout: Duration) -> Result<Response, HttpError> {
 
 /// GET with an optional bearer token. `timeout` bounds connect and each read.
 pub fn get_with(url: &str, timeout: Duration, bearer: Option<&str>) -> Result<Response, HttpError> {
+    request("GET", url, timeout, bearer, None)
+}
+
+/// POST a JSON `body` (sent with `Content-Type: application/json` and `Content-Length`), with the
+/// same URL, bearer, timeout and response rules as [`get_with`]. Non-2xx is `HttpError::Status`.
+pub fn post_json_with(
+    url: &str,
+    timeout: Duration,
+    bearer: Option<&str>,
+    body: &str,
+) -> Result<Response, HttpError> {
+    request("POST", url, timeout, bearer, Some(body))
+}
+
+fn request(
+    method: &str,
+    url: &str,
+    timeout: Duration,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> Result<Response, HttpError> {
     let (host, port, path) = parse_url(url)?;
     if let Some(t) = bearer {
         if t.contains(|c: char| c.is_control()) {
@@ -106,11 +127,18 @@ pub fn get_with(url: &str, timeout: Duration, bearer: Option<&str>) -> Result<Re
     let mut s = TcpStream::connect_timeout(&addr, timeout).map_err(io_err)?;
     s.set_read_timeout(Some(timeout)).map_err(HttpError::Io)?;
     s.set_write_timeout(Some(timeout)).map_err(HttpError::Io)?;
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\n");
     if let Some(t) = bearer {
         req.push_str(&format!("Authorization: Bearer {t}\r\n"));
     }
+    if let Some(b) = body {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            b.len()
+        ));
+    }
     req.push_str("\r\n");
+    req.push_str(body.unwrap_or(""));
     s.write_all(req.as_bytes()).map_err(io_err)?;
     let mut raw = Vec::new();
     Read::by_ref(&mut s)
@@ -277,6 +305,44 @@ mod tests {
             false,
         );
         assert!(matches!(get(&u, T).unwrap_err(), HttpError::Status(503)));
+    }
+
+    #[test]
+    fn post_json_sends_body_and_headers() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let u = format!("http://{}", l.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !got.ends_with(b"{\"read\":true}") {
+                let n = c.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let _ = tx.send(String::from_utf8_lossy(&got).into_owned());
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"hash\":\"h\"}");
+        });
+        let r = post_json_with(
+            &format!("{u}/reading/a/read"),
+            T,
+            Some("tk"),
+            r#"{"read":true}"#,
+        )
+        .unwrap();
+        assert_eq!(r.text().unwrap(), r#"{"hash":"h"}"#);
+        let req = rx.recv().unwrap();
+        assert!(
+            req.starts_with("POST /reading/a/read HTTP/1.1\r\n"),
+            "{req}"
+        );
+        assert!(req.contains("Authorization: Bearer tk\r\n"));
+        assert!(req.contains("Content-Type: application/json\r\n"));
+        assert!(req.contains("Content-Length: 13\r\n"));
+        assert!(req.ends_with("\r\n\r\n{\"read\":true}"));
     }
 
     #[test]

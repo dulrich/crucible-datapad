@@ -36,6 +36,10 @@ pub struct Config {
     /// `flIntensity` of the Moon / Contrast / Sun segments, clamped to `0..=flMaxIntensity` at start.
     pub light_levels: [u8; 3],
     pub waveforms: Waveforms,
+    /// Index items prefetched after each refresh (clamped `0..=50`).
+    pub prefetch_top: usize,
+    /// Seconds a network window stays open waiting for more jobs (clamped `0..=120`).
+    pub net_linger_secs: u64,
 }
 
 impl Default for Config {
@@ -52,6 +56,8 @@ impl Default for Config {
             tz: None,
             light_levels: [0, 4, 8],
             waveforms: Waveforms::default(),
+            prefetch_top: 10,
+            net_linger_secs: 20,
         }
     }
 }
@@ -64,6 +70,8 @@ impl Config {
                 c.full_refresh_every = c.full_refresh_every.max(1);
                 c.refresh_secs = c.refresh_secs.max(60);
                 c.power_poll_secs = c.power_poll_secs.max(1);
+                c.prefetch_top = c.prefetch_top.min(50);
+                c.net_linger_secs = c.net_linger_secs.min(120);
                 (c, None)
             }
             Err(e) => (Config::default(), Some(format!("malformed config: {e}"))),
@@ -172,6 +180,9 @@ pub fn clamp_levels(levels: [u8; 3], max: u8) -> [u8; 3] {
 }
 
 pub const STATE_PATH: &str = "/mnt/us/datapad/state.json";
+
+/// Queued mark-read writes: `{ "<id>": bool }`, latest value per id (see `net::Outbox`).
+pub const OUTBOX_PATH: &str = "/mnt/us/datapad/outbox.json";
 
 /// Session state persisted across runs in `state.json`: `{"orientation":"portrait"|"landscape",
 /// "light":0..=2}`. Missing or malformed → portrait, light 0 (Moon, the dark-room pick).
@@ -288,6 +299,16 @@ mod tests {
         let (c, e) = Config::load("/nonexistent/datapad/config.json");
         assert_eq!(e, None);
         assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn net_keys_default_and_clamp() {
+        let (c, _) = Config::parse("{}");
+        assert_eq!((c.prefetch_top, c.net_linger_secs), (10, 20));
+        let (c, _) = Config::parse(r#"{"prefetch_top":99,"net_linger_secs":999}"#);
+        assert_eq!((c.prefetch_top, c.net_linger_secs), (50, 120));
+        let (c, _) = Config::parse(r#"{"prefetch_top":0,"net_linger_secs":0}"#);
+        assert_eq!((c.prefetch_top, c.net_linger_secs), (0, 0));
     }
 
     #[test]

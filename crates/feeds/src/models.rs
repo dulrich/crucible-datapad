@@ -152,6 +152,22 @@ pub struct ReadingEntry {
     pub fetched_at: String,
 }
 
+/// The `rev` view of the same `index.json` (`{"items":[{"id","rev"}]}`). Kept apart from
+/// [`ReadingEntry`] so its struct-literal users (ui goldens) are unchanged; old exporters send no
+/// `rev`, which deserializes as `None` (never invalidates a cached item).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ReadingRevs {
+    #[serde(default)]
+    pub items: Vec<ReadingRev>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ReadingRev {
+    pub id: String,
+    #[serde(default)]
+    pub rev: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ReadingItem {
     pub id: String,

@@ -1,18 +1,17 @@
 //! `datapad run`: the device session (takeover, input, scheduler, feeds, screens, restore).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use feeds::cache::{now_secs, Cache, CacheError, Cached};
-use feeds::http::get_with;
-use feeds::models::{parse_daily, BlockKind};
-use feeds::wifi::{with_wifi, RealLipc, WifiOpts};
+use feeds::http::{get_with, post_json_with, HttpError};
+use feeds::models::{parse_daily, BlockKind, ReadingRevs};
 use screen::{Framebuffer, Orientation, Oriented, Rect, Screen, UpdateMode, Waveform};
 use ui::{
     CardId, DashboardInput, DeviceStatus, Feed, Fonts, Frame, ReadingIndex, ReadingItem, Target,
@@ -22,6 +21,7 @@ use crate::clock;
 use crate::config::{self, clamp_levels, Config, State, Wf};
 use crate::input::{decode_event, is_power_press, Gesture, RawEvent, Recogniser, EVENT_SIZE};
 use crate::logf;
+use crate::net::{self, Fetched, Job, Net, NetDone, NetHandle, Outbox, RealWifi};
 use crate::sched::{power_press, Redraw, Scheduler, Tick, Turns};
 use crate::sysops::{self, RealOps, SystemOps, POWERD};
 use crate::watchdog::{clean_marker_path, signal_pid, SIGTERM};
@@ -114,6 +114,8 @@ enum In {
     Touch(RawEvent),
     /// event0 KEY_POWER value 1.
     Power,
+    /// A network worker result.
+    Net(NetDone),
 }
 
 fn input_thread(tx: mpsc::Sender<(Instant, In)>) {
@@ -208,16 +210,141 @@ pub fn jobs(cfg: &Config, today: &str) -> Vec<(String, String, Option<String>)> 
     v
 }
 
-fn fetch_into(cache: &Cache, key: &str, url: &str, bearer: Option<&str>) {
+fn fetch_into(cache: &Cache, key: &str, url: &str, bearer: Option<&str>) -> bool {
     let r = get_with(url, FETCH_TIMEOUT, bearer)
         .map_err(|e| e.to_string())
         .and_then(|resp| resp.text().map(str::to_string).map_err(|e| e.to_string()))
         .and_then(|body| cache.write(key, &body).map_err(|e| e.to_string()));
+    let ok = r.is_ok();
     match r {
         Ok(()) => logf!("fetch {key}: ok"),
         Err(e) => logf!("fetch {key} ({url}): {e}"),
     }
     beat();
+    ok
+}
+
+/// Cache key of the rev store: `{ "<item id>": "<index rev the cached copy was fetched against>" }`.
+/// One map (not a key per item: `reading-rev-<64-char id>` would exceed the 64-byte key limit),
+/// written only by the network worker, after an item's JSON and all its images succeeded.
+pub const K_REVS: &str = "reading-revs";
+
+/// `id -> rev` of the cached reading index (`None` = the exporter sent no rev).
+fn index_revs(cache: &Cache) -> Option<HashMap<String, Option<String>>> {
+    let c = cache.read::<ReadingRevs>(K_READING).ok().flatten()?;
+    Some(c.value.items.into_iter().map(|e| (e.id, e.rev)).collect())
+}
+
+fn stored_revs(cache: &Cache) -> HashMap<String, String> {
+    cache
+        .read::<HashMap<String, String>>(K_REVS)
+        .ok()
+        .flatten()
+        .map(|c| c.value)
+        .unwrap_or_default()
+}
+
+fn item_cached(cache: &Cache, id: &str) -> bool {
+    matches!(cache.read::<ReadingItem>(&item_key(id)), Ok(Some(c)) if c.value.id == id)
+}
+
+/// Uncached, or stale by rev ([`net::needs_fetch`]).
+fn item_needs_fetch(cache: &Cache, id: &str) -> bool {
+    let index_rev = index_revs(cache).and_then(|m| m.get(id).cloned().flatten());
+    let stored = stored_revs(cache).remove(id);
+    net::needs_fetch(
+        item_cached(cache, id),
+        index_rev.as_deref(),
+        stored.as_deref(),
+    )
+}
+
+/// Record the index rev `id` was just fully fetched against (pruned to ids the index lists).
+fn record_rev(cache: &Cache, id: &str) {
+    let Some(index) = index_revs(cache) else {
+        return;
+    };
+    let mut m = stored_revs(cache);
+    m.retain(|k, _| index.contains_key(k));
+    match index.get(id).cloned().flatten() {
+        Some(r) => m.insert(id.to_string(), r),
+        None => m.remove(id),
+    };
+    let body = serde_json::to_string(&m).unwrap_or_else(|_| "{}".into());
+    if let Err(e) = cache.write(K_REVS, &body) {
+        logf!("item {id}: rev store: {e}");
+    }
+}
+
+/// The device side of [`Net`]: plain HTTP into the file cache (runs on the worker thread).
+struct DeviceNet {
+    cfg: Config,
+    cache: Cache,
+}
+
+impl Net for DeviceNet {
+    fn refresh(&mut self, stop: &AtomicBool) {
+        let jobs = jobs(&self.cfg, &clock::iso_date(&clock::local(now_secs())));
+        for (k, u, b) in &jobs {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            fetch_into(&self.cache, k, u, b.as_deref());
+        }
+    }
+
+    fn needs_fetch(&mut self, id: &str) -> bool {
+        item_needs_fetch(&self.cache, id)
+    }
+
+    fn fetch_item(&mut self, id: &str, stop: &AtomicBool) -> Fetched {
+        let fail = Fetched {
+            json: false,
+            complete: false,
+        };
+        let Some(base) = self.cfg.reading_base().map(str::to_string) else {
+            return fail;
+        };
+        if !id_ok(id) {
+            logf!("item {id:?}: refusing id");
+            return fail;
+        }
+        let token = self.cfg.reading.token.clone();
+        let key = item_key(id);
+        let url = format!("{base}/reading/{id}.json");
+        fetch_into(&self.cache, &key, &url, token.as_deref());
+        let item = match self.cache.read::<ReadingItem>(&key) {
+            Ok(Some(c)) if c.value.id == id => c.value,
+            _ => return fail,
+        };
+        let complete = fetch_item_images(&self.cache, &base, token.as_deref(), &item, stop);
+        if complete {
+            record_rev(&self.cache, id);
+        }
+        Fetched {
+            json: true,
+            complete,
+        }
+    }
+
+    fn post_read(&mut self, id: &str, read: bool) -> Result<u16, String> {
+        let base = self.cfg.reading_base().ok_or("reading not configured")?;
+        if !id_ok(id) {
+            return Ok(404);
+        }
+        let r = post_json_with(
+            &format!("{base}/reading/{id}/read"),
+            FETCH_TIMEOUT,
+            self.cfg.reading.token.as_deref(),
+            &format!("{{\"read\":{read}}}"),
+        );
+        beat();
+        match r {
+            Ok(resp) => Ok(resp.status),
+            Err(HttpError::Status(c)) => Ok(c),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 }
 
 /// Image cache subdirectory of the feed cache: `img/<item id>/<n>.pgm`.
@@ -275,7 +402,7 @@ fn item_images(item: &ReadingItem) -> Vec<(String, u32)> {
 }
 
 /// Fetch one image to `path` (tmp + rename); a failed or non-PGM response is logged and skipped.
-fn fetch_image(url: &str, bearer: Option<&str>, path: &Path) {
+fn fetch_image(url: &str, bearer: Option<&str>, path: &Path) -> bool {
     let r = get_with(url, FETCH_TIMEOUT, bearer)
         .map_err(|e| e.to_string())
         .and_then(|resp| {
@@ -291,22 +418,35 @@ fn fetch_image(url: &str, bearer: Option<&str>, path: &Path) {
                 .map_err(|e| e.to_string())?;
             std::fs::rename(&tmp, path).map_err(|e| e.to_string())
         });
+    let ok = r.is_ok();
     match r {
         Ok(()) => logf!("image {url}: ok"),
         Err(e) => logf!("image {url}: {e}"),
     }
     beat();
+    ok
 }
 
-/// Fetch the item's images that are not on disk yet (call inside the item's Wi-Fi window).
-fn fetch_item_images(cache: &Cache, base: &str, bearer: Option<&str>, item: &ReadingItem) {
+/// Fetch every image of the item, replacing files already on disk (tmp + rename), so a re-fetch
+/// for a changed rev never keeps old pixels (audit M1). `true` only if all succeeded (an invalid
+/// src is refused and logged, never fetchable, so it does not keep the item stale). Called on the
+/// network worker, inside its Wi-Fi window.
+fn fetch_item_images(
+    cache: &Cache,
+    base: &str,
+    bearer: Option<&str>,
+    item: &ReadingItem,
+    stop: &AtomicBool,
+) -> bool {
+    let mut ok = true;
     for (src, n) in item_images(item) {
-        let path = image_path(cache.dir(), &item.id, n);
-        if path.exists() {
-            continue;
+        if stop.load(Ordering::SeqCst) {
+            return false;
         }
-        fetch_image(&format!("{base}/reading/{src}"), bearer, &path);
+        let path = image_path(cache.dir(), &item.id, n);
+        ok &= fetch_image(&format!("{base}/reading/{src}"), bearer, &path);
     }
+    ok
 }
 
 /// The item's on-disk images keyed by `src` (raw PGM bytes; the reader validates sizes).
@@ -372,6 +512,12 @@ struct Session {
     orientation: Orientation,
     /// Selected light segment 0..=2.
     light: u8,
+    /// Mark-read outbox, shared with the network worker.
+    outbox: Arc<Mutex<Outbox>>,
+    /// A Refresh is queued or running.
+    busy: bool,
+    /// An uncached open waiting on its `Fetch` (index row drawn busy).
+    pending: Option<String>,
 }
 
 impl Session {
@@ -403,8 +549,15 @@ impl Session {
             status: classify(self.cache.read_at(K_STATUS, now), sa),
             reading: self.reading_feed(now),
             light: self.light,
-            busy: false,
+            busy: self.busy,
         }
+    }
+
+    fn read_set(&self) -> HashSet<String> {
+        self.outbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_set()
     }
 
     fn render(&mut self, now: u64) {
@@ -418,8 +571,8 @@ impl Session {
                 &self.reading_feed(now),
                 *page,
                 self.orientation,
-                &std::collections::HashSet::new(),
-                None,
+                &self.read_set(),
+                self.pending.as_deref(),
             ),
             View::Item { item, page } => {
                 let images = &self.images;
@@ -427,7 +580,12 @@ impl Session {
                     let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
                     Some(ui::Gray { w, h, data })
                 };
-                ui::reading_item_with(&self.fonts, item, *page, self.orientation, false, &look)
+                let marked = self
+                    .outbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .marked(&item.id);
+                ui::reading_item_with(&self.fonts, item, *page, self.orientation, marked, &look)
             }
         };
         self.pages = pages.max(1);
@@ -445,15 +603,10 @@ impl Session {
         }
     }
 
-    fn refresh(&mut self, now: u64) {
-        let l = clock::local(now);
-        let jobs = jobs(&self.cfg, &clock::iso_date(&l));
-        let cache = &self.cache;
-        let r = with_wifi(&RealLipc, Path::new("/"), WifiOpts::default(), || {
-            for (k, u, b) in &jobs {
-                fetch_into(cache, k, u, b.as_deref());
-            }
-        });
+    /// A finished Refresh (worker result): clear busy, note Wi-Fi, set `last_refresh`, evict images
+    /// and confirmed marks the new index no longer lists. Returns the index ids in order.
+    fn refresh_done(&mut self, r: &Result<(), String>) -> Vec<String> {
+        self.busy = false;
         match r {
             Ok(()) => self.wifi_note = "off".into(),
             Err(e) => {
@@ -461,15 +614,33 @@ impl Session {
                 self.wifi_note = "refused".into();
             }
         }
-        if let Ok(Some(c)) = self.cache.read_at::<ReadingIndex>(K_READING, now) {
-            let keep: Vec<String> = c.value.items.into_iter().map(|e| e.id).collect();
-            evict_images(self.cache.dir(), &keep);
+        let mut ids = Vec::new();
+        if let Ok(Some(c)) = self.cache.read::<ReadingIndex>(K_READING) {
+            ids = c.value.items.into_iter().map(|e| e.id).collect();
+            evict_images(self.cache.dir(), &ids);
+            if r.is_ok() {
+                let listed: HashSet<String> = ids.iter().cloned().collect();
+                self.outbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .prune_confirmed(&listed);
+            }
         }
         self.last_refresh = Some(clock::hhmm(&clock::local(now_secs())));
+        ids
     }
 
-    fn open_item(&mut self, id: &str) -> Option<ReadingItem> {
-        let item = self.fetch_item(id)?;
+    /// Open `id` from the cache only (never brings Wi-Fi up). Images on disk are shown, the rest
+    /// are placeholders. `None` = not cached.
+    fn open_cached(&mut self, id: &str) -> Option<ReadingItem> {
+        let item = match self.cache.read::<ReadingItem>(&item_key(id)) {
+            Ok(Some(c)) => c.value,
+            Ok(None) => return None,
+            Err(e) => {
+                logf!("item {id}: cache: {e}");
+                return None;
+            }
+        };
         // Images are keyed to the id that was opened, never to an id the payload claims.
         self.images = if item.id == id {
             load_images(self.cache.dir(), &item)
@@ -480,37 +651,16 @@ impl Session {
         Some(item)
     }
 
-    /// The cached item, or one Wi-Fi window that fetches its JSON and then its images. A cache hit
-    /// never brings Wi-Fi up (images already on disk are shown, the rest are placeholders).
-    fn fetch_item(&mut self, id: &str) -> Option<ReadingItem> {
-        let key = item_key(id);
-        match self.cache.read::<ReadingItem>(&key) {
-            Ok(Some(c)) => return Some(c.value),
-            Ok(None) => {}
-            Err(e) => logf!("item {id}: cache: {e}"),
-        }
-        let base = self.cfg.reading_base()?.to_string();
-        let url = format!("{base}/reading/{id}.json");
-        let token = self.cfg.reading.token.clone();
-        let cache = &self.cache;
-        if let Err(e) = with_wifi(&RealLipc, Path::new("/"), WifiOpts::default(), || {
-            fetch_into(cache, &key, &url, token.as_deref());
-            if let Ok(Some(c)) = cache
-                .read::<ReadingItem>(&key)
-                .map(|c| c.filter(|c| c.value.id == id))
-            {
-                fetch_item_images(cache, &base, token.as_deref(), &c.value);
-            }
-        }) {
-            logf!("item {id}: wi-fi: {e}");
-        }
-        match self.cache.read::<ReadingItem>(&key) {
-            Ok(v) => v.map(|c| c.value),
-            Err(e) => {
-                logf!("item {id}: {e}");
-                None
-            }
-        }
+    /// Item ids of the reading rows on the frame (the visible index page).
+    fn visible_rows(&self) -> Vec<String> {
+        self.frame
+            .iter()
+            .flat_map(|f| f.targets.iter())
+            .filter_map(|(_, t)| match t {
+                Target::ReadingRow(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -802,10 +952,60 @@ fn persist(s: &Session) {
 
 const HIGHLIGHT_PX: u32 = 4;
 
+/// Queue a Refresh on the worker and show busy at once (DU partial of the busy rects only).
+fn start_refresh(s: &mut Session, net: &NetHandle, disp: &mut Display) {
+    if net.enqueue(Job::Refresh) {
+        logf!("refresh: queued");
+    }
+    if s.busy {
+        return;
+    }
+    s.busy = true;
+    if matches!(s.view, View::Dashboard) {
+        s.render(now_secs());
+        if let Some(f) = &s.frame {
+            for r in ui::busy_rects(s.orientation) {
+                disp.update(&f.surface, r, Waveform::Du, UpdateMode::Partial);
+            }
+        }
+    }
+}
+
+/// Queue a prefetch of `ids` (already filtered by [`net::prefetch_ids`]).
+fn prefetch(net: &NetHandle, ids: Vec<String>) {
+    if !ids.is_empty() {
+        net.enqueue(Job::Prefetch(ids));
+    }
+}
+
 fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool) -> i32 {
     let (tx, rx) = mpsc::channel();
     input_thread(tx.clone());
-    power_thread(tx);
+    power_thread(tx.clone());
+    let (outbox, err) = Outbox::load(Path::new(config::OUTBOX_PATH));
+    if let Some(e) = err {
+        logf!("outbox: {e}; starting empty");
+    }
+    let outbox = Arc::new(Mutex::new(outbox));
+    let linger = Duration::from_secs(cfg.net_linger_secs);
+    // Owned here: dropped (cancel + join, so Wi-Fi is restored) on every return from session(),
+    // before run() calls finish().
+    let tx = Mutex::new(tx);
+    let net = NetHandle::spawn(
+        DeviceNet {
+            cfg: cfg.clone(),
+            cache: Cache::new(feeds::cache::DEFAULT_DIR),
+        },
+        RealWifi,
+        Arc::clone(&outbox),
+        linger,
+        move |d| {
+            let _ = tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send((Instant::now(), In::Net(d)));
+        },
+    );
     let t0 = Instant::now();
     let ms = |t: Instant| t.duration_since(t0).as_millis() as u64;
     let mut rec = Recogniser::new(ui::WIDTH, ui::HEIGHT, ui::EXIT_SIZE, state.orientation);
@@ -837,6 +1037,9 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
         battery: None,
         orientation: state.orientation,
         light: state.light.min(2),
+        outbox,
+        busy: false,
+        pending: None,
     };
     set_light(&mut ops, light_ok, levels[s.light as usize]);
     // First paint from the file cache, before the scheduler's first tick brings Wi-Fi up for the
@@ -865,6 +1068,7 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
         };
         let mut gesture = None;
         let mut power = false;
+        let mut net_done = None;
         let mut ev_at = Instant::now();
         if input_alive {
             match rx.recv_timeout(timeout) {
@@ -873,6 +1077,7 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                     gesture = rec.event(ev, ms(t));
                 }
                 Ok((_, In::Power)) => power = true,
+                Ok((_, In::Net(d))) => net_done = Some(d),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     logf!("input threads ended; exit only via signal or watchdog");
@@ -889,6 +1094,9 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
             away = step.away;
             logf!("power key: {}", if away { "away" } else { "back" });
             set_light(&mut ops, light_ok, step.light);
+            if away {
+                net.drop_prefetch();
+            }
             if step.draw_away {
                 let f = ui::away(&s.fonts, s.orientation, &clock::hhmm(&clock::local(now)));
                 disp.whole(&f, Waveform::Gc16, UpdateMode::Full);
@@ -897,6 +1105,50 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                 // The scheduler's first tick out of the pause is the single full redraw.
                 sched.screen_changed();
             }
+        }
+        match net_done {
+            Some(NetDone::Refreshed(r)) => {
+                let ids = s.refresh_done(&r);
+                prefetch(
+                    &net,
+                    net::prefetch_ids(ids, &s.read_set(), s.cfg.prefetch_top, away),
+                );
+                if !away && matches!(s.view, View::Dashboard | View::Index { .. }) {
+                    s.render(now_secs());
+                    if let Some(f) = &s.frame {
+                        disp.draw(f, Redraw::Full);
+                    }
+                    sched.drawn_full();
+                    highlighted = None;
+                }
+            }
+            Some(NetDone::Fetched { id, ok }) => {
+                if s.pending.as_deref() == Some(id.as_str()) {
+                    s.pending = None;
+                    let item = if ok { s.open_cached(&id) } else { None };
+                    if item.is_none() {
+                        logf!("item {id}: fetch failed; open abandoned");
+                    }
+                    if let (Some(item), View::Index { .. }) = (item, &s.view) {
+                        s.view = View::Item {
+                            item: Box::new(item),
+                            page: 0,
+                        };
+                        turns.reset();
+                    }
+                    if !away {
+                        s.render(now_secs());
+                        if let Some(f) = &s.frame {
+                            disp.whole(f, wf.nav, UpdateMode::Full);
+                        }
+                        sched.drawn_full();
+                        highlighted = None;
+                    }
+                } else if !ok {
+                    logf!("item {id}: fetch failed");
+                }
+            }
+            None => {}
         }
         match gesture {
             // The exit corner stays live while away: it is the safety hatch.
@@ -921,11 +1173,29 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                 let target = s.frame.as_ref().and_then(|f| ui::hit_test(f, x, y));
                 let nav = (wf.nav, UpdateMode::Full);
                 let mut draw = None;
+                // Any tap abandons a pending uncached open (a row tap below may set a new one).
+                let abandoned = s.pending.take();
                 match &target {
                     Some(Target::Card(c)) if s.card_needs_refresh(c, now) => {
-                        s.refresh(now);
+                        start_refresh(&mut s, &net, &mut disp);
                         sched.refreshed(now);
-                        draw = Some(nav);
+                    }
+                    Some(Target::Refresh) => {
+                        start_refresh(&mut s, &net, &mut disp);
+                        sched.refreshed(now);
+                    }
+                    Some(Target::MarkRead) => {
+                        if let View::Item { item, .. } = &s.view {
+                            let mut o = s.outbox.lock().unwrap_or_else(|e| e.into_inner());
+                            let m = o.toggle(&item.id);
+                            if let Err(e) = o.save() {
+                                logf!("outbox save: {e}");
+                            }
+                            drop(o);
+                            logf!("mark-read {}: {m}", item.id);
+                            net.outbox_changed();
+                            draw = Some(nav);
+                        }
                     }
                     Some(Target::Light(i)) if *i <= 2 => {
                         s.light = *i;
@@ -944,17 +1214,26 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                         draw = Some((Waveform::Gc16, UpdateMode::Full));
                     }
                     Some(Target::ReadingRow(id)) => {
-                        if let Some(item) = s.open_item(id) {
+                        let stale = item_needs_fetch(&s.cache, id);
+                        if let Some(item) = s.open_cached(id) {
+                            if stale {
+                                // Shown as cached now; refreshed in the background (no hot swap).
+                                prefetch(&net, vec![id.clone()]);
+                            }
                             s.view = View::Item {
                                 item: Box::new(item),
                                 page: 0,
                             };
                             turns.reset();
                             draw = Some(nav);
+                        } else if s.cfg.reading_base().is_some() {
+                            s.pending = Some(id.clone());
+                            net.enqueue(Job::Fetch(id.clone()));
+                            draw = Some(nav);
+                        } else {
+                            logf!("item {id}: not cached and reading not configured");
                         }
                     }
-                    // WP-3: wire refresh and mark-read; ignored until then.
-                    Some(Target::Refresh | Target::MarkRead) => {}
                     Some(t) => {
                         if let Some(v) = navigate(&s.view, t, s.pages) {
                             s.view = v;
@@ -972,6 +1251,9 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                     }
                     None => {}
                 }
+                if draw.is_none() && abandoned.is_some() && s.pending.is_none() {
+                    draw = Some(nav); // clear the abandoned row's busy state
+                }
                 let (mut rendered, mut timing) = (None, Timing::default());
                 if let Some((w, mode)) = draw {
                     s.render(now_secs());
@@ -981,6 +1263,13 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                     }
                     sched.drawn_full();
                     highlighted = None;
+                    if matches!(s.view, View::Index { .. }) {
+                        // Every index page show prefetches that page (never while away: taps
+                        // are ignored then).
+                        let ids = s.visible_rows();
+                        let n = ids.len();
+                        prefetch(&net, net::prefetch_ids(ids, &s.read_set(), n, away));
+                    }
                 }
                 logf!(
                     "tap {x},{y} {target:?} recognized={} rendered={} submitted={} complete={} ms",
@@ -1023,7 +1312,7 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                 .lipc_get(POWERD, "battLevel")
                 .ok()
                 .and_then(|v| v.trim().parse().ok());
-            s.refresh(now);
+            start_refresh(&mut s, &net, &mut disp);
         }
         if plan.redraw != Redraw::None {
             s.render(now_secs());

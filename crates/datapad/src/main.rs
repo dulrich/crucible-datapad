@@ -5,6 +5,7 @@ mod clock;
 mod config;
 mod input;
 mod log;
+mod net;
 mod sched;
 mod sysops;
 mod watchdog;

@@ -12,6 +12,8 @@
   "power_poll_secs": 5,
   "tz": "CST6",
   "light_levels": [0, 4, 8],
+  "prefetch_top": 10,
+  "net_linger_secs": 20,
   "waveforms": {
     "nav": "GC16",
     "page_turn": "GL16",
