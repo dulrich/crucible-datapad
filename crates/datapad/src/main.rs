@@ -1,14 +1,20 @@
 //! datapad: the Kindle PW3 desk dashboard session binary.
 
-mod app;
 mod clock;
 mod coalesce;
 mod config;
+mod display;
+mod event_loop;
 mod input;
+mod lifecycle;
+mod light;
 mod log;
 mod net;
 mod sched;
+mod session;
+mod store;
 mod sysops;
+mod view;
 mod watchdog;
 
 use std::process::ExitCode;
@@ -86,7 +92,7 @@ fn main() -> ExitCode {
         Action::Help => print!("{USAGE}"),
         Action::Build => println!("{}", env!("FLEET_BUILD_ID")),
         Action::Version => println!("{}", version_line()),
-        Action::Run => return ExitCode::from(app::run() as u8),
+        Action::Run => return ExitCode::from(lifecycle::run() as u8),
         Action::Watchdog { pid, heartbeat } => {
             return ExitCode::from(watchdog::run(pid, &heartbeat) as u8)
         }

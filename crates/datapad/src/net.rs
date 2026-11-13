@@ -6,9 +6,9 @@
 //! - The worker thread ([`NetHandle::spawn`]) blocks until a job is queued, opens one Wi-Fi window
 //!   ([`Wifi`]), flushes the outbox first, drains the queue in priority order, lingers for more
 //!   jobs, then closes the window. I/O is behind [`Net`] so the loop runs on host with fakes.
-//! - Shutdown: [`NetHandle`] is owned by `app::session()`; dropping it (every return path) sets the
+//! - Shutdown: [`NetHandle`] is owned by `event_loop::session()`; dropping it (every return path) sets the
 //!   stop flag, wakes the worker and **joins** it, so `with_wifi`'s guard has restored the prior
-//!   `wirelessEnable` before `app::finish()` runs. Stop is checked between requests and in the
+//!   `wirelessEnable` before `lifecycle::finish()` runs. Stop is checked between requests and in the
 //!   linger wait: the join waits for at most one in-flight request (`FETCH_TIMEOUT`) or the
 //!   Wi-Fi connect wait, plus the restore. The panic-hook path (`finish()` from the hook) cannot
 //!   join the worker; that risk is unchanged from before (a panic mid-window may leave Wi-Fi on).

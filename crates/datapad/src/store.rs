@@ -1,0 +1,448 @@
+//! The reading store: feed keys and refresh jobs, the item/rev cache, item images and eviction,
+//! and [`DeviceNet`] (the device side of [`Net`], run on the network worker).
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use feeds::cache::{now_secs, Cache, CacheError, Cached};
+use feeds::http::{get_with, post_json_with, HttpError};
+pub use feeds::models::item_key;
+use feeds::models::{parse_image_src, valid_item_id, BlockKind};
+use ui::{Feed, ReadingIndex, ReadingItem};
+
+use crate::clock;
+use crate::config::Config;
+use crate::lifecycle::beat;
+use crate::logf;
+use crate::net::{self, Fetched, Net};
+
+const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub const K_WEATHER: &str = "weather";
+pub const K_RATE: &str = "rate-limits";
+pub const K_DAILY: &str = "daily";
+pub const K_STATUS: &str = "status";
+pub const K_READING: &str = "reading-index";
+
+pub fn classify<T>(r: Result<Option<Cached<T>>, CacheError>, stale_after: u64) -> Feed<T> {
+    match r {
+        Ok(Some(c)) if c.is_stale(stale_after) => Feed::Stale(c),
+        Ok(Some(c)) => Feed::Fresh(c),
+        Ok(None) => Feed::Missing(None),
+        Err(e) => Feed::Missing(Some(e.to_string())),
+    }
+}
+
+/// Fetch jobs `(cache key, url, bearer)` for one refresh.
+pub fn jobs(cfg: &Config, today: &str) -> Vec<(String, String, Option<String>)> {
+    let mut v = vec![
+        (K_WEATHER.into(), cfg.weather_url.clone(), None),
+        (K_RATE.into(), cfg.rate_limits_url.clone(), None),
+        (
+            K_DAILY.into(),
+            format!("{}?from={today}&to={today}", cfg.daily_url),
+            None,
+        ),
+        (K_STATUS.into(), cfg.status_url.clone(), None),
+    ];
+    if let Some(base) = cfg.reading_base() {
+        v.push((
+            K_READING.into(),
+            format!("{base}/reading/index.json"),
+            cfg.reading.token.clone(),
+        ));
+    }
+    v
+}
+
+fn fetch_into(cache: &Cache, key: &str, url: &str, bearer: Option<&str>) -> bool {
+    let r = get_with(url, FETCH_TIMEOUT, bearer)
+        .map_err(|e| e.to_string())
+        .and_then(|resp| resp.text().map(str::to_string).map_err(|e| e.to_string()))
+        .and_then(|body| cache.write(key, &body).map_err(|e| e.to_string()));
+    let ok = r.is_ok();
+    match r {
+        Ok(()) => logf!("fetch {key}: ok"),
+        Err(e) => logf!("fetch {key} ({url}): {e}"),
+    }
+    beat();
+    ok
+}
+
+/// Cache key of the rev store: `{ "<item id>": "<index rev the cached copy was fetched against>" }`.
+/// One map (not a key per item: `reading-rev-<64-char id>` would exceed the 64-byte key limit),
+/// written only by the network worker, after an item's JSON and all its images succeeded.
+pub const K_REVS: &str = "reading-revs";
+
+/// `id -> rev` of the cached reading index (`None` = the exporter sent no rev).
+fn index_revs(cache: &Cache) -> Option<HashMap<String, Option<String>>> {
+    let c = cache.read::<ReadingIndex>(K_READING).ok().flatten()?;
+    Some(c.value.items.into_iter().map(|e| (e.id, e.rev)).collect())
+}
+
+fn stored_revs(cache: &Cache) -> HashMap<String, String> {
+    cache
+        .read::<HashMap<String, String>>(K_REVS)
+        .ok()
+        .flatten()
+        .map(|c| c.value)
+        .unwrap_or_default()
+}
+
+fn item_cached(cache: &Cache, id: &str) -> bool {
+    matches!(cache.read::<ReadingItem>(&item_key(id)), Ok(Some(c)) if c.value.id == id)
+}
+
+/// Uncached, or stale by rev ([`net::needs_fetch`]).
+pub fn item_needs_fetch(cache: &Cache, id: &str) -> bool {
+    let index_rev = index_revs(cache).and_then(|m| m.get(id).cloned().flatten());
+    let stored = stored_revs(cache).remove(id);
+    net::needs_fetch(
+        item_cached(cache, id),
+        index_rev.as_deref(),
+        stored.as_deref(),
+    )
+}
+
+/// Record the index rev `id` was just fully fetched against (pruned to ids the index lists).
+fn record_rev(cache: &Cache, id: &str) {
+    let Some(index) = index_revs(cache) else {
+        return;
+    };
+    let mut m = stored_revs(cache);
+    m.retain(|k, _| index.contains_key(k));
+    match index.get(id).cloned().flatten() {
+        Some(r) => m.insert(id.to_string(), r),
+        None => m.remove(id),
+    };
+    let body = serde_json::to_string(&m).unwrap_or_else(|_| "{}".into());
+    if let Err(e) = cache.write(K_REVS, &body) {
+        logf!("item {id}: rev store: {e}");
+    }
+}
+
+/// The device side of [`Net`]: plain HTTP into the file cache (runs on the worker thread).
+pub struct DeviceNet {
+    pub cfg: Config,
+    pub cache: Cache,
+}
+
+impl Net for DeviceNet {
+    fn refresh(&mut self, stop: &AtomicBool) {
+        let jobs = jobs(&self.cfg, &clock::iso_date(&clock::local(now_secs())));
+        for (k, u, b) in &jobs {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            fetch_into(&self.cache, k, u, b.as_deref());
+        }
+    }
+
+    fn needs_fetch(&mut self, id: &str) -> bool {
+        item_needs_fetch(&self.cache, id)
+    }
+
+    fn fetch_item(&mut self, id: &str, stop: &AtomicBool) -> Fetched {
+        let fail = Fetched {
+            json: false,
+            complete: false,
+        };
+        let Some(base) = self.cfg.reading_base().map(str::to_string) else {
+            return fail;
+        };
+        if !valid_item_id(id) {
+            logf!("item {id:?}: refusing id");
+            return fail;
+        }
+        let token = self.cfg.reading.token.clone();
+        let key = item_key(id);
+        let url = format!("{base}/reading/{id}.json");
+        fetch_into(&self.cache, &key, &url, token.as_deref());
+        let item = match self.cache.read::<ReadingItem>(&key) {
+            Ok(Some(c)) if c.value.id == id => c.value,
+            _ => return fail,
+        };
+        let complete = fetch_item_images(&self.cache, &base, token.as_deref(), &item, stop);
+        if complete {
+            record_rev(&self.cache, id);
+        }
+        Fetched {
+            json: true,
+            complete,
+        }
+    }
+
+    fn post_read(&mut self, id: &str, read: bool) -> Result<u16, String> {
+        let base = self.cfg.reading_base().ok_or("reading not configured")?;
+        if !valid_item_id(id) {
+            return Ok(404);
+        }
+        let r = post_json_with(
+            &format!("{base}/reading/{id}/read"),
+            FETCH_TIMEOUT,
+            self.cfg.reading.token.as_deref(),
+            &format!("{{\"read\":{read}}}"),
+        );
+        beat();
+        match r {
+            Ok(resp) => Ok(resp.status),
+            Err(HttpError::Status(c)) => Ok(c),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Image cache subdirectory of the feed cache: `img/<item id>/<n>.pgm`.
+const IMG_DIR: &str = "img";
+
+/// The image index `n` of a wire `src`, only if it parses as `<id>/img/<n>.pgm` ([`parse_image_src`])
+/// with `id` equal to the item being opened. Anything else is `None`.
+pub fn image_index(item_id: &str, src: &str) -> Option<u32> {
+    parse_image_src(src).and_then(|(id, n)| (id == item_id).then_some(n))
+}
+
+/// `<cache>/img/<item id>/<n>.pgm`.
+fn image_path(cache_dir: &Path, item_id: &str, n: u32) -> PathBuf {
+    cache_dir
+        .join(IMG_DIR)
+        .join(item_id)
+        .join(format!("{n}.pgm"))
+}
+
+/// Valid `(src, n)` pairs of an item's image blocks (invalid srcs are logged and skipped).
+fn item_images(item: &ReadingItem) -> Vec<(String, u32)> {
+    let mut v = Vec::new();
+    for b in &item.blocks {
+        if b.kind != BlockKind::Image {
+            continue;
+        }
+        let Some(src) = b.src.as_deref() else {
+            continue;
+        };
+        match image_index(&item.id, src) {
+            Some(n) => v.push((src.to_string(), n)),
+            None => logf!("item {}: refusing image src {src:?}", item.id),
+        }
+    }
+    v
+}
+
+/// Fetch one image to `path` (tmp + rename); a failed or non-PGM response is logged and skipped.
+fn fetch_image(url: &str, bearer: Option<&str>, path: &Path) -> bool {
+    let r = get_with(url, FETCH_TIMEOUT, bearer)
+        .map_err(|e| e.to_string())
+        .and_then(|resp| {
+            if ui::parse_pgm(&resp.body).is_none() {
+                return Err("not a PGM".to_string());
+            }
+            let dir = path.parent().ok_or("no parent")?;
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let tmp = path.with_extension("pgm.tmp");
+            let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(&resp.body)
+                .and_then(|()| f.sync_all())
+                .map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        });
+    let ok = r.is_ok();
+    match r {
+        Ok(()) => logf!("image {url}: ok"),
+        Err(e) => logf!("image {url}: {e}"),
+    }
+    beat();
+    ok
+}
+
+/// Fetch every image of the item, replacing files already on disk (tmp + rename), so a re-fetch
+/// for a changed rev never keeps old pixels (audit M1). `true` only if all succeeded (an invalid
+/// src is refused and logged, never fetchable, so it does not keep the item stale). Called on the
+/// network worker, inside its Wi-Fi window.
+fn fetch_item_images(
+    cache: &Cache,
+    base: &str,
+    bearer: Option<&str>,
+    item: &ReadingItem,
+    stop: &AtomicBool,
+) -> bool {
+    let mut ok = true;
+    for (src, n) in item_images(item) {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let path = image_path(cache.dir(), &item.id, n);
+        ok &= fetch_image(&format!("{base}/reading/{src}"), bearer, &path);
+    }
+    ok
+}
+
+/// The item's on-disk images keyed by `src` (raw PGM bytes; the reader validates sizes).
+pub fn load_images(cache_dir: &Path, item: &ReadingItem) -> HashMap<String, Vec<u8>> {
+    item_images(item)
+        .into_iter()
+        .filter_map(|(src, n)| {
+            let bytes = std::fs::read(image_path(cache_dir, &item.id, n)).ok()?;
+            ui::parse_pgm(&bytes)?;
+            Some((src, bytes))
+        })
+        .collect()
+}
+
+/// Eviction selection: the image directories (names) whose item id is not in `keep`.
+pub fn stale_image_dirs(present: &[String], keep: &[String]) -> Vec<String> {
+    present
+        .iter()
+        .filter(|d| !keep.contains(d))
+        .cloned()
+        .collect()
+}
+
+/// Policy: after a successful reading-index refresh, remove `cache/img/<id>/` for every id not in
+/// the new index. Only real (non-symlink) directories directly under `cache/img/` are removed.
+pub fn evict_images(cache_dir: &Path, keep: &[String]) {
+    let root = cache_dir.join(IMG_DIR);
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let present: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    for d in stale_image_dirs(&present, keep) {
+        match std::fs::remove_dir_all(root.join(&d)) {
+            Ok(()) => logf!("evicted images of {d}"),
+            Err(e) => logf!("evict images of {d}: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("datapad-img-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn image_src_validation() {
+        assert_eq!(image_index("abc-1_X", "abc-1_X/img/0.pgm"), Some(0));
+        assert_eq!(image_index("abc", "abc/img/12.pgm"), Some(12));
+        assert_eq!(image_index("abc", "other/img/0.pgm"), None, "other item");
+        assert_eq!(image_index("abc", "abc/img/../../x.pgm"), None, "traversal");
+        assert_eq!(image_index("..", "../img/0.pgm"), None, "traversal id");
+        assert_eq!(image_index("abc", "../abc/img/0.pgm"), None);
+        assert_eq!(image_index("abc", "abc/img/x.pgm"), None, "non-digit");
+        assert_eq!(image_index("abc", "abc/img/-1.pgm"), None);
+        assert_eq!(image_index("abc", "abc/img/.pgm"), None);
+        assert_eq!(image_index("abc", "abc/img/0.png"), None, "extension");
+        assert_eq!(image_index("abc", "abc/img/0.pgm/"), None, "trailing");
+        assert_eq!(image_index("abc", "/abc/img/0.pgm"), None, "absolute");
+        assert_eq!(image_index("abc", "abc/pics/0.pgm"), None);
+        let long = "a".repeat(65);
+        assert_eq!(image_index(&long, &format!("{long}/img/0.pgm")), None);
+        let over = "a".repeat(52);
+        assert_eq!(
+            image_index(&over, &format!("{over}/img/0.pgm")),
+            None,
+            "over the id bound"
+        );
+        assert_eq!(image_index("a b", "a b/img/0.pgm"), None);
+    }
+
+    #[test]
+    fn image_path_layout() {
+        assert_eq!(
+            image_path(Path::new("/mnt/us/datapad/cache"), "abc", 3),
+            PathBuf::from("/mnt/us/datapad/cache/img/abc/3.pgm")
+        );
+    }
+
+    #[test]
+    fn eviction_selection_and_removal() {
+        let present = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let keep = vec!["b".to_string(), "zzz".to_string()];
+        assert_eq!(stale_image_dirs(&present, &keep), ["a", "c"]);
+        assert!(stale_image_dirs(&present, &present).is_empty());
+
+        let d = tmp("evict");
+        for id in ["a", "b"] {
+            std::fs::create_dir_all(d.join("img").join(id)).unwrap();
+            std::fs::write(d.join("img").join(id).join("0.pgm"), b"x").unwrap();
+        }
+        std::fs::write(d.join("reading-item-a.json"), b"{}").unwrap();
+        std::fs::write(d.join("img").join("stray-file"), b"x").unwrap();
+        evict_images(&d, &["b".to_string()]);
+        assert!(!d.join("img/a").exists());
+        assert!(d.join("img/b/0.pgm").exists());
+        assert!(
+            d.join("reading-item-a.json").exists(),
+            "outside img/ untouched"
+        );
+        assert!(
+            d.join("img/stray-file").exists(),
+            "plain files are not dirs"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn load_images_reads_valid_pgm_only() {
+        let d = tmp("load");
+        let it: ReadingItem = serde_json::from_value(serde_json::json!({
+            "id":"abc","title":"t","blocks":[
+              {"kind":"image","level":null,"src":"abc/img/0.pgm","w":2,"h":1,"alt":"a"},
+              {"kind":"image","level":null,"src":"abc/img/1.pgm","w":2,"h":1,"alt":"b"},
+              {"kind":"image","level":null,"src":"abc/img/2.pgm","w":2,"h":1,"alt":"c"},
+              {"kind":"image","level":null,"src":"zzz/img/0.pgm","w":2,"h":1,"alt":"d"},
+              {"kind":"image","level":null,"src":null,"w":2,"h":1,"alt":"e"}]
+        }))
+        .unwrap();
+        let dir = d.join("img/abc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0.pgm"), b"P5\n2 1\n255\n\x11\x22").unwrap();
+        std::fs::write(dir.join("1.pgm"), b"garbage").unwrap();
+        let m = load_images(&d, &it);
+        assert_eq!(m.len(), 1, "only the good, on-disk, valid image");
+        assert!(m.contains_key("abc/img/0.pgm"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn jobs_and_reading_config() {
+        let mut c = Config::default();
+        let j = jobs(&c, "2026-11-12");
+        assert_eq!(j.len(), 4);
+        assert_eq!(
+            j[2].1,
+            "http://192.0.2.10:4710/api/daily?from=2026-11-12&to=2026-11-12"
+        );
+        c.reading.url = Some("http://h:9/".into());
+        c.reading.token = Some("tok".into());
+        let j = jobs(&c, "2026-11-12");
+        assert_eq!(j[4].1, "http://h:9/reading/index.json");
+        assert_eq!(j[4].2.as_deref(), Some("tok"));
+        assert!(item_key("abc-1").len() <= 64);
+    }
+
+    #[test]
+    fn classify_fresh_stale_missing() {
+        let dir = std::env::temp_dir().join(format!("datapad-app-{}", std::process::id()));
+        let cache = Cache::new(&dir);
+        cache.write_at(K_STATUS, r#"{"hosts":[]}"#, 1000).unwrap();
+        let f: Feed<ui::Status> = classify(cache.read_at(K_STATUS, 1000 + 3600), 3600);
+        assert!(matches!(f, Feed::Fresh(_)));
+        let f: Feed<ui::Status> = classify(cache.read_at(K_STATUS, 1000 + 3601), 3600);
+        assert!(matches!(f, Feed::Stale(_)));
+        let f: Feed<ui::Status> = classify(cache.read_at("nope", 0), 3600);
+        assert_eq!(f, Feed::Missing(None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

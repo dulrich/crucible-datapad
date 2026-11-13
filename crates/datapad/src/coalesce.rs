@@ -1,6 +1,6 @@
 //! Page-turn coalescing: after a page turn resolves, fold the already-queued page turns into one
 //! net move so a burst of taps/swipes renders once. The folding is pure over a "next queued item"
-//! source and a classifier, so the I/O drain in `app.rs` stays thin.
+//! source and a classifier, so the I/O drain in `event_loop.rs` stays thin.
 
 use ui::Target;
 
@@ -122,7 +122,7 @@ mod tests {
     const NEXT: (i32, i32) = (900, 700);
     const PREV: (i32, i32) = (100, 700);
 
-    /// Run the same classifier shape `app.rs` uses over a queue.
+    /// Run the classifier shape `view::drain_step` uses over a queue.
     fn run(q: &mut VecDeque<Item>, first: i32) -> Drained<String> {
         let mut rec = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
         let mut t = 0u64;

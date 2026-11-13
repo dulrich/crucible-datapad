@@ -1,0 +1,390 @@
+//! The session loop: input threads, the thin event loop (receive, coalesce, heartbeat, timers,
+//! dispatch to [`Session`] handlers) and the one applier of their draw requests.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use feeds::cache::{now_secs, Cache};
+use screen::{Screen, UpdateMode, Waveform};
+
+use crate::coalesce;
+use crate::config::{self, Config, State, Wf};
+use crate::display::{
+    invert_outline, ms_since, nav_redraw, target_rect, Display, Timing, HIGHLIGHT_PX,
+};
+use crate::input::{decode_event, is_power_press, Gesture, RawEvent, Recogniser, EVENT_SIZE};
+use crate::lifecycle::{beat, STOP};
+use crate::light::Light;
+use crate::logf;
+use crate::net::{self, Job, NetDone, NetHandle, Outbox, RealWifi};
+use crate::session::{state_path, Draw, NetCmd, Req, Session, Wave};
+use crate::store::DeviceNet;
+use crate::sysops::{self, RealOps};
+use crate::view::{drain_step, resolve, View};
+
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
+
+/// What the input threads send to the session loop.
+enum In {
+    Touch(RawEvent),
+    /// event0 KEY_POWER value 1.
+    Power,
+    /// A network worker result.
+    Net(NetDone),
+}
+
+fn input_thread(tx: mpsc::Sender<(Instant, In)>) {
+    let Some(f) = sysops::touch_file().and_then(|f| f.try_clone().ok()) else {
+        logf!("input: touch node not open, no input");
+        return;
+    };
+    std::thread::spawn(move || {
+        let mut f: File = f;
+        let mut b = [0u8; EVENT_SIZE];
+        loop {
+            if let Err(e) = f.read_exact(&mut b) {
+                logf!("input: read failed: {e}");
+                return;
+            }
+            if tx
+                .send((Instant::now(), In::Touch(decode_event(&b))))
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+}
+
+/// The power key node: opened read-only and never grabbed, so powerd keeps seeing the key too.
+const POWER_KEY: &str = "/dev/input/event0";
+
+fn power_thread(tx: mpsc::Sender<(Instant, In)>) {
+    let mut f = match File::open(POWER_KEY) {
+        Ok(f) => f,
+        Err(e) => {
+            logf!("power key: open {POWER_KEY}: {e}; no away screen this session");
+            return;
+        }
+    };
+    logf!("power key: reading {POWER_KEY} (no grab)");
+    std::thread::spawn(move || {
+        let mut b = [0u8; EVENT_SIZE];
+        loop {
+            if let Err(e) = f.read_exact(&mut b) {
+                logf!("power key: read failed: {e}");
+                return;
+            }
+            if is_power_press(decode_event(&b)) && tx.send((Instant::now(), In::Power)).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// A semantic event set aside by the page-turn drain, processed first on the next loop iteration.
+enum Held {
+    Gesture(Gesture, Instant),
+    Power,
+    Net(NetDone),
+}
+
+/// What the applier reports for a whole-frame draw (the tap latency log).
+#[derive(Default)]
+struct Shown {
+    rendered: Option<Instant>,
+    timing: Timing,
+}
+
+/// The one place requests take effect: network commands first, then the draws in order.
+fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Shown {
+    for c in req.net {
+        match c {
+            NetCmd::Refresh => {
+                if net.enqueue(Job::Refresh) {
+                    logf!("refresh: queued");
+                }
+            }
+            NetCmd::Fetch(id) => {
+                net.enqueue(Job::Fetch(id));
+            }
+            NetCmd::Prefetch(ids) => prefetch(net, ids),
+            NetCmd::OutboxChanged => net.outbox_changed(),
+            NetCmd::DropPrefetch => net.drop_prefetch(),
+        }
+    }
+    if disp.fb.orientation() != s.orientation {
+        disp.fb.set_orientation(s.orientation);
+    }
+    let mut shown = Shown::default();
+    for d in req.draws {
+        match d {
+            Draw::Busy => {
+                s.render(now_secs());
+                if let Some(f) = &s.frame {
+                    // Status line is antialiased gray text: DU (2-level) garbles and ghosts it, so
+                    // it takes GL16; the refresh segment is pure black/white and keeps the fast DU.
+                    let [status, button] = ui::busy_rects(s.orientation);
+                    disp.update(&f.surface, status, Waveform::Gl16, UpdateMode::Partial);
+                    disp.update(&f.surface, button, Waveform::Du, UpdateMode::Partial);
+                }
+            }
+            Draw::Away(hhmm) => {
+                let f = ui::away(&s.fonts, s.orientation, &hhmm);
+                disp.whole(&f, Waveform::Gc16, UpdateMode::Full);
+                s.highlighted = None;
+            }
+            Draw::Whole {
+                wave,
+                turned,
+                prefetch_index,
+            } => {
+                s.render(now_secs());
+                shown.rendered = Some(Instant::now());
+                if let Some(f) = &s.frame {
+                    let (w, m) = match wave {
+                        Wave::Nav => nav_redraw(&mut s.navp),
+                        Wave::Fixed(w, m) => (w, m),
+                    };
+                    shown.timing = disp.whole(f, w, m);
+                }
+                if turned {
+                    s.turn_quiet = Some(Instant::now());
+                }
+                s.sched.drawn_full();
+                s.highlighted = None;
+                if prefetch_index && matches!(s.view, View::Index { .. }) {
+                    // Every index page show prefetches that page (never while away: taps are
+                    // ignored then).
+                    let ids = s.visible_rows();
+                    let n = ids.len();
+                    prefetch(
+                        net,
+                        net::prefetch_ids(ids, &s.read_set(), n, s.light.away()),
+                    );
+                }
+            }
+            Draw::Highlight(x, y) => {
+                if let Some(f) = s.frame.as_mut() {
+                    if let Some(r) = target_rect(f, x, y) {
+                        invert_outline(&mut f.surface, r, HIGHLIGHT_PX);
+                        disp.flash(&f.surface, r, s.wf.highlight);
+                        invert_outline(&mut f.surface, r, HIGHLIGHT_PX);
+                        s.highlighted = Some(r);
+                    }
+                }
+            }
+            Draw::Tick { redraw, full } => {
+                s.render(now_secs());
+                if let Some(f) = &s.frame {
+                    if full {
+                        let (w, m) = nav_redraw(&mut s.navp);
+                        disp.whole(f, w, m);
+                    } else {
+                        disp.draw(f, redraw);
+                    }
+                }
+            }
+        }
+    }
+    shown
+}
+
+/// Queue a prefetch of `ids` (already filtered by [`net::prefetch_ids`]).
+fn prefetch(net: &NetHandle, ids: Vec<String>) {
+    if !ids.is_empty() {
+        net.enqueue(Job::Prefetch(ids));
+    }
+}
+
+pub fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool) -> i32 {
+    let (tx, rx) = mpsc::channel();
+    input_thread(tx.clone());
+    power_thread(tx.clone());
+    let (outbox, err) = Outbox::load(Path::new(config::OUTBOX_PATH));
+    if let Some(e) = err {
+        logf!("outbox: {e}; starting empty");
+    }
+    let outbox = Arc::new(Mutex::new(outbox));
+    let linger = Duration::from_secs(cfg.net_linger_secs);
+    // Owned here: dropped (cancel + join, so Wi-Fi is restored) on every return from session(),
+    // before run() calls finish().
+    let tx = Mutex::new(tx);
+    let net = NetHandle::spawn(
+        DeviceNet {
+            cfg: cfg.clone(),
+            cache: Cache::new(feeds::cache::DEFAULT_DIR),
+        },
+        RealWifi,
+        Arc::clone(&outbox),
+        linger,
+        move |d| {
+            let _ = tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send((Instant::now(), In::Net(d)));
+        },
+    );
+    let t0 = Instant::now();
+    let ms = |t: Instant| t.duration_since(t0).as_millis() as u64;
+    // B6: the recogniser works in the opened panel's (portrait) pixels.
+    let g = disp.fb.inner().geometry();
+    let mut rec = Recogniser::new(g.width, g.height, ui::EXIT_SIZE, state.orientation);
+    let mut ops = RealOps;
+    let light = Light::new(&mut ops, light_ok, cfg.light_levels, state.light);
+    let mut s = Session::new(
+        cfg,
+        Cache::new(feeds::cache::DEFAULT_DIR),
+        wf,
+        &state,
+        light,
+        Box::new(ops),
+        outbox,
+        state_path(),
+    );
+    s.light.apply(s.ops.as_mut());
+    // First paint from the file cache, before the scheduler's first tick brings Wi-Fi up for the
+    // initial refresh (which then redraws): the dashboard appears in ~1 s, not after the fetches.
+    s.render(now_secs());
+    if let Some(f) = &s.frame {
+        disp.draw(f, crate::sched::Redraw::Full);
+        logf!("first paint (cached): {} ms", t0.elapsed().as_millis());
+    }
+    let mut down_at: Option<Instant> = None;
+    let mut last_beat = Instant::now();
+    let mut last_tick: Option<Instant> = None;
+    let mut input_alive = true;
+    let mut held: Option<Held> = None;
+    loop {
+        if STOP.load(Ordering::SeqCst) {
+            logf!("signal received, exiting");
+            return 0;
+        }
+        let timeout = if rec.is_down() {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(500)
+        };
+        let mut gesture = None;
+        let mut power = false;
+        let mut net_done = None;
+        let mut ev_at = Instant::now();
+        if let Some(h) = held.take() {
+            match h {
+                Held::Gesture(g, t) => {
+                    ev_at = t;
+                    gesture = Some(g);
+                }
+                Held::Power => power = true,
+                Held::Net(d) => net_done = Some(d),
+            }
+        } else if input_alive {
+            match rx.recv_timeout(timeout) {
+                Ok((t, In::Touch(ev))) => {
+                    ev_at = t;
+                    gesture = rec.event(ev, ms(t));
+                }
+                Ok((_, In::Power)) => power = true,
+                Ok((_, In::Net(d))) => net_done = Some(d),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    logf!("input threads ended; exit only via signal or watchdog");
+                    input_alive = false;
+                }
+            }
+        } else {
+            std::thread::sleep(timeout);
+        }
+        let gesture = gesture.or_else(|| rec.poll(ms(Instant::now())));
+        let now = now_secs();
+        if power {
+            let req = s.on_power(now);
+            apply(&mut s, &mut disp, &net, req);
+        }
+        if let Some(d) = net_done {
+            let req = s.on_net(d);
+            apply(&mut s, &mut disp, &net, req);
+        }
+        match gesture {
+            // The exit corner stays live while away: it is the safety hatch.
+            Some(Gesture::Exit) => {
+                logf!("exit gesture");
+                return 0;
+            }
+            Some(g) if s.light.away() => logf!("away: ignoring {g:?}"),
+            Some(Gesture::Down(x, y)) => {
+                down_at = Some(ev_at);
+                let req = s.on_down(x, y, ev_at);
+                apply(&mut s, &mut disp, &net, req);
+            }
+            Some(g @ (Gesture::Tap(..) | Gesture::Swipe(_))) => {
+                let t_down = down_at.take().unwrap_or(ev_at);
+                // A swipe maps to a page turn and never activates the target under its start;
+                // like a tap it abandons a pending uncached open.
+                let (x, y) = match g {
+                    Gesture::Tap(x, y) => (x, y),
+                    _ => (0, 0),
+                };
+                let target = resolve(&s.view, s.frame.as_ref(), g);
+                let orientation = s.orientation;
+                let req = s.on_tap(target.as_ref(), t_down, now, |s, first| {
+                    let dr = coalesce::drain(
+                        first,
+                        || rx.try_recv().ok(),
+                        |(at, item)| match item {
+                            In::Touch(ev) => drain_step(
+                                &s.view,
+                                s.frame.as_ref(),
+                                s.turn_quiet,
+                                rec.event(ev, ms(at)),
+                                at,
+                                |g| Held::Gesture(g, at),
+                            ),
+                            In::Power => coalesce::Step::Barrier(Held::Power),
+                            In::Net(d) => coalesce::Step::Barrier(Held::Net(d)),
+                        },
+                    );
+                    held = dr.barrier;
+                    (dr.delta, dr.turns)
+                });
+                if s.orientation != orientation {
+                    rec.set_orientation(s.orientation);
+                }
+                let shown = apply(&mut s, &mut disp, &net, req);
+                logf!(
+                    "tap {x},{y} {target:?} recognized={} rendered={} submitted={} complete={} ms",
+                    ms_since(t_down, Some(ev_at)),
+                    ms_since(t_down, shown.rendered),
+                    ms_since(t_down, shown.timing.submitted),
+                    ms_since(t_down, shown.timing.complete),
+                );
+            }
+            None => {}
+        }
+        if let Some(r) = s.highlighted.filter(|_| !rec.is_down()) {
+            // No redraw replaced the highlight (drag, or a tap that changed nothing): clear it.
+            if let Some(f) = &s.frame {
+                disp.update(&f.surface, r, s.wf.page_turn, UpdateMode::Partial);
+            }
+            s.highlighted = None;
+        }
+        if last_beat.elapsed() >= HEARTBEAT_EVERY {
+            beat();
+            last_beat = Instant::now();
+        }
+        if last_tick.is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+            && gesture.is_none()
+            && !power
+        {
+            continue;
+        }
+        last_tick = Some(Instant::now());
+        let req = s.on_tick(now, t0.elapsed().as_secs_f64());
+        apply(&mut s, &mut disp, &net, req);
+    }
+}
