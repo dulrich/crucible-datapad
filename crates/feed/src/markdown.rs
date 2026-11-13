@@ -372,6 +372,23 @@ fn split_images(s: &str) -> Vec<Seg> {
             if let Some(close) = matching_bracket(&c, i) {
                 if c.get(close + 1) == Some(&'(') {
                     if let Some(p) = matching_paren(&c, close + 1) {
+                        // A linked image `[![alt](img)](href)` (the Substack chart shape)
+                        // keeps its image; the link target is dropped.
+                        let inner: String = c[i + 1..close].iter().collect();
+                        let inner_segs = split_images(&inner);
+                        if inner_segs.iter().any(|s| matches!(s, Seg::Image(_))) {
+                            for s in inner_segs {
+                                match s {
+                                    Seg::Text(t) => text.push_str(&t),
+                                    Seg::Image(b) => {
+                                        segs.push(Seg::Text(std::mem::take(&mut text)));
+                                        segs.push(Seg::Image(b));
+                                    }
+                                }
+                            }
+                            i = p + 1;
+                            continue;
+                        }
                         text.extend(&c[i..=p]);
                         i = p + 1;
                         continue;
@@ -719,6 +736,15 @@ mod tests {
         assert_eq!(b.len(), 2);
         assert_eq!((b[0].kind, b[0].alt.as_deref()), ("image", Some("pic")));
         assert_eq!((b[1].kind, b[1].alt.as_deref()), ("image", Some("b")));
+    }
+
+    #[test]
+    fn linked_image_becomes_image_block() {
+        let b = to_blocks("[![](d/_attachments/x_MD5.png)](https://cdn.test/a,b)\n\ntext\n");
+        assert_eq!(b.len(), 2);
+        assert_eq!((b[0].kind, b[0].alt.as_deref()), ("image", Some("x_MD5")));
+        assert_eq!(b[0].img.as_ref().unwrap().path, "d/_attachments/x_MD5.png");
+        assert_eq!((b[1].kind, b[1].text.as_str()), ("paragraph", "text"));
     }
 
     #[test]

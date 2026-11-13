@@ -427,7 +427,7 @@ fn landscape_reader_paginates() {
         .iter()
         .filter(|(_, t)| matches!(t, Target::ReadingRow(_)))
         .count();
-    assert_eq!(rows, 4);
+    assert_eq!(rows, 5);
 }
 
 #[test]

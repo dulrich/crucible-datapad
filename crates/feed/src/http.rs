@@ -1,14 +1,18 @@
 //! Single-threaded HTTP/1.1 server over std `TcpListener`: bearer auth, an in-memory bundle
-//! cache refreshed on request when older than the TTL, strict per-connection timeouts.
+//! swapped in by a background [`Builder`] (requests never wait on a rebuild), strict
+//! per-connection timeouts.
 
 use crate::auth::{bearer, ct_eq};
 use crate::bundle::Bundle;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Bundle time-to-live in seconds.
+/// A bundle older than this is rebuilt even without a vault change (seconds).
 pub const TTL_SECS: u64 = 300;
+/// How often the builder checks the change counter.
+pub const POLL: Duration = Duration::from_secs(10);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
@@ -75,54 +79,121 @@ fn reason(status: u16) -> &'static str {
 }
 
 type Source = Box<dyn FnMut(u64) -> Result<Bundle, String> + Send>;
+type Probe = Box<dyn FnMut() -> Result<u64, String> + Send>;
 type Clock = Box<dyn Fn() -> u64 + Send>;
 
-pub struct Server {
-    token: String,
+/// The bundle requests are answered from; swapped whole by the [`Builder`].
+pub type Slot = Arc<Mutex<Option<Arc<Bundle>>>>;
+
+/// Background rebuild policy, driven by [`Builder::step`] (pure apart from its closures). A
+/// rebuild runs when there is no bundle yet, the source's change counter (cv `file_changed` /
+/// `index_generation` notifications) moved since the last successful build, or the bundle is
+/// `max_age` old (the per-day views roll over at midnight without a vault change). A failed
+/// rebuild keeps serving the previous bundle. Requests never wait on a rebuild.
+pub struct Builder {
     source: Source,
+    probe: Probe,
     clock: Clock,
-    ttl: u64,
-    cache: Option<Bundle>,
+    max_age: u64,
+    slot: Slot,
+    built_gen: Option<u64>,
+    /// Last probe outcome (probe failures are logged on the transition only).
+    probe_ok: bool,
 }
 
-impl Server {
-    /// `source(now)` builds a fresh bundle; `clock` returns epoch seconds.
-    pub fn new(token: String, source: Source, clock: Clock, ttl: u64) -> Server {
-        Server {
-            token,
+impl Builder {
+    pub fn new(source: Source, probe: Probe, clock: Clock, max_age: u64, slot: Slot) -> Builder {
+        Builder {
             source,
+            probe,
             clock,
-            ttl,
-            cache: None,
+            max_age,
+            slot,
+            built_gen: None,
+            probe_ok: true,
         }
     }
 
-    fn refresh(&mut self) -> Result<&Bundle, Response> {
+    /// One poll: rebuilds if due; returns whether a new bundle was installed.
+    pub fn step(&mut self) -> bool {
         let now = (self.clock)();
-        let stale = self
-            .cache
-            .as_ref()
-            .is_none_or(|b| now.saturating_sub(b.built_at) >= self.ttl);
-        if stale {
-            match (self.source)(now) {
-                Ok(b) => {
-                    eprintln!(
-                        "datapad-feed: bundle rebuilt: {} items, {} skipped",
-                        b.docs.len(),
-                        b.skipped
-                    );
-                    self.cache = Some(b);
+        let built_at = self
+            .slot
+            .lock()
+            .ok()
+            .and_then(|s| s.as_ref().map(|b| b.built_at));
+        let gen = match (self.probe)() {
+            Ok(g) => {
+                if !self.probe_ok {
+                    eprintln!("datapad-feed: change probe back");
                 }
-                Err(e) => {
-                    eprintln!("datapad-feed: bundle rebuild failed: {e}");
-                    if self.cache.is_none() {
-                        return Err(error(503, "source unavailable"));
-                    }
+                self.probe_ok = true;
+                Some(g)
+            }
+            Err(e) => {
+                if self.probe_ok {
+                    eprintln!("datapad-feed: change probe: {e} (age-based rebuilds only)");
                 }
+                self.probe_ok = false;
+                None
+            }
+        };
+        let due = match built_at {
+            None => true,
+            Some(t) if now.saturating_sub(t) >= self.max_age => true,
+            Some(_) => gen.is_some() && gen != self.built_gen,
+        };
+        if !due {
+            return false;
+        }
+        let start = Instant::now();
+        match (self.source)(now) {
+            Ok(b) => {
+                eprintln!(
+                    "datapad-feed: bundle rebuilt: {} items, {} skipped, changes {}, {} ms",
+                    b.docs.len(),
+                    b.skipped,
+                    gen.map_or_else(|| "?".into(), |g| g.to_string()),
+                    start.elapsed().as_millis()
+                );
+                if let Ok(mut s) = self.slot.lock() {
+                    *s = Some(Arc::new(b));
+                }
+                self.built_gen = gen;
+                true
+            }
+            Err(e) => {
+                eprintln!("datapad-feed: bundle rebuild failed: {e}");
+                false
             }
         }
-        self.cache
-            .as_ref()
+    }
+
+    /// Poll loop; never returns.
+    pub fn run(mut self, every: Duration) {
+        loop {
+            self.step();
+            std::thread::sleep(every);
+        }
+    }
+}
+
+pub struct Server {
+    token: String,
+    slot: Slot,
+}
+
+impl Server {
+    /// Answers from whatever bundle `slot` holds (503 until the first build lands).
+    pub fn new(token: String, slot: Slot) -> Server {
+        Server { token, slot }
+    }
+
+    fn current(&self) -> Result<Arc<Bundle>, Response> {
+        self.slot
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
             .ok_or_else(|| error(503, "source unavailable"))
     }
 
@@ -145,7 +216,7 @@ impl Server {
             let Some((id, n)) = parse_img_path(name) else {
                 return error(404, "not found");
             };
-            let bundle = match self.refresh() {
+            let bundle = match self.current() {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -164,7 +235,7 @@ impl Server {
         if !valid_id(stem) {
             return error(404, "not found");
         }
-        let bundle = match self.refresh() {
+        let bundle = match self.current() {
             Ok(b) => b,
             Err(r) => return r,
         };
@@ -269,34 +340,59 @@ mod tests {
         b.docs.insert("abc123".into(), "{\"id\":\"abc123\"}".into());
         b.images.insert(
             "abc123".into(),
-            vec![PGM_BYTES.to_vec(), b"P5\n1 1\n255\n\x11".to_vec()],
+            Arc::new(vec![PGM_BYTES.to_vec(), b"P5\n1 1\n255\n\x11".to_vec()]),
         );
         b
     }
 
-    fn server(clock: Arc<AtomicU64>, builds: Arc<AtomicU64>, fail: Arc<AtomicU64>) -> Server {
-        let c2 = clock.clone();
-        Server::new(
-            "tok".into(),
+    fn fresh() -> (Server, Slot) {
+        let slot: Slot = Arc::new(Mutex::new(Some(Arc::new(bundle(1000, "1")))));
+        (Server::new("tok".into(), slot.clone()), slot)
+    }
+
+    /// A builder over fake clock / generation / source; returns the shared knobs.
+    struct Rig {
+        b: Builder,
+        slot: Slot,
+        clock: Arc<AtomicU64>,
+        gen: Arc<AtomicU64>,
+        builds: Arc<AtomicU64>,
+        fail: Arc<AtomicU64>,
+    }
+
+    fn rig() -> Rig {
+        let (clock, gen, builds, fail) = (
+            Arc::new(AtomicU64::new(1000)),
+            Arc::new(AtomicU64::new(7)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let (c2, g2, b2, f2) = (clock.clone(), gen.clone(), builds.clone(), fail.clone());
+        let b = Builder::new(
             Box::new(move |now| {
-                let n = builds.fetch_add(1, Ordering::SeqCst) + 1;
-                if fail.load(Ordering::SeqCst) == 1 {
+                let n = b2.fetch_add(1, Ordering::SeqCst) + 1;
+                if f2.load(Ordering::SeqCst) == 1 {
                     return Err("down".into());
                 }
                 Ok(bundle(now, &n.to_string()))
             }),
+            Box::new(move || match g2.load(Ordering::SeqCst) {
+                0 => Err("cv down".into()),
+                g => Ok(g),
+            }),
             Box::new(move || c2.load(Ordering::SeqCst)),
             TTL_SECS,
-        )
-    }
-
-    fn fresh() -> (Server, Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicU64>) {
-        let (c, b, f) = (
-            Arc::new(AtomicU64::new(1000)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
+            slot.clone(),
         );
-        (server(c.clone(), b.clone(), f.clone()), c, b, f)
+        Rig {
+            b,
+            slot,
+            clock,
+            gen,
+            builds,
+            fail,
+        }
     }
 
     const AUTH: Option<&str> = Some("Bearer tok");
@@ -329,40 +425,60 @@ mod tests {
     }
 
     #[test]
-    fn cache_refreshes_after_ttl() {
-        let (mut s, clock, builds, fail) = fresh();
-        let first = s.handle("GET", "/reading/index.json", AUTH).text();
-        assert!(first.contains("\"tag\":\"1\""));
-        clock.store(1000 + TTL_SECS - 1, Ordering::SeqCst);
-        assert_eq!(s.handle("GET", "/reading/index.json", AUTH).text(), first);
-        assert_eq!(builds.load(Ordering::SeqCst), 1);
-        clock.store(1000 + TTL_SECS, Ordering::SeqCst);
-        assert!(s
-            .handle("GET", "/reading/index.json", AUTH)
-            .text()
-            .contains("\"tag\":\"2\""));
-        // failed refresh keeps serving the stale bundle
-        fail.store(1, Ordering::SeqCst);
-        clock.store(1000 + 2 * TTL_SECS, Ordering::SeqCst);
-        assert!(s
-            .handle("GET", "/reading/index.json", AUTH)
-            .text()
-            .contains("\"tag\":\"2\""));
-    }
-
-    #[test]
-    fn unauthorized_requests_do_not_build() {
-        let (mut s, _, builds, _) = fresh();
-        s.handle("GET", "/reading/index.json", None);
-        s.handle("POST", "/reading/index.json", AUTH);
-        assert_eq!(builds.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn source_down_without_cache_is_503() {
-        let (mut s, _, _, fail) = fresh();
-        fail.store(1, Ordering::SeqCst);
+    fn builder_rebuilds_on_generation_or_age_only() {
+        let mut r = rig();
+        let mut s = Server::new("tok".into(), r.slot.clone());
         assert_eq!(s.handle("GET", "/reading/index.json", AUTH).status, 503);
+        assert!(r.b.step(), "first build");
+        assert!(s
+            .handle("GET", "/reading/index.json", AUTH)
+            .text()
+            .contains("\"tag\":\"1\""));
+        assert!(!r.b.step(), "same generation, young bundle: no rebuild");
+        r.gen.store(8, Ordering::SeqCst);
+        assert!(r.b.step(), "generation moved");
+        assert!(!r.b.step());
+        r.clock.store(1000 + TTL_SECS, Ordering::SeqCst);
+        assert!(r.b.step(), "max age");
+        assert_eq!(r.builds.load(Ordering::SeqCst), 3);
+        // a failed probe alone never rebuilds a young bundle
+        r.gen.store(0, Ordering::SeqCst);
+        assert!(!r.b.step());
+        assert_eq!(r.builds.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn failed_rebuild_keeps_serving_previous() {
+        let mut r = rig();
+        let mut s = Server::new("tok".into(), r.slot.clone());
+        r.fail.store(1, Ordering::SeqCst);
+        assert!(!r.b.step());
+        assert_eq!(s.handle("GET", "/reading/index.json", AUTH).status, 503);
+        r.fail.store(0, Ordering::SeqCst);
+        assert!(r.b.step());
+        r.fail.store(1, Ordering::SeqCst);
+        r.gen.store(9, Ordering::SeqCst);
+        assert!(!r.b.step());
+        assert!(s
+            .handle("GET", "/reading/index.json", AUTH)
+            .text()
+            .contains("\"tag\":\"2\""));
+        // the generation is retried until a build succeeds
+        r.fail.store(0, Ordering::SeqCst);
+        assert!(r.b.step());
+    }
+
+    #[test]
+    fn requests_never_build() {
+        let (mut s, _slot) = fresh();
+        for _ in 0..3 {
+            s.handle("GET", "/reading/index.json", AUTH);
+            s.handle("GET", "/reading/index.json", None);
+        }
+        assert!(s
+            .handle("GET", "/reading/index.json", AUTH)
+            .text()
+            .contains("\"tag\":\"1\""));
     }
 
     #[test]

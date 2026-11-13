@@ -752,7 +752,8 @@ pub fn first_page(view: View) -> View {
     }
 }
 
-/// The highlightable target rect under a logical touch-down; the exit corner is never highlighted.
+/// The highlightable target rect under a logical touch-down. The exit corner and the page-turn
+/// zones are never highlighted (a page-turn zone is a whole side; the turn is its own feedback).
 pub fn target_rect(frame: &Frame, x: i32, y: i32) -> Option<Rect> {
     let inside = |r: &Rect| x >= r.x && y >= r.y && x < r.x + r.w as i32 && y < r.y + r.h as i32;
     if inside(&ui::exit_rect(frame.size().0)) {
@@ -762,6 +763,7 @@ pub fn target_rect(frame: &Frame, x: i32, y: i32) -> Option<Rect> {
         .targets
         .iter()
         .find(|(r, _)| inside(r))
+        .filter(|(_, t)| !matches!(t, Target::PrevPage | Target::NextPage))
         .map(|(r, _)| *r)
 }
 
@@ -834,6 +836,13 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
         light: state.light.min(2),
     };
     set_light(&mut ops, light_ok, levels[s.light as usize]);
+    // First paint from the file cache, before the scheduler's first tick brings Wi-Fi up for the
+    // initial refresh (which then redraws): the dashboard appears in ~1 s, not after the fetches.
+    s.render(now_secs());
+    if let Some(f) = &s.frame {
+        disp.draw(f, Redraw::Full);
+        logf!("first paint (cached): {} ms", t0.elapsed().as_millis());
+    }
     let mut away = false;
     let mut turns = Turns::new(wf.page_full_every);
     let mut down_at: Option<Instant> = None;
@@ -1198,11 +1207,13 @@ mod tests {
             dynamic: Vec::new(),
             targets: vec![
                 (r, Target::Back),
+                (Rect::new(0, 100, 50, 50), Target::PrevPage),
                 (ui::exit_rect(ui::WIDTH), Target::Rotate),
             ],
         };
         assert_eq!(target_rect(&f, 15, 15), Some(r));
         assert_eq!(target_rect(&f, 500, 500), None);
+        assert_eq!(target_rect(&f, 20, 120), None, "page-turn zone");
         assert_eq!(
             target_rect(&f, ui::WIDTH as i32 - 5, 5),
             None,

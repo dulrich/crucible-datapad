@@ -70,12 +70,13 @@ pub fn run_source(
 
 /// Queries the cv daemon for every source and renders the merged bundle at `now`. A source that
 /// fails is logged (view id only) and skipped; all sources failing is an error. `vault`
-/// overrides the vault root the daemon reports in `hello`.
+/// overrides the vault root the daemon reports in `hello`. Unchanged notes are reused from `cache`.
 pub fn fetch_bundle(
     socket: &Path,
     vault: Option<&Path>,
     sources: &[Source],
     now: u64,
+    cache: &mut bundle::NoteCache,
 ) -> Result<bundle::Bundle, String> {
     let mut client = cv::Client::connect(socket)?;
     let vault = vault
@@ -97,7 +98,12 @@ pub fn fetch_bundle(
     if !sources.is_empty() && failed == sources.len() {
         return Err("every reading source failed".into());
     }
-    Ok(bundle::build(&bundle::merge(lists), &vault, now))
+    Ok(bundle::build_with(
+        &bundle::merge(lists),
+        &vault,
+        now,
+        cache,
+    ))
 }
 
 /// Diagnostic: view ids, per-source row counts and the schema (column keys, roles) of each

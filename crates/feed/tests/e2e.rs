@@ -1,7 +1,8 @@
 //! End to end: fake cv JSON-RPC server on a temp Unix socket + synthetic vault + real TCP
 //! listener on 127.0.0.1:0. All note text is invented.
 
-use datapad_feed::bundle::default_sources;
+use datapad_feed::bundle::{default_sources, NoteCache};
+use datapad_feed::cv::{watch_forever, Changes};
 use datapad_feed::{fetch_bundle, http, timeutil};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -121,6 +122,22 @@ fn fake_cv(sock: &Path, methods: Arc<Mutex<Vec<String>>>, vault_root: String) {
                             json!({"protocol_version": 1, "index_schema": 1, "vault_root": vault_root,
                                    "index_db": "x", "state_db": "y", "generation": 1})
                         }
+                        "subscribe" => {
+                            assert_eq!(
+                                req["params"]["topics"],
+                                json!(["file_changed", "index_generation"])
+                            );
+                            writeln!(w, "{}", json!({"jsonrpc":"2.0","id":req["id"],"result":{"topics":req["params"]["topics"]}})).unwrap();
+                            // one vault change, then an unrelated notification
+                            writeln!(w, "{}", json!({"jsonrpc":"2.0","method":"file_changed","params":{"path":"inbox/one.md","kind":"modified","origin":"external"}})).unwrap();
+                            writeln!(
+                                w,
+                                "{}",
+                                json!({"jsonrpc":"2.0","method":"job_updated","params":{}})
+                            )
+                            .unwrap();
+                            continue;
+                        }
                         "views_list" => {
                             assert!(req.get("params").is_none());
                             json!({"view_ids": ["monthly-reading#Unread"]})
@@ -203,13 +220,32 @@ fn full_stack() {
     let clock = Arc::new(AtomicU64::new(t0()));
     let c2 = clock.clone();
     let sock2 = sock.clone();
-    let mut server = http::Server::new(
-        "sekrit".into(),
+    let slot: http::Slot = Arc::new(Mutex::new(None));
+    let changes = Arc::new(Changes::default());
+    let (sock3, watch) = (sock.clone(), changes.clone());
+    std::thread::spawn(move || watch_forever(&sock3, &watch));
+    // connect (+1) and the one file_changed (+1); job_updated is not counted
+    let t = std::time::Instant::now();
+    while changes.probe() != Ok(2) {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            changes.probe()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let probe = changes.clone();
+    let mut cache = NoteCache::default();
+    let mut builder = http::Builder::new(
         // vault comes from the fake daemon's hello
-        Box::new(move |now| fetch_bundle(&sock2, None, &default_sources(), now)),
+        Box::new(move |now| fetch_bundle(&sock2, None, &default_sources(), now, &mut cache)),
+        Box::new(move || probe.probe()),
         Box::new(move || c2.load(Ordering::SeqCst)),
         http::TTL_SECS,
+        slot.clone(),
     );
+    assert!(builder.step(), "first build");
+    let mut server = http::Server::new("sekrit".into(), slot);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let n_requests = 9;
@@ -282,7 +318,7 @@ fn full_stack() {
     );
     assert_eq!(get(&addr, "GET", "/nope", Some("sekrit")).0, 404);
 
-    // cache: no new cv traffic within the TTL, a rebuild after it
+    // builder: the same generation within the TTL is no view traffic; past the TTL, a rebuild
     let view_runs = || {
         methods
             .lock()
@@ -292,9 +328,11 @@ fn full_stack() {
             .count()
     };
     assert_eq!(view_runs(), PER_BUILD);
+    assert!(!builder.step());
     get(&addr, "GET", "/reading/index.json", Some("sekrit"));
     assert_eq!(view_runs(), PER_BUILD);
     clock.store(t0() + http::TTL_SECS + 1, Ordering::SeqCst);
+    assert!(builder.step());
     let (_, _, body) = get(&addr, "GET", "/reading/index.json", Some("sekrit"));
     assert_eq!(view_runs(), 2 * PER_BUILD);
     let idx: Value = serde_json::from_str(&body).unwrap();
@@ -308,25 +346,20 @@ fn full_stack() {
     let seen = methods.lock().unwrap();
     assert!(seen
         .iter()
-        .all(|m| ["hello", "views_list", "view_run"].contains(&m.as_str())));
+        .all(|m| ["hello", "subscribe", "views_list", "view_run"].contains(&m.as_str())));
 }
 
 #[test]
 fn stalled_client_does_not_wedge_the_server() {
     // A client that connects and sends nothing is dropped by the read timeout; the next
     // client is still served. (Uses the handler-level server with a trivial source.)
-    let mut server = http::Server::new(
-        "t".into(),
-        Box::new(|now| {
-            Ok(datapad_feed::bundle::Bundle {
-                built_at: now,
-                index_json: "{\"items\":[]}".into(),
-                ..Default::default()
-            })
-        }),
-        Box::new(|| 1),
-        http::TTL_SECS,
-    );
+    let bundle = datapad_feed::bundle::Bundle {
+        built_at: 1,
+        index_json: "{\"items\":[]}".into(),
+        ..Default::default()
+    };
+    let slot: http::Slot = Arc::new(Mutex::new(Some(Arc::new(bundle))));
+    let mut server = http::Server::new("t".into(), slot);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {

@@ -1,22 +1,45 @@
 //! datapad-feed entrypoint (host-only exporter).
 
+use datapad_feed::bundle::NoteCache;
 use datapad_feed::cli::{decide, Action, Env, ServeOpts, USAGE};
+use datapad_feed::cv::{watch_forever, Changes};
 use datapad_feed::{auth, fetch_bundle, http, now_secs, probe_views};
 use std::net::TcpListener;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 fn serve(o: ServeOpts) -> Result<(), String> {
     let token = auth::load_token(&o.token_file)?;
     let listener = TcpListener::bind(&o.bind).map_err(|e| format!("bind {}: {e}", o.bind))?;
     eprintln!("datapad-feed: listening on {}", o.bind);
     let (socket, vault, sources) = (o.socket, o.vault, o.sources);
-    let mut server = http::Server::new(
-        token,
-        Box::new(move |now| fetch_bundle(&socket, vault.as_deref(), &sources, now)),
+    let slot: http::Slot = Arc::new(Mutex::new(None));
+    let changes = Arc::new(Changes::default());
+    let (watch_socket, watch) = (socket.clone(), changes.clone());
+    std::thread::Builder::new()
+        .name("cv-watch".into())
+        .spawn(move || watch_forever(&watch_socket, &watch))
+        .map_err(|e| format!("spawn watcher: {e}"))?;
+    let mut cache = NoteCache::default();
+    let builder = http::Builder::new(
+        Box::new(move |now| {
+            let b = fetch_bundle(&socket, vault.as_deref(), &sources, now, &mut cache);
+            eprintln!(
+                "datapad-feed: notes reused {}, rendered {}",
+                cache.reused, cache.rendered
+            );
+            b
+        }),
+        Box::new(move || changes.probe()),
         Box::new(now_secs),
         http::TTL_SECS,
+        slot.clone(),
     );
-    server.serve(&listener);
+    std::thread::Builder::new()
+        .name("bundle-builder".into())
+        .spawn(move || builder.run(http::POLL))
+        .map_err(|e| format!("spawn builder: {e}"))?;
+    http::Server::new(token, slot).serve(&listener);
     Ok(())
 }
 

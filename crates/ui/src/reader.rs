@@ -9,7 +9,9 @@ const M: i32 = 40;
 const BODY_TOP: i32 = 170;
 /// Body bottom sits this far above the frame bottom (1340 in portrait).
 const BODY_FOOT: i32 = 108;
+/// Index row pitch: portrait 166 (7 rows); landscape 158 so five rows fit above the footer.
 const ROW_H: i32 = 166;
+const ROW_H_LANDSCAPE: i32 = 158;
 /// Text measure: the portrait content width, kept in landscape so lines stay readable.
 const MEASURE: i32 = 1072 - 2 * M;
 
@@ -34,6 +36,12 @@ impl Geo {
             tx: ((w - MEASURE) / 2).max(M),
         }
     }
+    fn row_h(self) -> i32 {
+        match self.o {
+            Orientation::Portrait => ROW_H,
+            Orientation::Landscape => ROW_H_LANDSCAPE,
+        }
+    }
     fn body_bottom(self) -> i32 {
         self.h - BODY_FOOT
     }
@@ -43,7 +51,7 @@ impl Geo {
 }
 
 fn rows_per_page(g: Geo) -> usize {
-    ((g.body_bottom() - BODY_TOP) / ROW_H) as usize
+    ((g.body_bottom() - BODY_TOP) / g.row_h()) as usize
 }
 
 fn pages_for(n: usize, per: usize) -> usize {
@@ -124,7 +132,7 @@ pub fn reading_index(
         fonts.draw(&mut s, Weight::Medium, "queue empty", 36.0, g.tx, 600, 0x50);
     }
     for (k, e) in entries.iter().skip(page * per).take(per).enumerate() {
-        let y = BODY_TOP + k as i32 * ROW_H;
+        let y = BODY_TOP + k as i32 * g.row_h();
         s.fill_rect(Rect::new(g.tx, y, (MEASURE) as u32, 2), 0xB0);
         let lines = fonts.wrap(Weight::Bold, &e.title, 34.0, MEASURE);
         for (i, l) in lines.iter().take(2).enumerate() {
@@ -160,7 +168,7 @@ pub fn reading_index(
             0x50,
         );
         rows.push((
-            Rect::new(0, y, g.w as u32, ROW_H as u32),
+            Rect::new(0, y, g.w as u32, g.row_h() as u32),
             Target::ReadingRow(e.id.clone()),
         ));
     }

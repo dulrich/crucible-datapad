@@ -1,6 +1,6 @@
 //! Minimal crucible-vault JSON-RPC 2.0 client (newline-delimited, Unix stream) and the
-//! slice of `ViewResult` this exporter reads. Only `hello`, `views_list` and `view_run`
-//! are ever sent.
+//! slice of `ViewResult` this exporter reads. Only `hello`, `subscribe`, `views_list` and
+//! `view_run` are ever sent (all read-only).
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -150,5 +150,79 @@ impl Client {
         }
         let r = self.call("view_run", p)?;
         serde_json::from_value(r).map_err(|e| format!("view_run shape: {e}"))
+    }
+}
+
+/// Vault-change notifications the exporter rebuilds on.
+pub const WATCH_TOPICS: [&str; 2] = ["file_changed", "index_generation"];
+
+/// Live change counter fed by a `subscribe` connection: `changes` advances on every
+/// `file_changed` / `index_generation` notification and on every (re)connect (changes may have
+/// been missed while down); `connected` is false while the connection is down.
+#[derive(Debug, Default)]
+pub struct Changes {
+    pub changes: std::sync::atomic::AtomicU64,
+    pub connected: std::sync::atomic::AtomicBool,
+}
+
+impl Changes {
+    /// The counter while subscribed; an error while the connection is down.
+    pub fn probe(&self) -> Result<u64, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.connected.load(SeqCst) {
+            Ok(self.changes.load(SeqCst))
+        } else {
+            Err("cv change subscription down".into())
+        }
+    }
+}
+
+impl Client {
+    /// `subscribe` to `topics`, then count notifications into `out` until the connection ends.
+    pub fn watch(mut self, topics: &[&str], out: &Changes) -> Result<(), String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.call("subscribe", json!({ "topics": topics }))?;
+        // No read timeout: the connection idles until the vault changes.
+        self.reader
+            .get_ref()
+            .set_read_timeout(None)
+            .map_err(|e| e.to_string())?;
+        out.changes.fetch_add(1, SeqCst);
+        out.connected.store(true, SeqCst);
+        let r = loop {
+            let mut buf = String::new();
+            match self.reader.read_line(&mut buf) {
+                Ok(0) => break Err("cv socket closed".to_string()),
+                Err(e) => break Err(format!("cv read: {e}")),
+                Ok(_) => {}
+            }
+            let Ok(v) = serde_json::from_str::<Value>(buf.trim()) else {
+                continue;
+            };
+            let m = v.get("method").and_then(Value::as_str);
+            if v.get("id").is_none() && m.is_some_and(|m| topics.contains(&m)) {
+                out.changes.fetch_add(1, SeqCst);
+            }
+        };
+        out.connected.store(false, SeqCst);
+        r
+    }
+}
+
+/// Keeps a change subscription to the daemon at `socket` alive forever (reconnects with a
+/// capped backoff); never returns.
+pub fn watch_forever(socket: &Path, out: &Changes) {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        let before = out.changes.load(std::sync::atomic::Ordering::SeqCst);
+        let r = Client::connect(socket).and_then(|c| c.watch(&WATCH_TOPICS, out));
+        if out.changes.load(std::sync::atomic::Ordering::SeqCst) != before {
+            wait = Duration::from_secs(1); // it was up: restart the backoff
+        }
+        if let Err(e) = r {
+            eprintln!("datapad-feed: change subscription: {e}; retry in {wait:?}");
+        }
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(Duration::from_secs(60));
     }
 }

@@ -7,6 +7,7 @@ use crate::timeutil::{parse_day, rfc3339_utc};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 /// Per-day sources cover the day notes of the last this-many days.
 pub const WINDOW_DAYS: i64 = 30;
@@ -49,7 +50,7 @@ pub struct Bundle {
     pub index_json: String,
     pub docs: HashMap<String, String>,
     /// PGM P5 bytes per item id, indexed by the `n` of `<id>/img/<n>.pgm`.
-    pub images: HashMap<String, Vec<Vec<u8>>>,
+    pub images: HashMap<String, Arc<Vec<Vec<u8>>>>,
     pub skipped: usize,
 }
 
@@ -184,6 +185,7 @@ fn process_images(
     vault: &Path,
     note_path: &str,
     id: &str,
+    deps: &mut Vec<(PathBuf, Option<Stamp>)>,
 ) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
     for b in blocks.iter_mut().filter(|b| b.kind == "image") {
@@ -198,6 +200,7 @@ fn process_images(
         let Some(path) = locate_image(vault, note_path, r) else {
             continue;
         };
+        deps.push((path.clone(), stamp(&path)));
         if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_IMG_BYTES) {
             continue;
         }
@@ -456,7 +459,63 @@ pub fn item_id(path: &str) -> String {
 
 /// Reads each candidate's note under `vault` and renders the bundle at time `now` (epoch secs).
 pub fn build(cands: &[Candidate], vault: &Path, now: u64) -> Bundle {
+    build_with(cands, vault, now, &mut NoteCache::default())
+}
+
+/// File size + modification time: the change test for notes and their image files.
+pub type Stamp = (u64, std::time::SystemTime);
+
+fn stamp(p: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// One note's rendered output and what it was rendered from.
+#[derive(Debug)]
+struct CachedNote {
+    note: Stamp,
+    title: String,
+    publication: Option<String>,
+    /// Every image file the note resolved to, with its stamp then.
+    deps: Vec<(PathBuf, Option<Stamp>)>,
+    doc: String,
+    /// Shared with every bundle that serves this note (one copy of the PGM bytes).
+    imgs: Arc<Vec<Vec<u8>>>,
+    built_at: u64,
+}
+
+/// Re-render a cached note at least this often (picks up attachments that appeared later).
+pub const NOTE_CACHE_MAX_AGE: u64 = 3600;
+
+/// Rendered notes kept across rebuilds, keyed by vault-relative path. A note is re-rendered
+/// when its file, any image file it resolved to, its title or publication changed, or its
+/// entry is older than [`NOTE_CACHE_MAX_AGE`].
+#[derive(Debug, Default)]
+pub struct NoteCache {
+    entries: HashMap<String, CachedNote>,
+    /// Notes reused / rendered by the last build.
+    pub reused: usize,
+    pub rendered: usize,
+}
+
+impl NoteCache {
+    fn fresh(&self, path: &str, note: Stamp, c: &Candidate, now: u64) -> bool {
+        self.entries.get(path).is_some_and(|e| {
+            e.note == note
+                && e.title == c.title
+                && e.publication == c.publication
+                && now.saturating_sub(e.built_at) < NOTE_CACHE_MAX_AGE
+                && e.deps.iter().all(|(p, s)| stamp(p) == *s)
+        })
+    }
+}
+
+/// [`build`] reusing `cache` for unchanged notes; the cache is pruned to this build's notes.
+pub fn build_with(cands: &[Candidate], vault: &Path, now: u64, cache: &mut NoteCache) -> Bundle {
     let fetched = rfc3339_utc(now);
+    let mut keep = std::collections::HashSet::new();
+    cache.reused = 0;
+    cache.rendered = 0;
     let mut items = Vec::new();
     let mut docs = HashMap::new();
     let mut images = HashMap::new();
@@ -464,30 +523,50 @@ pub fn build(cands: &[Candidate], vault: &Path, now: u64) -> Bundle {
     let mut metas = Vec::new();
     for c in cands {
         let id = item_id(&c.path);
-        let text = resolve_under(vault, &c.path)
-            .filter(|p| {
-                std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= MAX_NOTE_BYTES)
-            })
-            .and_then(|p| std::fs::read_to_string(p).ok());
-        let Some(text) = text else {
+        let file = resolve_under(vault, &c.path).filter(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= MAX_NOTE_BYTES)
+        });
+        let Some((file, note)) = file.and_then(|p| stamp(&p).map(|s| (p, s))) else {
             skipped += 1;
             continue;
         };
         if docs.contains_key(&id) {
             continue;
         }
-        let mut blocks = markdown::to_blocks(&text);
-        let imgs = process_images(&mut blocks, vault, &c.path, &id);
-        if !imgs.is_empty() {
-            images.insert(id.clone(), imgs);
+        if cache.fresh(&c.path, note, c, now) {
+            cache.reused += 1;
+        } else {
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                skipped += 1;
+                continue;
+            };
+            let mut blocks = markdown::to_blocks(&text);
+            let mut deps = Vec::new();
+            let imgs = process_images(&mut blocks, vault, &c.path, &id, &mut deps);
+            let doc = Doc {
+                id: &id,
+                title: &c.title,
+                publication: c.publication.as_deref(),
+                blocks: &blocks,
+            };
+            let entry = CachedNote {
+                note,
+                title: c.title.clone(),
+                publication: c.publication.clone(),
+                deps,
+                doc: serde_json::to_string(&doc).unwrap_or_default(),
+                imgs: Arc::new(imgs),
+                built_at: now,
+            };
+            cache.entries.insert(c.path.clone(), entry);
+            cache.rendered += 1;
         }
-        let doc = Doc {
-            id: &id,
-            title: &c.title,
-            publication: c.publication.as_deref(),
-            blocks: &blocks,
-        };
-        docs.insert(id.clone(), serde_json::to_string(&doc).unwrap_or_default());
+        let e = &cache.entries[&c.path];
+        keep.insert(c.path.clone());
+        if !e.imgs.is_empty() {
+            images.insert(id.clone(), e.imgs.clone());
+        }
+        docs.insert(id.clone(), e.doc.clone());
         metas.push((id, c));
     }
     for (id, c) in &metas {
@@ -499,6 +578,7 @@ pub fn build(cands: &[Candidate], vault: &Path, now: u64) -> Bundle {
             fetched_at: &fetched,
         });
     }
+    cache.entries.retain(|p, _| keep.contains(p));
     let index_json =
         serde_json::to_string(&serde_json::json!({ "items": items })).unwrap_or_default();
     Bundle {
@@ -799,6 +879,40 @@ mod tests {
         assert_eq!(head[3].len() as u32, w * h);
         assert!(head[3].iter().all(|v| v % 17 == 0), "16 gray levels");
         (w, h)
+    }
+
+    #[test]
+    fn note_cache_reuses_unchanged_and_rerenders_changed() {
+        let d = vault_dir("ncache");
+        image::RgbImage::new(4, 4).save(d.join("in/p.png")).unwrap();
+        fs::write(d.join("in/a.md"), "one ![p](p.png)\n").unwrap();
+        fs::write(d.join("in/b.md"), "two\n").unwrap();
+        let cands = vec![cand("in/a.md"), cand("in/b.md")];
+        let mut c = NoteCache::default();
+        let t = 1_000_000_000;
+        let b1 = build_with(&cands, &d, t, &mut c);
+        assert_eq!((c.reused, c.rendered), (0, 2));
+        let b2 = build_with(&cands, &d, t + 10, &mut c);
+        assert_eq!((c.reused, c.rendered), (2, 0));
+        assert_eq!(b1.docs, b2.docs);
+        assert_eq!(b1.images, b2.images);
+        // a changed note (size differs) and a changed image each force a re-render
+        fs::write(d.join("in/b.md"), "two, edited\n").unwrap();
+        let b3 = build_with(&cands, &d, t + 20, &mut c);
+        assert_eq!((c.reused, c.rendered), (1, 1));
+        assert!(b3.docs[&item_id("in/b.md")].contains("two, edited"));
+        image::RgbImage::new(8, 8).save(d.join("in/p.png")).unwrap();
+        build_with(&cands, &d, t + 30, &mut c);
+        assert_eq!((c.reused, c.rendered), (1, 1));
+        // a title change re-renders; old entries age out; dropped notes are pruned
+        let mut renamed = cands.clone();
+        renamed[1].title = "New".into();
+        build_with(&renamed, &d, t + 40, &mut c);
+        assert_eq!((c.reused, c.rendered), (1, 1));
+        build_with(&renamed, &d, t + 40 + NOTE_CACHE_MAX_AGE, &mut c);
+        assert_eq!((c.reused, c.rendered), (0, 2));
+        build_with(&renamed[..1], &d, t + 50 + NOTE_CACHE_MAX_AGE, &mut c);
+        assert_eq!(c.entries.len(), 1);
     }
 
     #[test]
