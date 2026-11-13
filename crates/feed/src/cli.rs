@@ -23,7 +23,7 @@ POST /reading/<id>/read {\"read\":true|false} (writes the note's `read` frontmat
   probe-views      print per-view row counts from the cv daemon (aggregate counts only)\n\
   --help           print this usage and exit\n\
   --build          print the tool-scoped build id and exit\n\
-  --version        print the build id and exit\n";
+  --version        print the name, semver and build id and exit\n";
 
 pub const DEFAULT_BIND: &str = "0.0.0.0:4791";
 

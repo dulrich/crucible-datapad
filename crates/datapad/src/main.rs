@@ -13,6 +13,15 @@ mod watchdog;
 
 use std::process::ExitCode;
 
+/// `datapad <semver> (<build id>)`.
+fn version_line() -> String {
+    format!(
+        "datapad {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("FLEET_BUILD_ID")
+    )
+}
+
 const USAGE: &str = "usage: datapad run\n\
        datapad watchdog --pid <primary> --heartbeat <file>\n\
        datapad [--help | --build | --version]\n\
@@ -23,7 +32,7 @@ Kindle PW3 desk dashboard.\n\
   watchdog     (internal) restore the stock UI if the primary hangs or dies\n\
   --help       print this usage and exit\n\
   --build      print the tool-scoped build id and exit\n\
-  --version    print the build id and exit\n\
+  --version    print the name, semver and build id and exit\n\
 \n\
 Config /mnt/us/datapad/config.json, logs /mnt/us/datapad/logs/, cache /mnt/us/datapad/cache/.\n";
 
@@ -75,7 +84,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match decide(&args) {
         Action::Help => print!("{USAGE}"),
-        Action::Build | Action::Version => println!("{}", env!("FLEET_BUILD_ID")),
+        Action::Build => println!("{}", env!("FLEET_BUILD_ID")),
+        Action::Version => println!("{}", version_line()),
         Action::Run => return ExitCode::from(app::run() as u8),
         Action::Watchdog { pid, heartbeat } => {
             return ExitCode::from(watchdog::run(pid, &heartbeat) as u8)
@@ -91,6 +101,11 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_line_has_name_and_semver() {
+        assert!(version_line().starts_with(concat!("datapad ", env!("CARGO_PKG_VERSION"), " (")));
+    }
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()

@@ -1,5 +1,8 @@
 {
-  "entrypoints": [],
+  "entrypoints": [
+    { "path": "crates/datapad/src/main.rs", "version": "semver" },
+    { "path": "crates/feed/src/main.rs", "version": "semver" }
+  ],
   "exclude": [
     { "path": "references/spikes/", "reason": "frozen reference spikes, device-only, mutate on invocation; never executed by any gate" }
   ]

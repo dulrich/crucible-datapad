@@ -43,6 +43,15 @@ fn serve(o: ServeOpts) -> Result<(), String> {
     Ok(())
 }
 
+/// `datapad-feed <semver> (<build id>)`.
+fn version_line() -> String {
+    format!(
+        "datapad-feed {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("FLEET_BUILD_ID")
+    )
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match decide(&args, &Env::from_process()) {
@@ -50,8 +59,12 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             Ok(())
         }
-        Ok(Action::Build | Action::Version) => {
+        Ok(Action::Build) => {
             println!("{}", env!("FLEET_BUILD_ID"));
+            Ok(())
+        }
+        Ok(Action::Version) => {
+            println!("{}", version_line());
             Ok(())
         }
         Ok(Action::Serve(o)) => serve(o),
@@ -66,5 +79,19 @@ fn main() -> ExitCode {
             eprintln!("datapad-feed: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_line_has_name_and_semver() {
+        assert!(version_line().starts_with(concat!(
+            "datapad-feed ",
+            env!("CARGO_PKG_VERSION"),
+            " ("
+        )));
     }
 }
