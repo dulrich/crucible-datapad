@@ -952,7 +952,7 @@ fn persist(s: &Session) {
 
 const HIGHLIGHT_PX: u32 = 4;
 
-/// Queue a Refresh on the worker and show busy at once (DU partial of the busy rects only).
+/// Queue a Refresh on the worker and show busy at once (partials of the busy rects only).
 fn start_refresh(s: &mut Session, net: &NetHandle, disp: &mut Display) {
     if net.enqueue(Job::Refresh) {
         logf!("refresh: queued");
@@ -964,9 +964,11 @@ fn start_refresh(s: &mut Session, net: &NetHandle, disp: &mut Display) {
     if matches!(s.view, View::Dashboard) {
         s.render(now_secs());
         if let Some(f) = &s.frame {
-            for r in ui::busy_rects(s.orientation) {
-                disp.update(&f.surface, r, Waveform::Du, UpdateMode::Partial);
-            }
+            // Status line is antialiased gray text: DU (2-level) garbles and ghosts it, so it
+            // takes GL16; the refresh segment is pure black/white and keeps the fast DU.
+            let [status, button] = ui::busy_rects(s.orientation);
+            disp.update(&f.surface, status, Waveform::Gl16, UpdateMode::Partial);
+            disp.update(&f.surface, button, Waveform::Du, UpdateMode::Partial);
         }
     }
 }
