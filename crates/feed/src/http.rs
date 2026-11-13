@@ -16,14 +16,46 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 #[derive(Debug, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
-    pub body: String,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
 }
+
+impl Response {
+    /// The body as text (JSON routes).
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+const JSON: &str = "application/json";
+const PGM: &str = "image/x-portable-graymap";
 
 fn resp(status: u16, body: &str) -> Response {
     Response {
         status,
-        body: body.to_string(),
+        content_type: JSON,
+        body: body.as_bytes().to_vec(),
     }
+}
+
+/// `<id>/img/<n>.pgm` -> `(id, n)`; `None` for anything else (traversal, non-numeric `n`).
+fn parse_img_path(name: &str) -> Option<(&str, usize)> {
+    let mut it = name.split('/');
+    let (id, img, file) = (it.next()?, it.next()?, it.next()?);
+    if it.next().is_some() || img != "img" || !valid_id(id) {
+        return None;
+    }
+    let n = file.strip_suffix(".pgm")?;
+    if n.is_empty() || n.len() > 6 || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((id, n.parse().ok()?))
+}
+
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn error(status: u16, msg: &str) -> Response {
@@ -109,14 +141,27 @@ impl Server {
         let Some(name) = path.strip_prefix("/reading/") else {
             return error(404, "not found");
         };
+        if name.contains('/') {
+            let Some((id, n)) = parse_img_path(name) else {
+                return error(404, "not found");
+            };
+            let bundle = match self.refresh() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            return match bundle.images.get(id).and_then(|v| v.get(n)) {
+                Some(bytes) => Response {
+                    status: 200,
+                    content_type: PGM,
+                    body: bytes.clone(),
+                },
+                None => error(404, "not found"),
+            };
+        }
         let Some(stem) = name.strip_suffix(".json") else {
             return error(404, "not found");
         };
-        if stem.is_empty()
-            || !stem
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
+        if !valid_id(stem) {
             return error(404, "not found");
         }
         let bundle = match self.refresh() {
@@ -144,9 +189,10 @@ impl Server {
             None => return,
         };
         let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
             r.status,
             reason(r.status),
+            r.content_type,
             r.body.len(),
             match r.status {
                 401 => "WWW-Authenticate: Bearer\r\n",
@@ -155,7 +201,7 @@ impl Server {
             }
         );
         let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(r.body.as_bytes());
+        let _ = stream.write_all(&r.body);
         let _ = stream.flush();
     }
 
@@ -212,6 +258,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 
+    const PGM_BYTES: &[u8] = b"P5\n2 1\n255\n\x00\xff";
+
     fn bundle(now: u64, tag: &str) -> Bundle {
         let mut b = Bundle {
             built_at: now,
@@ -219,6 +267,10 @@ mod tests {
             ..Bundle::default()
         };
         b.docs.insert("abc123".into(), "{\"id\":\"abc123\"}".into());
+        b.images.insert(
+            "abc123".into(),
+            vec![PGM_BYTES.to_vec(), b"P5\n1 1\n255\n\x11".to_vec()],
+        );
         b
     }
 
@@ -254,7 +306,7 @@ mod tests {
         let (mut s, ..) = fresh();
         assert_eq!(s.handle("GET", "/reading/index.json", AUTH).status, 200);
         assert_eq!(
-            s.handle("GET", "/reading/abc123.json", AUTH).body,
+            s.handle("GET", "/reading/abc123.json", AUTH).text(),
             "{\"id\":\"abc123\"}"
         );
         assert_eq!(s.handle("GET", "/reading/index.json", None).status, 401);
@@ -279,22 +331,22 @@ mod tests {
     #[test]
     fn cache_refreshes_after_ttl() {
         let (mut s, clock, builds, fail) = fresh();
-        let first = s.handle("GET", "/reading/index.json", AUTH).body;
+        let first = s.handle("GET", "/reading/index.json", AUTH).text();
         assert!(first.contains("\"tag\":\"1\""));
         clock.store(1000 + TTL_SECS - 1, Ordering::SeqCst);
-        assert_eq!(s.handle("GET", "/reading/index.json", AUTH).body, first);
+        assert_eq!(s.handle("GET", "/reading/index.json", AUTH).text(), first);
         assert_eq!(builds.load(Ordering::SeqCst), 1);
         clock.store(1000 + TTL_SECS, Ordering::SeqCst);
         assert!(s
             .handle("GET", "/reading/index.json", AUTH)
-            .body
+            .text()
             .contains("\"tag\":\"2\""));
         // failed refresh keeps serving the stale bundle
         fail.store(1, Ordering::SeqCst);
         clock.store(1000 + 2 * TTL_SECS, Ordering::SeqCst);
         assert!(s
             .handle("GET", "/reading/index.json", AUTH)
-            .body
+            .text()
             .contains("\"tag\":\"2\""));
     }
 
@@ -325,5 +377,86 @@ mod tests {
             ))
         );
         assert_eq!(parse_head(b"garbage\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn image_route_auth_and_404() {
+        let (mut s, ..) = fresh();
+        let r = s.handle("GET", "/reading/abc123/img/0.pgm", AUTH);
+        assert_eq!(
+            (r.status, r.content_type),
+            (200, "image/x-portable-graymap")
+        );
+        assert_eq!(r.body, PGM_BYTES);
+        assert_eq!(
+            s.handle("GET", "/reading/abc123/img/1.pgm", AUTH).status,
+            200
+        );
+        assert_eq!(
+            s.handle("GET", "/reading/abc123/img/0.pgm", None).status,
+            401
+        );
+        assert_eq!(
+            s.handle("GET", "/reading/abc123/img/0.pgm", Some("Bearer no"))
+                .status,
+            401
+        );
+        for p in [
+            "/reading/abc123/img/2.pgm",
+            "/reading/zzz/img/0.pgm",
+            "/reading/abc123/img/x.pgm",
+            "/reading/abc123/img/-1.pgm",
+            "/reading/abc123/img/.pgm",
+            "/reading/abc123/img/0.json",
+            "/reading/abc123/img/0",
+            "/reading/abc123/img/0.pgm/x",
+            "/reading/abc123/other/0.pgm",
+            "/reading/../img/0.pgm",
+            "/reading/abc123/../abc123/img/0.pgm",
+            "/reading/abc123/img/..%2f0.pgm",
+            "/reading//img/0.pgm",
+        ] {
+            assert_eq!(s.handle("GET", p, AUTH).status, 404, "{p}");
+        }
+        assert_eq!(
+            s.handle("GET", "/reading/abc123/img/0.pgm?x=1", AUTH)
+                .status,
+            200
+        );
+    }
+
+    #[test]
+    fn image_route_over_real_socket_is_binary_safe() {
+        use std::io::{Read, Write};
+        let (mut s, ..) = fresh();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                let mut c = TcpStream::connect(addr).unwrap();
+                c.write_all(
+                    b"GET /reading/abc123/img/0.pgm HTTP/1.1\r\nAuthorization: Bearer tok\r\n\r\n",
+                )
+                .unwrap();
+                let mut v = Vec::new();
+                c.read_to_end(&mut v).unwrap();
+                out.push(v);
+            }
+            out
+        });
+        for _ in 0..2 {
+            let (c, _) = l.accept().unwrap();
+            s.serve_one(c);
+        }
+        let got = t.join().unwrap();
+        let v = &got[0];
+        let split = v.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&v[..split]).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK"));
+        assert!(head.contains("Content-Type: image/x-portable-graymap"));
+        assert!(head.contains(&format!("Content-Length: {}", PGM_BYTES.len())));
+        assert_eq!(&v[split + 4..], PGM_BYTES);
+        assert!(v[split + 4..].iter().any(|&b| b >= 0x80));
     }
 }

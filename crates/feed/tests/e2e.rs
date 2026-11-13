@@ -269,6 +269,7 @@ fn full_stack() {
         json!([
             {"kind": "heading", "text": "Invented Heading", "level": 1},
             {"kind": "paragraph", "text": "First link text and alias.", "level": null},
+            {"kind": "image", "level": null, "src": null, "alt": "pic"},
             {"kind": "listItem", "text": "bullet", "level": null},
             {"kind": "quote", "text": "quoted", "level": null}
         ])
