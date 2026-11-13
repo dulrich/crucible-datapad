@@ -250,10 +250,13 @@ pub fn reading_index(
                 255,
             );
         }
-        rows.push((
-            Rect::new(0, y, g.w as u32, row_h as u32),
-            Target::ReadingRow(e.id.clone()),
-        ));
+        // Landscape: only the text column opens an item; the margins page-turn.
+        let row_rect = if orientation == Orientation::Landscape {
+            Rect::new(g.tx, y, MEASURE as u32, row_h as u32)
+        } else {
+            Rect::new(0, y, g.w as u32, row_h as u32)
+        };
+        rows.push((row_rect, Target::ReadingRow(e.id.clone())));
         y += row_h;
     }
     rows.append(&mut targets);

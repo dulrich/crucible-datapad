@@ -494,8 +494,15 @@ fn evict_images(cache_dir: &Path, keep: &[String]) {
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
     Dashboard,
-    Index { page: usize },
-    Item { item: Box<ReadingItem>, page: usize },
+    Index {
+        page: usize,
+    },
+    /// `from` is the index page the item was opened from (Back returns there).
+    Item {
+        item: Box<ReadingItem>,
+        page: usize,
+        from: usize,
+    },
 }
 
 struct Session {
@@ -575,7 +582,7 @@ impl Session {
                 &self.read_set(),
                 self.pending.as_deref(),
             ),
-            View::Item { item, page } => {
+            View::Item { item, page, .. } => {
                 let images = &self.images;
                 let look = |src: &str| {
                     let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
@@ -590,6 +597,10 @@ impl Session {
             }
         };
         self.pages = pages.max(1);
+        self.view = clamp_index(
+            std::mem::replace(&mut self.view, View::Dashboard),
+            self.pages,
+        );
         self.frame = Some(frame);
     }
 
@@ -693,7 +704,17 @@ fn page_of(view: &View) -> usize {
 fn with_page(view: View, page: usize) -> View {
     match view {
         View::Index { .. } => View::Index { page },
-        View::Item { item, .. } => View::Item { item, page },
+        View::Item { item, from, .. } => View::Item { item, page, from },
+        v => v,
+    }
+}
+
+/// An index view's page clamped to the rendered page count (other views unchanged).
+pub fn clamp_index(view: View, pages: usize) -> View {
+    match view {
+        View::Index { page } => View::Index {
+            page: page.min(pages.max(1) - 1),
+        },
         v => v,
     }
 }
@@ -704,20 +725,22 @@ pub fn navigate(view: &View, target: &Target, pages: usize) -> Option<View> {
     match (view, target) {
         (View::Dashboard, Target::Card(CardId::Reading)) => Some(View::Index { page: 0 }),
         (View::Index { .. }, Target::Back) => Some(View::Dashboard),
-        (View::Item { .. }, Target::Back) => Some(View::Index { page: 0 }),
+        (View::Item { from, .. }, Target::Back) => Some(View::Index { page: *from }),
         (View::Index { page }, Target::PrevPage) if *page > 0 => {
             Some(View::Index { page: page - 1 })
         }
         (View::Index { page }, Target::NextPage) if *page < last => {
             Some(View::Index { page: page + 1 })
         }
-        (View::Item { item, page }, Target::PrevPage) if *page > 0 => Some(View::Item {
+        (View::Item { item, page, from }, Target::PrevPage) if *page > 0 => Some(View::Item {
             item: item.clone(),
             page: page - 1,
+            from: *from,
         }),
-        (View::Item { item, page }, Target::NextPage) if *page < last => Some(View::Item {
+        (View::Item { item, page, from }, Target::NextPage) if *page < last => Some(View::Item {
             item: item.clone(),
             page: page + 1,
+            from: *from,
         }),
         _ => None,
     }
@@ -934,7 +957,11 @@ pub fn run() -> i32 {
 pub fn first_page(view: View) -> View {
     match view {
         View::Index { .. } => View::Index { page: 0 },
-        View::Item { item, .. } => View::Item { item, page: 0 },
+        View::Item { item, from, .. } => View::Item {
+            item,
+            page: 0,
+            from,
+        },
         v => v,
     }
 }
@@ -1173,9 +1200,11 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                         logf!("item {id}: fetch failed; open abandoned");
                     }
                     if let (Some(item), View::Index { .. }) = (item, &s.view) {
+                        let from = page_of(&s.view);
                         s.view = View::Item {
                             item: Box::new(item),
                             page: 0,
+                            from,
                         };
                         turns.reset();
                     }
@@ -1273,9 +1302,11 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                                 // Shown as cached now; refreshed in the background (no hot swap).
                                 prefetch(&net, vec![id.clone()]);
                             }
+                            let from = page_of(&s.view);
                             s.view = View::Item {
                                 item: Box::new(item),
                                 page: 0,
+                                from,
                             };
                             turns.reset();
                             draw = Some(nav);
@@ -1550,6 +1581,7 @@ mod tests {
         let it = View::Item {
             item: item(),
             page: 0,
+            from: 0,
         };
         assert_eq!(navigate(&it, &Target::NextPage, 1), None);
         assert_eq!(
@@ -1557,6 +1589,32 @@ mod tests {
             Some(View::Index { page: 0 })
         );
         assert_eq!(navigate(&it, &Target::Exit, 1), None);
+        let from2 = View::Item {
+            item: item(),
+            page: 1,
+            from: 2,
+        };
+        let back = navigate(&from2, &Target::Back, 4);
+        assert_eq!(back, Some(View::Index { page: 2 }));
+        let next = navigate(&from2, &Target::NextPage, 4).unwrap();
+        assert_eq!(navigate(&next, &Target::Back, 4), back);
+        // A remembered page beyond the (re-paginated) index clamps to the last real page.
+        let far = navigate(
+            &View::Item {
+                item: item(),
+                page: 0,
+                from: 5,
+            },
+            &Target::Back,
+            1,
+        )
+        .unwrap();
+        assert_eq!(clamp_index(far, 3), View::Index { page: 2 });
+        assert_eq!(
+            clamp_index(View::Index { page: 1 }, 3),
+            View::Index { page: 1 }
+        );
+        assert_eq!(clamp_index(View::Dashboard, 3), View::Dashboard);
     }
 
     #[test]
@@ -1596,8 +1654,16 @@ mod tests {
         let v = first_page(View::Item {
             item: item(),
             page: 5,
+            from: 2,
         });
-        assert!(matches!(v, View::Item { page: 0, .. }));
+        assert!(matches!(
+            v,
+            View::Item {
+                page: 0,
+                from: 2,
+                ..
+            }
+        ));
         assert_eq!(first_page(View::Dashboard), View::Dashboard);
     }
 

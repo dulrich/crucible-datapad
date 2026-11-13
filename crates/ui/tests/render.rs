@@ -317,6 +317,22 @@ fn reading_index_hit_testing() {
 }
 
 #[test]
+fn reading_index_landscape_margins_turn_pages() {
+    let f = Fonts::embedded();
+    let (fr, _) = reading_index(&f, &idx_feed(12), 0, L, &none(), None);
+    let row = fr
+        .targets
+        .iter()
+        .find(|(_, t)| matches!(t, Target::ReadingRow(_)))
+        .map(|(r, _)| *r)
+        .unwrap();
+    let (cx, y) = center(row);
+    assert_eq!(hit_test(&fr, 100, y), Some(Target::PrevPage));
+    assert_eq!(hit_test(&fr, 1350, y), Some(Target::NextPage));
+    assert!(matches!(hit_test(&fr, cx, y), Some(Target::ReadingRow(_))));
+}
+
+#[test]
 fn item_page_zones() {
     let f = Fonts::embedded();
     let item = common::item("Zones", 30);
