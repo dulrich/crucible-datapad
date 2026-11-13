@@ -138,6 +138,81 @@ impl Fonts {
         lines
     }
 
+    /// Greedy word-wrap of styled `runs` (each word fragment measured in its own weight). Words
+    /// break at whitespace, which collapses to one space drawn in the weight of the preceding
+    /// character; a run crossing a line break keeps its weight on both lines; words wider than
+    /// `max_w` are split by character. Plain single-weight input wraps exactly like [`Fonts::wrap`].
+    pub fn wrap_runs(
+        &self,
+        runs: &[(&str, Weight)],
+        px: f32,
+        max_w: i32,
+    ) -> Vec<Vec<(String, Weight)>> {
+        type Cs = Vec<(char, Weight)>;
+        let mut words: Vec<Cs> = Vec::new();
+        let mut word: Cs = Vec::new();
+        for (t, w) in runs {
+            for ch in t.chars() {
+                if ch.is_whitespace() {
+                    if !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                    }
+                } else {
+                    word.push((ch, *w));
+                }
+            }
+        }
+        if !word.is_empty() {
+            words.push(word);
+        }
+        let to_runs = |cs: &Cs| -> Vec<(String, Weight)> {
+            let mut out: Vec<(String, Weight)> = Vec::new();
+            for &(c, w) in cs {
+                match out.last_mut() {
+                    Some((t, lw)) if *lw == w => t.push(c),
+                    _ => out.push((c.to_string(), w)),
+                }
+            }
+            out
+        };
+        let width = |cs: &Cs| -> i32 {
+            to_runs(cs)
+                .iter()
+                .map(|(t, w)| self.measure(*w, t, px))
+                .sum()
+        };
+        let mut lines: Vec<Vec<(String, Weight)>> = Vec::new();
+        let mut cur: Cs = Vec::new();
+        for word in words {
+            let mut cand = cur.clone();
+            if let Some(&(_, w)) = cand.last() {
+                cand.push((' ', w));
+            }
+            cand.extend(word.iter().copied());
+            if width(&cand) <= max_w {
+                cur = cand;
+                continue;
+            }
+            if !cur.is_empty() {
+                lines.push(to_runs(&std::mem::take(&mut cur)));
+            }
+            let mut piece: Cs = Vec::new();
+            for &(ch, w) in &word {
+                piece.push((ch, w));
+                if width(&piece) > max_w && piece.len() > 1 {
+                    piece.pop();
+                    lines.push(to_runs(&std::mem::take(&mut piece)));
+                    piece.push((ch, w));
+                }
+            }
+            cur = piece;
+        }
+        if !cur.is_empty() {
+            lines.push(to_runs(&cur));
+        }
+        lines
+    }
+
     /// `s` unchanged if it fits in `max_w`, else truncated with a trailing ellipsis that fits.
     pub fn ellipsize(&self, w: Weight, s: &str, px: f32, max_w: i32) -> String {
         if self.measure(w, s, px) <= max_w {
@@ -177,6 +252,49 @@ mod tests {
                 "no text lost"
             );
         }
+    }
+
+    #[test]
+    fn wrap_runs_plain_matches_wrap() {
+        let f = Fonts::embedded();
+        let text = "The quick brown fox jumps over the lazy dog while Supercalifragilisticexpialidocious_and_more_and_more_and_more keeps going";
+        for max in [150, 300, 600] {
+            let a = f.wrap(Weight::Regular, text, 30.0, max);
+            let b: Vec<String> = f
+                .wrap_runs(&[(text, Weight::Regular)], 30.0, max)
+                .into_iter()
+                .map(|l| l.into_iter().map(|(t, _)| t).collect())
+                .collect();
+            assert_eq!(a, b, "max {max}");
+        }
+    }
+
+    #[test]
+    fn wrap_runs_bold_crosses_break_and_fits() {
+        let f = Fonts::embedded();
+        let runs = [
+            ("plain words then ", Weight::Regular),
+            (
+                "bold words that run across the line break for sure",
+                Weight::Bold,
+            ),
+            (" tail", Weight::Regular),
+        ];
+        let max = 300;
+        let lines = f.wrap_runs(&runs, 30.0, max);
+        assert!(lines.len() >= 3);
+        for l in &lines {
+            let w: i32 = l.iter().map(|(t, w)| f.measure(*w, t, 30.0)).sum();
+            assert!(w <= max, "{l:?} = {w}");
+        }
+        // the bold span continues Bold on the next line
+        let bold_lines = lines
+            .iter()
+            .filter(|l| l.iter().any(|(_, w)| *w == Weight::Bold))
+            .count();
+        assert!(bold_lines >= 2, "{lines:?}");
+        let all: String = lines.iter().flatten().map(|(t, _)| t.as_str()).collect();
+        assert!(all.contains("across") && all.ends_with("tail"));
     }
 
     #[test]

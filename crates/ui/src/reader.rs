@@ -215,12 +215,7 @@ pub fn reading_index(
                 ink,
             );
         }
-        let meta = match (e.publication.as_deref(), e.minutes) {
-            (Some(p), Some(m)) => format!("{p} · {m} min"),
-            (Some(p), None) => p.to_string(),
-            (None, Some(m)) => format!("{m} min"),
-            (None, None) => String::new(),
-        };
+        let meta = index_meta(e.publication.as_deref(), e.minutes, e.date.as_deref());
         let meta_y = y + 46 + 42 * (lines.len().clamp(1, 2) as i32 - 1) + 40;
         let meta_w = if busy { tw - 190 } else { tw };
         let meta = fonts.ellipsize(Weight::Regular, &meta, 26.0, meta_w);
@@ -251,6 +246,53 @@ pub fn reading_index(
         },
         count,
     )
+}
+
+/// `YYYY-MM-DD` as `Nov 11` (English 3-letter month, no leading zero, no year); `None` if malformed.
+pub(crate) fn short_date(d: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let b = d.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let digits = |r: std::ops::Range<usize>| -> Option<u32> {
+        let t = &b[r];
+        t.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| t.iter().fold(0, |a, c| a * 10 + (c - b'0') as u32))
+    };
+    let (y, m, day) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let max = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + leap as u32,
+        _ => return None,
+    };
+    (1..=max)
+        .contains(&day)
+        .then(|| format!("{} {day}", MONTHS[m as usize - 1]))
+}
+
+/// Index row meta line: `publication · N min · Nov 11`, each part only when present.
+pub(crate) fn index_meta(
+    publication: Option<&str>,
+    minutes: Option<u32>,
+    date: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(p) = publication {
+        parts.push(p.to_string());
+    }
+    if let Some(m) = minutes {
+        parts.push(format!("{m} min"));
+    }
+    if let Some(d) = date.and_then(short_date) {
+        parts.push(d);
+    }
+    parts.join(" · ")
 }
 
 /// A borrowed 8-bit gray bitmap (tightly packed rows) the caller supplies for an image block.
@@ -309,7 +351,9 @@ struct Img {
 }
 
 struct Line {
-    text: String,
+    /// Styled runs, drawn left to right (empty for image lines).
+    runs: Vec<(String, Weight)>,
+    /// The block's base weight (bullets, and the run weight when no bold applies).
     weight: Weight,
     px: f32,
     gray: u8,
@@ -344,6 +388,51 @@ fn draw_bullet(s: &mut Surface, f: &Fonts, level: u8, x: i32, y: i32, l: &Line, 
     }
 }
 
+/// Line pitch of body text (30 px type), and the gaps before a paragraph/quote/callout and a list item.
+const PITCH: i32 = 40;
+const PARA_GAP: i32 = 14;
+const LIST_GAP: i32 = 4;
+
+/// The trimmed text of `text` as runs: `bold` ranges (half-open char offsets into the untrimmed
+/// `text`) in `Weight::Bold`, the rest in `base`. A range that is empty, inverted, out of bounds
+/// or overlaps an accepted one is ignored (rendered regular); ranges are clipped to the trim.
+fn block_runs(text: &str, bold: &[(u32, u32)], base: Weight) -> Vec<(String, Weight)> {
+    let total = text.chars().count();
+    let lead = text.chars().take_while(|c| c.is_whitespace()).count();
+    let trimmed = text.trim();
+    let tlen = trimmed.chars().count();
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let mut prev_end = 0usize;
+    for &(s, e) in bold {
+        let (s, e) = (s as usize, e as usize);
+        if s >= e || e > total || s < prev_end {
+            continue;
+        }
+        prev_end = e;
+        let (s, e) = (s.saturating_sub(lead), e.saturating_sub(lead).min(tlen));
+        if s < e {
+            cuts.push((s, e));
+        }
+    }
+    let mut out: Vec<(String, Weight)> = Vec::new();
+    let mut ci = 0;
+    for (i, ch) in trimmed.chars().enumerate() {
+        while ci < cuts.len() && i >= cuts[ci].1 {
+            ci += 1;
+        }
+        let w = if ci < cuts.len() && i >= cuts[ci].0 {
+            Weight::Bold
+        } else {
+            base
+        };
+        match out.last_mut() {
+            Some((t, lw)) if *lw == w => t.push(ch),
+            _ => out.push((ch.to_string(), w)),
+        }
+    }
+    out
+}
+
 fn build_lines<'a>(
     f: &Fonts,
     item: &ReadingItem,
@@ -353,7 +442,7 @@ fn build_lines<'a>(
     let full = MEASURE;
     let push = |out: &mut Vec<Line>,
                 f: &Fonts,
-                text: &str,
+                runs: &[(&str, Weight)],
                 weight,
                 px: f32,
                 gray,
@@ -362,13 +451,9 @@ fn build_lines<'a>(
                 h,
                 bullet,
                 bar| {
-        for (i, l) in f
-            .wrap(weight, text, px, full - indent)
-            .into_iter()
-            .enumerate()
-        {
+        for (i, l) in f.wrap_runs(runs, px, full - indent).into_iter().enumerate() {
             out.push(Line {
-                text: l,
+                runs: l,
                 weight,
                 px,
                 gray,
@@ -384,7 +469,7 @@ fn build_lines<'a>(
     push(
         &mut out,
         f,
-        &item.title,
+        &[(&item.title, Weight::Bold)],
         Weight::Bold,
         44.0,
         0,
@@ -398,7 +483,7 @@ fn build_lines<'a>(
         push(
             &mut out,
             f,
-            p,
+            &[(p, Weight::Medium)],
             Weight::Medium,
             26.0,
             0x60,
@@ -415,6 +500,10 @@ fn build_lines<'a>(
             continue;
         }
         let t = b.text.trim();
+        let body = block_runs(&b.text, &b.bold, Weight::Regular);
+        let body_q = block_runs(&b.text, &b.bold, Weight::Medium);
+        let rr: Vec<(&str, Weight)> = body.iter().map(|(a, w)| (a.as_str(), *w)).collect();
+        let rq: Vec<(&str, Weight)> = body_q.iter().map(|(a, w)| (a.as_str(), *w)).collect();
         if b.kind == BlockKind::Other || t.is_empty() {
             continue;
         }
@@ -429,7 +518,7 @@ fn build_lines<'a>(
                 push(
                     &mut out,
                     f,
-                    t,
+                    &[(t, Weight::Bold)],
                     Weight::Bold,
                     px,
                     0,
@@ -443,13 +532,13 @@ fn build_lines<'a>(
             BlockKind::Paragraph => push(
                 &mut out,
                 f,
-                t,
+                &rr,
                 Weight::Regular,
                 30.0,
                 0,
                 q,
-                18,
-                44,
+                PARA_GAP,
+                PITCH,
                 None,
                 b.quoted,
             ),
@@ -459,13 +548,13 @@ fn build_lines<'a>(
                 push(
                     &mut out,
                     f,
-                    t,
+                    &rr,
                     Weight::Regular,
                     30.0,
                     0,
                     indent,
-                    8,
-                    44,
+                    LIST_GAP,
+                    PITCH,
                     Some(lvl),
                     b.quoted,
                 );
@@ -473,26 +562,26 @@ fn build_lines<'a>(
             BlockKind::Quote => push(
                 &mut out,
                 f,
-                t,
+                &rq,
                 Weight::Medium,
                 30.0,
                 0x30,
                 QUOTE_INDENT,
-                18,
-                44,
+                PARA_GAP,
+                PITCH,
                 None,
                 true,
             ),
             BlockKind::Callout => push(
                 &mut out,
                 f,
-                t,
+                &rq,
                 Weight::Medium,
                 30.0,
                 0x30,
                 QUOTE_INDENT,
-                18,
-                44,
+                PARA_GAP,
+                PITCH,
                 None,
                 true,
             ),
@@ -526,7 +615,7 @@ fn image_line<'a>(b: &Block, images: &dyn Fn(&str) -> Option<Gray<'a>>) -> Line 
         None => (PLACEHOLDER_H, None),
     };
     Line {
-        text: String::new(),
+        runs: Vec::new(),
         weight: Weight::Medium,
         px: 26.0,
         gray: 0x60,
@@ -606,7 +695,10 @@ pub fn reading_item_with<'a>(
         if l.bar {
             s.fill_rect(Rect::new(g.tx + 6, y, 5, l.h as u32), 0x70);
         }
-        fonts.draw(&mut s, l.weight, &l.text, l.px, x, baseline, l.gray);
+        let mut pen = x;
+        for (t, w) in &l.runs {
+            pen += fonts.draw(&mut s, *w, t, l.px, pen, baseline, l.gray);
+        }
     }
     (
         Frame {
@@ -643,5 +735,89 @@ fn draw_image(g: Geo, f: &Fonts, s: &mut Surface, img: &Img, y: i32, h: i32) {
                 0x60,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bold_text(runs: &[(String, Weight)]) -> String {
+        runs.iter()
+            .filter(|(_, w)| *w == Weight::Bold)
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    #[test]
+    fn block_runs_valid_ranges_and_trim_shift() {
+        let r = block_runs("  héllo wörld ok  ", &[(2, 7), (8, 13)], Weight::Medium);
+        assert_eq!(bold_text(&r), "héllo|wörld");
+        let all: String = r.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(all, "héllo wörld ok");
+        // a range straddling the leading trim is clipped to the visible text
+        let r = block_runs("  abc", &[(0, 4)], Weight::Regular);
+        assert_eq!(bold_text(&r), "ab");
+    }
+
+    #[test]
+    fn block_runs_invalid_ranges_render_regular() {
+        let t = "añb 中文 end";
+        for bad in [
+            vec![(5, 2)],
+            vec![(3, 3)],
+            vec![(0, 999)],
+            vec![(u32::MAX, u32::MAX)],
+            vec![(0, 3), (2, 5)],
+            vec![(4, 6), (0, 2)],
+        ] {
+            let r = block_runs(t, &bad, Weight::Regular);
+            let all: String = r.iter().map(|(t, _)| t.as_str()).collect();
+            assert_eq!(all, t, "{bad:?}");
+        }
+        assert_eq!(bold_text(&block_runs(t, &[(5, 2)], Weight::Regular)), "");
+        assert_eq!(bold_text(&block_runs(t, &[(0, 999)], Weight::Regular)), "");
+        assert_eq!(
+            bold_text(&block_runs(t, &[(0, 3), (2, 5)], Weight::Regular)),
+            "añb"
+        );
+        assert_eq!(
+            bold_text(&block_runs(t, &[(4, 6), (0, 2)], Weight::Regular)),
+            "中文"
+        );
+    }
+
+    #[test]
+    fn short_date_formats_and_rejects() {
+        assert_eq!(short_date("2026-11-11").as_deref(), Some("Nov 11"));
+        assert_eq!(short_date("2026-01-05").as_deref(), Some("Jan 5"));
+        assert_eq!(short_date("2024-02-29").as_deref(), Some("Feb 29"));
+        for bad in [
+            "",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-02-30",
+            "2025-02-29",
+            "2026-1-1",
+            "2026/11/11",
+            "2026-11-1x",
+            "Nov 11",
+            "２０２６-11-11",
+            "2026-11-11T00:00",
+        ] {
+            assert_eq!(short_date(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn index_meta_combinations() {
+        let d = Some("2026-11-11");
+        assert_eq!(index_meta(None, None, d), "Nov 11");
+        assert_eq!(index_meta(Some("Pub"), None, d), "Pub · Nov 11");
+        assert_eq!(index_meta(None, Some(5), d), "5 min · Nov 11");
+        assert_eq!(index_meta(Some("Pub"), Some(5), d), "Pub · 5 min · Nov 11");
+        assert_eq!(index_meta(Some("Pub"), Some(5), Some("bad")), "Pub · 5 min");
+        assert_eq!(index_meta(None, None, None), "");
     }
 }

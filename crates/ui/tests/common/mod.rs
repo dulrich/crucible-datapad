@@ -116,7 +116,11 @@ pub fn entries(n: usize) -> ReadingIndex {
                 },
                 minutes: if i % 4 == 3 { None } else { Some(3 + i as u32) },
                 fetched_at: "2026-11-12T10:00:00Z".into(),
-                date: None,
+                date: if i % 5 == 4 {
+                    None
+                } else {
+                    Some(format!("2026-11-{:02}", 1 + i % 12))
+                },
             })
             .collect(),
     }
@@ -137,6 +141,10 @@ pub fn item(title: &str, paras: usize) -> ReadingItem {
             &format!("Paragraph {i}. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat."),
             None,
         ));
+        if i == 0 {
+            // a bold span that crosses a line break
+            blocks.last_mut().unwrap().bold = vec![(13, 90)];
+        }
         if i % 4 == 1 {
             blocks.push(blk(BlockKind::ListItem, "A list item that is long enough to need a second line when it is rendered at body size", None));
             blocks.push(blk(
