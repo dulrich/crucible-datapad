@@ -1,8 +1,9 @@
 //! Takeover and restore of the stock UI (measured coexist recipe), behind [`SystemOps`] for host tests.
 
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -29,6 +30,12 @@ pub trait SystemOps {
     fn fbink_full(&mut self) -> Result<(), String>;
     /// EVIOCGRAB the touch node (true) or release it (false).
     fn grab(&mut self, on: bool) -> Result<(), String>;
+    /// Write the pre-session `flIntensity` snapshot atomically (real: [`LIGHT_FILE`]).
+    fn light_snapshot_write(&mut self, level: u8) -> Result<(), String>;
+    /// The snapshot, if a valid one exists.
+    fn light_snapshot_read(&mut self) -> Option<u8>;
+    /// Remove the snapshot (absent is fine).
+    fn light_snapshot_remove(&mut self) -> Result<(), String>;
 }
 
 fn step(name: &str, r: Result<(), String>) -> bool {
@@ -44,38 +51,77 @@ fn step(name: &str, r: Result<(), String>) -> bool {
     }
 }
 
-/// Takeover, pinned order: pillow disable → STOP awesome → STOP volumd → preventScreenSaver 1 → save fb
-/// → grab touch. Stops at the first failure and returns it (the caller then restores).
-pub fn takeover(ops: &mut dyn SystemOps) -> Result<(), String> {
-    let r = ops.lipc_set(PILLOW, "disableEnablePillow", "disable");
-    if !step("pillow disable", r.clone()) {
-        return r;
-    }
-    for name in ["awesome", "volumd"] {
-        let r = ops.killall("STOP", name);
-        if !step(&format!("STOP {name}"), r.clone()) {
-            return r;
+/// Highest `flIntensity` the snapshot accepts (measured range 0..=25).
+pub const FL_MAX: u8 = 25;
+
+/// Parse a `flIntensity` reading; anything outside `0..=FL_MAX` is invalid.
+pub fn parse_level(s: &str) -> Option<u8> {
+    s.trim().parse::<u8>().ok().filter(|v| *v <= FL_MAX)
+}
+
+/// Snapshot the pre-session `flIntensity` into the light file. Never fails the takeover: a failed read
+/// or write is logged and light control is off for the session (returns false).
+fn snapshot_light(ops: &mut dyn SystemOps) -> bool {
+    let level = match ops.lipc_get(POWERD, "flIntensity") {
+        Ok(s) => match parse_level(&s) {
+            Some(v) => v,
+            None => {
+                logf!("light snapshot: flIntensity {s:?} invalid; light control off");
+                return false;
+            }
+        },
+        Err(e) => {
+            logf!("light snapshot: read FAILED: {e}; light control off");
+            return false;
+        }
+    };
+    match ops.light_snapshot_write(level) {
+        Ok(()) => {
+            logf!("light snapshot: {level}");
+            true
+        }
+        Err(e) => {
+            logf!("light snapshot: write FAILED: {e}; light control off");
+            false
         }
     }
+}
+
+/// Takeover, pinned order: remove any stale light snapshot → pillow disable → STOP awesome → STOP
+/// volumd → preventScreenSaver 1 → light snapshot → save fb → grab touch. Stops at the first failure and
+/// returns it (the caller then restores); a failed light snapshot is not a failure. `Ok(light_ok)`.
+pub fn takeover(ops: &mut dyn SystemOps) -> Result<bool, String> {
+    // E2: a snapshot left by an earlier session must never be restored by this one.
+    step("remove stale light snapshot", ops.light_snapshot_remove());
+    let r = ops.lipc_set(PILLOW, "disableEnablePillow", "disable");
+    step("pillow disable", r.clone());
+    r?;
+    for name in ["awesome", "volumd"] {
+        let r = ops.killall("STOP", name);
+        step(&format!("STOP {name}"), r.clone());
+        r?;
+    }
+    let r = ops.lipc_set(POWERD, "preventScreenSaver", "1");
+    step("preventScreenSaver 1", r.clone());
+    r?;
+    let light_ok = snapshot_light(ops);
     type Step = fn(&mut dyn SystemOps) -> Result<(), String>;
-    let steps: [(&str, Step); 3] = [
-        ("preventScreenSaver 1", |o| {
-            o.lipc_set(POWERD, "preventScreenSaver", "1")
-        }),
+    let steps: [(&str, Step); 2] = [
         ("fb save", |o| o.fb_save()),
         ("grab touch", |o| o.grab(true)),
     ];
     for (name, f) in steps {
         let r = f(ops);
-        if !step(name, r.clone()) {
-            return r;
-        }
+        step(name, r.clone());
+        r?;
     }
-    Ok(())
+    Ok(light_ok)
 }
 
 /// Restore, pinned order, every step attempted even after failures; runs at most once per `done` flag.
-/// Returns false when it had already run. Touch release goes first so the thawed UI gets input.
+/// Returns false when it had already run. Touch release goes first so the thawed UI gets input; the
+/// light goes back (only from a valid snapshot of this session, which is then removed) right after
+/// preventScreenSaver 0.
 pub fn restore(ops: &mut dyn SystemOps, done: &AtomicBool) -> bool {
     if done.swap(true, Ordering::SeqCst) {
         return false;
@@ -86,6 +132,16 @@ pub fn restore(ops: &mut dyn SystemOps, done: &AtomicBool) -> bool {
         "preventScreenSaver 0",
         ops.lipc_set(POWERD, "preventScreenSaver", "0"),
     );
+    match ops.light_snapshot_read() {
+        Some(v) => {
+            step(
+                &format!("light restore {v}"),
+                ops.lipc_set(POWERD, "flIntensity", &v.to_string()),
+            );
+            step("remove light snapshot", ops.light_snapshot_remove());
+        }
+        None => logf!("light restore: no snapshot, skipped"),
+    }
     step("fb restore", ops.fb_restore());
     step("fbink -s", ops.fbink_full());
     step("CONT awesome", ops.killall("CONT", "awesome"));
@@ -143,6 +199,33 @@ fn copy(from: &str, to: &str) -> Result<(), String> {
         return Err(format!("copy {from} -> {to}: 0 bytes"));
     }
     Ok(())
+}
+
+/// Pre-session `flIntensity` snapshot, shared with the watchdog through the file only.
+pub const LIGHT_FILE: &str = "/tmp/datapad.light";
+
+/// Atomic write: `<path>.tmp` + fsync + rename.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    let r = File::create(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    r.map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+pub fn read_light_file(path: &Path) -> Option<u8> {
+    parse_level(&std::fs::read_to_string(path).ok()?)
+}
+
+pub fn remove_light_file(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(format!("remove {}: {e}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub struct RealOps;
@@ -211,16 +294,32 @@ impl SystemOps for RealOps {
             Ok(())
         }
     }
+
+    fn light_snapshot_write(&mut self, level: u8) -> Result<(), String> {
+        write_atomic(Path::new(LIGHT_FILE), format!("{level}\n").as_bytes())
+    }
+
+    fn light_snapshot_read(&mut self) -> Option<u8> {
+        read_light_file(Path::new(LIGHT_FILE))
+    }
+
+    fn light_snapshot_remove(&mut self) -> Result<(), String> {
+        remove_light_file(Path::new(LIGHT_FILE))
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
+    /// Records calls; `fail` lists calls that error; `values` answers `lipc_get` by prop (else
+    /// "active"); `snapshot` is the in-memory light file.
     #[derive(Default)]
     pub struct Fake {
         pub calls: Vec<String>,
         pub fail: Vec<String>,
+        pub values: Vec<(&'static str, &'static str)>,
+        pub snapshot: Option<u8>,
     }
 
     impl Fake {
@@ -233,6 +332,12 @@ pub(crate) mod tests {
                 Ok(())
             }
         }
+        fn lit(level: &'static str) -> Fake {
+            Fake {
+                values: vec![("flIntensity", level)],
+                ..Fake::default()
+            }
+        }
     }
 
     impl SystemOps for Fake {
@@ -240,7 +345,9 @@ pub(crate) mod tests {
             self.rec(format!("set {p} {k} {v}"))
         }
         fn lipc_get(&mut self, p: &str, k: &str) -> Result<String, String> {
-            self.rec(format!("get {p} {k}")).map(|_| "active".into())
+            self.rec(format!("get {p} {k}"))?;
+            let v = self.values.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
+            Ok(v.unwrap_or("active").into())
         }
         fn killall(&mut self, s: &str, n: &str) -> Result<(), String> {
             self.rec(format!("killall -{s} {n}"))
@@ -257,6 +364,19 @@ pub(crate) mod tests {
         fn grab(&mut self, on: bool) -> Result<(), String> {
             self.rec(format!("grab {on}"))
         }
+        fn light_snapshot_write(&mut self, level: u8) -> Result<(), String> {
+            self.rec(format!("snapshot write {level}"))?;
+            self.snapshot = Some(level);
+            Ok(())
+        }
+        fn light_snapshot_read(&mut self) -> Option<u8> {
+            self.snapshot
+        }
+        fn light_snapshot_remove(&mut self) -> Result<(), String> {
+            self.rec("snapshot remove".into())?;
+            self.snapshot = None;
+            Ok(())
+        }
     }
 
     pub const RESTORE: [&str; 8] = [
@@ -270,17 +390,28 @@ pub(crate) mod tests {
         "set com.lab126.appmgrd start app://com.lab126.booklet.home",
     ];
 
+    /// RESTORE with the light steps after preventScreenSaver 0.
+    fn restore_with_light(v: u8) -> Vec<String> {
+        let mut r: Vec<String> = RESTORE.iter().map(|s| s.to_string()).collect();
+        r.insert(2, format!("set com.lab126.powerd flIntensity {v}"));
+        r.insert(3, "snapshot remove".into());
+        r
+    }
+
     #[test]
     fn takeover_order() {
-        let mut f = Fake::default();
-        takeover(&mut f).unwrap();
+        let mut f = Fake::lit("7");
+        assert_eq!(takeover(&mut f), Ok(true));
         assert_eq!(
             f.calls,
             [
+                "snapshot remove",
                 "set com.lab126.pillow disableEnablePillow disable",
                 "killall -STOP awesome",
                 "killall -STOP volumd",
                 "set com.lab126.powerd preventScreenSaver 1",
+                "get com.lab126.powerd flIntensity",
+                "snapshot write 7",
                 "fb save",
                 "grab true",
             ]
@@ -294,7 +425,7 @@ pub(crate) mod tests {
             ..Fake::default()
         };
         assert!(takeover(&mut f).is_err());
-        assert_eq!(f.calls.len(), 3);
+        assert_eq!(f.calls.len(), 4);
     }
 
     #[test]
@@ -315,6 +446,85 @@ pub(crate) mod tests {
         };
         assert!(restore(&mut f, &AtomicBool::new(false)));
         assert_eq!(f.calls, RESTORE);
+    }
+
+    #[test]
+    fn e2a_stale_snapshot_never_restored() {
+        let mut f = Fake {
+            snapshot: Some(20),
+            fail: vec!["set com.lab126.pillow disableEnablePillow disable".into()],
+            ..Fake::lit("7")
+        };
+        assert!(takeover(&mut f).is_err());
+        assert_eq!(
+            f.calls[0], "snapshot remove",
+            "stale removal is the first action"
+        );
+        f.calls.clear();
+        restore(&mut f, &AtomicBool::new(false));
+        assert_eq!(f.calls, RESTORE);
+        assert!(!f.calls.iter().any(|c| c.contains("flIntensity")));
+    }
+
+    #[test]
+    fn e2b_failed_snapshot_disables_light_and_restore_skips_it() {
+        for mut f in [
+            Fake::lit("26"),
+            Fake::lit("dim"),
+            Fake {
+                fail: vec!["get com.lab126.powerd flIntensity".into()],
+                ..Fake::default()
+            },
+        ] {
+            assert_eq!(takeover(&mut f), Ok(false), "session continues");
+            assert!(!f.calls.iter().any(|c| c.starts_with("snapshot write")));
+            assert_eq!(f.calls.last().map(String::as_str), Some("grab true"));
+            f.calls.clear();
+            restore(&mut f, &AtomicBool::new(false));
+            assert_eq!(f.calls, RESTORE);
+        }
+    }
+
+    #[test]
+    fn e2c_partial_takeover_restores_snapshot() {
+        let mut f = Fake {
+            fail: vec!["fb save".into()],
+            ..Fake::lit("12")
+        };
+        assert!(takeover(&mut f).is_err());
+        f.calls.clear();
+        restore(&mut f, &AtomicBool::new(false));
+        assert_eq!(f.calls, restore_with_light(12));
+    }
+
+    #[test]
+    fn e2d_normal_restore_then_watchdog_restore_skips_light() {
+        let mut f = Fake::lit("3");
+        assert_eq!(takeover(&mut f), Ok(true));
+        f.calls.clear();
+        assert!(restore(&mut f, &AtomicBool::new(false)));
+        assert_eq!(f.calls, restore_with_light(3));
+        assert_eq!(f.snapshot, None);
+        // The watchdog's own restore (fresh flag) after the primary's.
+        f.calls.clear();
+        assert!(restore(&mut f, &AtomicBool::new(false)));
+        assert_eq!(f.calls, RESTORE);
+    }
+
+    #[test]
+    fn light_file_atomic_round_trip() {
+        let d = std::env::temp_dir().join(format!("datapad-light-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("datapad.light");
+        assert_eq!(read_light_file(&p), None);
+        assert_eq!(remove_light_file(&p), Ok(()), "absent is fine");
+        write_atomic(&p, b"9\n").unwrap();
+        assert_eq!(read_light_file(&p), Some(9));
+        std::fs::write(&p, b"99").unwrap();
+        assert_eq!(read_light_file(&p), None, "out of range is no snapshot");
+        remove_light_file(&p).unwrap();
+        assert!(!p.exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

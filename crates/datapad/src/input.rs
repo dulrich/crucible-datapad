@@ -5,7 +5,9 @@ use screen::{to_logical_point, Orientation};
 
 pub const EVENT_SIZE: usize = 16;
 pub const EV_SYN: u16 = 0;
+pub const EV_KEY: u16 = 1;
 pub const EV_ABS: u16 = 3;
+pub const KEY_POWER: u16 = 116;
 pub const SYN_REPORT: u16 = 0;
 pub const ABS_MT_SLOT: u16 = 0x2f;
 pub const ABS_MT_POSITION_X: u16 = 0x35;
@@ -23,6 +25,11 @@ pub struct RawEvent {
     pub value: i32,
 }
 
+/// An event0 record that is a power-key press (value 1; release 0 and autorepeat 2 are not).
+pub fn is_power_press(e: RawEvent) -> bool {
+    e.typ == EV_KEY && e.code == KEY_POWER && e.value == 1
+}
+
 /// Decode `u32 sec, u32 usec, u16 type, u16 code, i32 value` (little-endian); timestamps are unused.
 pub fn decode_event(b: &[u8; EVENT_SIZE]) -> RawEvent {
     RawEvent {
@@ -34,6 +41,8 @@ pub fn decode_event(b: &[u8; EVENT_SIZE]) -> RawEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gesture {
+    /// Touch-down at a logical point (for the highlight).
+    Down(i32, i32),
     Tap(i32, i32),
     Exit,
 }
@@ -85,8 +94,6 @@ impl Recogniser {
         self.down.is_some()
     }
 
-    /// Used by the rotate toggle (wired in WP-5).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_orientation(&mut self, o: Orientation) {
         self.orientation = o;
     }
@@ -128,6 +135,10 @@ impl Recogniser {
                 max_travel: 0,
                 fired: false,
             });
+            if !self.pending_up {
+                let (x, y) = self.logical(self.x, self.y);
+                return Some(Gesture::Down(x, y));
+            }
         }
         if let Some(d) = self.down.as_mut() {
             let t = (self.x - d.x0).abs().max((self.y - d.y0).abs());
@@ -210,7 +221,7 @@ mod tests {
     #[test]
     fn tap() {
         let mut r = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
-        assert_eq!(press(&mut r, 100, 200, 0), None);
+        assert_eq!(press(&mut r, 100, 200, 0), Some(Gesture::Down(100, 200)));
         assert_eq!(mv(&mut r, 110, 205, 100), None);
         assert_eq!(lift(&mut r, 300), Some(Gesture::Tap(100, 200)));
         assert!(!r.is_down());
@@ -280,5 +291,37 @@ mod tests {
         let mut r = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
         press(&mut r, 1000, 50, 0);
         assert_eq!(lift(&mut r, 200), Some(Gesture::Tap(1000, 50)));
+    }
+
+    #[test]
+    fn power_key_press_only() {
+        let k = |code, value| RawEvent {
+            typ: EV_KEY,
+            code,
+            value,
+        };
+        assert!(is_power_press(k(KEY_POWER, 1)));
+        assert!(!is_power_press(k(KEY_POWER, 0)), "release");
+        assert!(!is_power_press(k(KEY_POWER, 2)), "autorepeat");
+        assert!(!is_power_press(k(0x14a, 1)), "BTN_TOUCH");
+        assert!(!is_power_press(abs(KEY_POWER, 1)));
+        let mut b = [0u8; 16];
+        b[8] = 1;
+        b[10] = 116;
+        b[12] = 1;
+        assert!(is_power_press(decode_event(&b)));
+    }
+
+    #[test]
+    fn down_in_logical_coordinates_then_tap() {
+        let mut r = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
+        assert_eq!(press(&mut r, 300, 400, 0), Some(Gesture::Down(300, 400)));
+        assert_eq!(mv(&mut r, 302, 401, 50), None, "one Down per touch");
+        assert_eq!(lift(&mut r, 100), Some(Gesture::Tap(300, 400)));
+        let o = Orientation::Landscape;
+        let mut r = Recogniser::new(1072, 1448, 160, o);
+        let (px, py) = to_physical_point(o, 1072, 1448, 1200, 900);
+        assert_eq!(press(&mut r, px, py, 0), Some(Gesture::Down(1200, 900)));
+        assert_eq!(lift(&mut r, 100), Some(Gesture::Tap(1200, 900)));
     }
 }

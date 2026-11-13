@@ -10,5 +10,13 @@
   "refresh_secs": 1800,
   "full_refresh_every": 10,
   "power_poll_secs": 5,
-  "tz": "CST6"
+  "tz": "CST6",
+  "light_levels": [0, 4, 8],
+  "waveforms": {
+    "nav": "GC16",
+    "page_turn": "GL16",
+    "page_full_every": 6,
+    "highlight": "A2",
+    "clock": "DU"
+  }
 }

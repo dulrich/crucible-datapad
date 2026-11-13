@@ -1,5 +1,8 @@
 //! `/mnt/us/datapad/config.json`: every field optional, unknown fields ignored, malformed → defaults.
 
+use std::path::Path;
+
+use screen::{Orientation, Waveform};
 use serde::Deserialize;
 
 pub const DEFAULT_PATH: &str = "/mnt/us/datapad/config.json";
@@ -25,11 +28,14 @@ pub struct Config {
     pub refresh_secs: u64,
     /// GC16 full refresh after this many DU partials.
     pub full_refresh_every: u32,
-    /// powerd `state` poll cadence, seconds.
+    /// Accepted and ignored: the powerd `state` poll was removed (the power key is read from event0).
     pub power_poll_secs: u64,
     /// POSIX TZ string applied as `TZ` at startup (e.g. `"CST6"` for Mexico City, no DST). `None` keeps the
     /// process environment / `/etc/localtime`, which on the Kindle has been observed to yield UTC.
     pub tz: Option<String>,
+    /// `flIntensity` of the Moon / Contrast / Sun segments, clamped to `0..=flMaxIntensity` at start.
+    pub light_levels: [u8; 3],
+    pub waveforms: Waveforms,
 }
 
 impl Default for Config {
@@ -44,6 +50,8 @@ impl Default for Config {
             full_refresh_every: 10,
             power_poll_secs: 5,
             tz: None,
+            light_levels: [0, 4, 8],
+            waveforms: Waveforms::default(),
         }
     }
 }
@@ -82,6 +90,151 @@ impl Config {
             .as_deref()
             .map(|u| u.trim_end_matches('/'))
             .filter(|u| !u.is_empty())
+    }
+}
+
+/// Per-change EPDC waveform names (case-insensitive, see [`parse_waveform`]).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Waveforms {
+    /// View changes (and every `page_full_every`-th page turn).
+    pub nav: String,
+    pub page_turn: String,
+    pub page_full_every: u32,
+    /// Touch-down highlight.
+    pub highlight: String,
+    /// Minute clock partials.
+    pub clock: String,
+}
+
+impl Default for Waveforms {
+    fn default() -> Self {
+        Waveforms {
+            nav: "GC16".into(),
+            page_turn: "GL16".into(),
+            page_full_every: 6,
+            highlight: "A2".into(),
+            clock: "DU".into(),
+        }
+    }
+}
+
+/// Resolved [`Waveforms`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wf {
+    pub nav: Waveform,
+    pub page_turn: Waveform,
+    pub page_full_every: u32,
+    pub highlight: Waveform,
+    pub clock: Waveform,
+}
+
+pub fn parse_waveform(name: &str) -> Option<Waveform> {
+    Some(match name.trim().to_ascii_uppercase().as_str() {
+        "DU" => Waveform::Du,
+        "GC16" => Waveform::Gc16,
+        "GC16_FAST" => Waveform::Gc16Fast,
+        "A2" => Waveform::A2,
+        "GL16" => Waveform::Gl16,
+        "GL16_FAST" => Waveform::Gl16Fast,
+        "DU4" => Waveform::Du4,
+        "REAGL" => Waveform::Reagl,
+        "REAGLD" => Waveform::Reagld,
+        _ => return None,
+    })
+}
+
+impl Waveforms {
+    /// Resolve the names; each unknown one falls back to its default and yields a message to log.
+    pub fn resolve(&self) -> (Wf, Vec<String>) {
+        let d = Waveforms::default();
+        let mut errs = Vec::new();
+        let mut one = |key: &str, v: &str, def: &str| {
+            parse_waveform(v).unwrap_or_else(|| {
+                errs.push(format!("waveforms.{key}: unknown {v:?}, using {def}"));
+                parse_waveform(def).unwrap_or(Waveform::Gc16)
+            })
+        };
+        let wf = Wf {
+            nav: one("nav", &self.nav, &d.nav),
+            page_turn: one("page_turn", &self.page_turn, &d.page_turn),
+            page_full_every: self.page_full_every.max(1),
+            highlight: one("highlight", &self.highlight, &d.highlight),
+            clock: one("clock", &self.clock, &d.clock),
+        };
+        (wf, errs)
+    }
+}
+
+/// Clamp each light level to `0..=max` (`max` from `flMaxIntensity`).
+pub fn clamp_levels(levels: [u8; 3], max: u8) -> [u8; 3] {
+    levels.map(|l| l.min(max))
+}
+
+pub const STATE_PATH: &str = "/mnt/us/datapad/state.json";
+
+/// Session state persisted across runs in `state.json`: `{"orientation":"portrait"|"landscape",
+/// "light":0..=2}`. Missing or malformed → portrait, light 0 (Moon, the dark-room pick).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct State {
+    pub orientation: Orientation,
+    pub light: u8,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            orientation: Orientation::Portrait,
+            light: 0,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StateFile {
+    orientation: String,
+    light: u8,
+}
+
+impl State {
+    pub fn parse(text: &str) -> Option<State> {
+        let f: StateFile = serde_json::from_str(text).ok()?;
+        let orientation = match f.orientation.as_str() {
+            "portrait" => Orientation::Portrait,
+            "landscape" => Orientation::Landscape,
+            _ => return None,
+        };
+        (f.light <= 2).then_some(State {
+            orientation,
+            light: f.light,
+        })
+    }
+
+    /// Load from `path`; missing or malformed is defaults plus a message for the log.
+    pub fn load(path: &Path) -> (State, Option<String>) {
+        match std::fs::read_to_string(path) {
+            Ok(t) => match State::parse(&t) {
+                Some(s) => (s, None),
+                None => (
+                    State::default(),
+                    Some(format!("{}: malformed", path.display())),
+                ),
+            },
+            Err(e) => (State::default(), Some(format!("{}: {e}", path.display()))),
+        }
+    }
+
+    pub fn to_json(self) -> String {
+        let o = match self.orientation {
+            Orientation::Portrait => "portrait",
+            Orientation::Landscape => "landscape",
+        };
+        format!("{{\"orientation\":\"{o}\",\"light\":{}}}\n", self.light)
+    }
+
+    /// Atomic save (tmp + fsync + rename).
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        crate::sysops::write_atomic(path, self.to_json().as_bytes())
     }
 }
 
@@ -135,5 +288,72 @@ mod tests {
         let (c, e) = Config::load("/nonexistent/datapad/config.json");
         assert_eq!(e, None);
         assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn light_and_waveform_defaults_and_clamp() {
+        let (c, _) = Config::parse(r#"{"power_poll_secs":5}"#);
+        assert_eq!(c.light_levels, [0, 4, 8]);
+        assert_eq!(clamp_levels([0, 30, 8], 25), [0, 25, 8]);
+        assert_eq!(clamp_levels([0, 4, 8], 5), [0, 4, 5]);
+        let (wf, errs) = c.waveforms.resolve();
+        assert!(errs.is_empty());
+        assert_eq!(
+            wf,
+            Wf {
+                nav: Waveform::Gc16,
+                page_turn: Waveform::Gl16,
+                page_full_every: 6,
+                highlight: Waveform::A2,
+                clock: Waveform::Du,
+            }
+        );
+    }
+
+    #[test]
+    fn waveform_names_and_unknown_fallback() {
+        assert_eq!(parse_waveform("gc16_fast"), Some(Waveform::Gc16Fast));
+        assert_eq!(parse_waveform("Reagld"), Some(Waveform::Reagld));
+        assert_eq!(parse_waveform("du4"), Some(Waveform::Du4));
+        assert_eq!(parse_waveform("GL16_FAST"), Some(Waveform::Gl16Fast));
+        assert_eq!(parse_waveform("sparkle"), None);
+        let (c, e) = Config::parse(
+            r#"{"waveforms":{"nav":"gc16_fast","clock":"sparkle","page_full_every":0}}"#,
+        );
+        assert_eq!(e, None);
+        let (wf, errs) = c.waveforms.resolve();
+        assert_eq!(wf.nav, Waveform::Gc16Fast);
+        assert_eq!(wf.clock, Waveform::Du, "unknown falls back to the default");
+        assert_eq!(wf.page_turn, Waveform::Gl16);
+        assert_eq!(wf.page_full_every, 1);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("clock"));
+    }
+
+    #[test]
+    fn state_round_trip_missing_and_malformed() {
+        let d = std::env::temp_dir().join(format!("datapad-state-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("state.json");
+        let (s, e) = State::load(&p);
+        assert_eq!(s, State::default());
+        assert!(e.is_some());
+        let st = State {
+            orientation: Orientation::Landscape,
+            light: 2,
+        };
+        st.save(&p).unwrap();
+        assert_eq!(State::load(&p), (st, None));
+        for bad in [
+            "{",
+            r#"{"orientation":"sideways","light":0}"#,
+            r#"{"orientation":"portrait","light":3}"#,
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            let (s, e) = State::load(&p);
+            assert_eq!(s, State::default());
+            assert!(e.is_some());
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

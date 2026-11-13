@@ -25,7 +25,7 @@ pub struct Tick {
     pub mono: f64,
     /// Wall-clock unix seconds (runs through suspend).
     pub wall: u64,
-    /// powerd reports `screenSaver` (last poll).
+    /// Paused (the power-key away state): ticks skip, and the first tick after it ends is one full.
     pub screensaver: bool,
 }
 
@@ -63,6 +63,13 @@ impl Scheduler {
     /// A feed refresh ran (successful or not) at `wall`; on-demand refreshes reset the cadence too.
     pub fn refreshed(&mut self, wall: u64) {
         self.last_refresh = Some(wall);
+    }
+
+    /// The caller drew the whole screen itself (a tap-driven view change): no pending full, and the
+    /// partial count starts over.
+    pub fn drawn_full(&mut self) {
+        self.need_full = false;
+        self.partials = 0;
     }
 
     pub fn tick(&mut self, t: Tick) -> Plan {
@@ -117,6 +124,66 @@ impl Scheduler {
             redraw,
             resumed,
         }
+    }
+}
+
+/// Result of a power-key press on the away state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AwayStep {
+    /// New away state (feeds `Tick.screensaver`).
+    pub away: bool,
+    /// `flIntensity` to set.
+    pub light: u8,
+    /// Draw the away screen now (entering); leaving relies on the scheduler's single full redraw.
+    pub draw_away: bool,
+}
+
+/// Power press: present → away (light 0, away screen); away → present (the selected `level`).
+pub fn power_press(away: bool, level: u8) -> AwayStep {
+    if away {
+        AwayStep {
+            away: false,
+            light: level,
+            draw_away: false,
+        }
+    } else {
+        AwayStep {
+            away: true,
+            light: 0,
+            draw_away: true,
+        }
+    }
+}
+
+/// Page-turn waveform cadence: every `every`-th turn is a full `nav` refresh, the rest `page_turn`.
+#[derive(Debug)]
+pub struct Turns {
+    every: u32,
+    n: u32,
+}
+
+impl Turns {
+    pub fn new(every: u32) -> Turns {
+        Turns {
+            every: every.max(1),
+            n: 0,
+        }
+    }
+
+    /// Count one page turn; true when this one is the full.
+    pub fn turn(&mut self) -> bool {
+        self.n += 1;
+        if self.n >= self.every {
+            self.n = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A full nav redraw happened anyway (view change): restart the count.
+    pub fn reset(&mut self) {
+        self.n = 0;
     }
 }
 
@@ -226,5 +293,60 @@ mod tests {
         // a 30 s jitter is not a suspend
         c.wall += 30;
         assert!(!s.tick(c.t()).resumed);
+    }
+
+    #[test]
+    fn away_toggle_drives_screensaver_path() {
+        let (mut s, mut c) = start();
+        let a = power_press(false, 4);
+        assert_eq!(
+            a,
+            AwayStep {
+                away: true,
+                light: 0,
+                draw_away: true
+            }
+        );
+        c.saver = a.away;
+        let p = c.adv(SchedulerRef(&mut s), 3600 * 2);
+        assert!(p
+            .iter()
+            .all(|p| p.redraw == Redraw::None && !p.refresh_feeds));
+        let b = power_press(a.away, 4);
+        assert_eq!(
+            b,
+            AwayStep {
+                away: false,
+                light: 4,
+                draw_away: false
+            }
+        );
+        c.saver = b.away;
+        let p = c.adv(SchedulerRef(&mut s), 30);
+        assert_eq!(count(&p, Redraw::Full), 1, "one full redraw on return");
+        assert_eq!(p[0].redraw, Redraw::Full);
+    }
+
+    #[test]
+    fn page_turn_cadence() {
+        let mut t = Turns::new(3);
+        let v: Vec<bool> = (0..7).map(|_| t.turn()).collect();
+        assert_eq!(v, [false, false, true, false, false, true, false]);
+        t.reset();
+        assert!(!t.turn());
+        let mut one = Turns::new(0);
+        assert!(
+            one.turn() && one.turn(),
+            "every 0 clamps to every turn full"
+        );
+    }
+
+    #[test]
+    fn drawn_full_clears_pending_full() {
+        let (mut s, mut c) = start();
+        s.screen_changed();
+        s.drawn_full();
+        let p = c.adv(SchedulerRef(&mut s), 1);
+        assert_eq!(p[0].redraw, Redraw::None);
     }
 }

@@ -19,10 +19,10 @@ use ui::{
 };
 
 use crate::clock;
-use crate::config::{self, Config};
-use crate::input::{decode_event, Gesture, RawEvent, Recogniser, EVENT_SIZE};
+use crate::config::{self, clamp_levels, Config, State, Wf};
+use crate::input::{decode_event, is_power_press, Gesture, RawEvent, Recogniser, EVENT_SIZE};
 use crate::logf;
-use crate::sched::{Redraw, Scheduler, Tick};
+use crate::sched::{power_press, Redraw, Scheduler, Tick, Turns};
 use crate::sysops::{self, RealOps, SystemOps, POWERD};
 use crate::watchdog::{clean_marker_path, signal_pid, SIGTERM};
 
@@ -109,7 +109,14 @@ fn spawn_watchdog() -> Result<(), String> {
     Ok(())
 }
 
-fn input_thread(tx: mpsc::Sender<(Instant, RawEvent)>) {
+/// What the input threads send to the session loop.
+enum In {
+    Touch(RawEvent),
+    /// event0 KEY_POWER value 1.
+    Power,
+}
+
+fn input_thread(tx: mpsc::Sender<(Instant, In)>) {
     let Some(f) = sysops::touch_file().and_then(|f| f.try_clone().ok()) else {
         logf!("input: touch node not open, no input");
         return;
@@ -122,7 +129,36 @@ fn input_thread(tx: mpsc::Sender<(Instant, RawEvent)>) {
                 logf!("input: read failed: {e}");
                 return;
             }
-            if tx.send((Instant::now(), decode_event(&b))).is_err() {
+            if tx
+                .send((Instant::now(), In::Touch(decode_event(&b))))
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+}
+
+/// The power key node: opened read-only and never grabbed, so powerd keeps seeing the key too.
+const POWER_KEY: &str = "/dev/input/event0";
+
+fn power_thread(tx: mpsc::Sender<(Instant, In)>) {
+    let mut f = match File::open(POWER_KEY) {
+        Ok(f) => f,
+        Err(e) => {
+            logf!("power key: open {POWER_KEY}: {e}; no away screen this session");
+            return;
+        }
+    };
+    logf!("power key: reading {POWER_KEY} (no grab)");
+    std::thread::spawn(move || {
+        let mut b = [0u8; EVENT_SIZE];
+        loop {
+            if let Err(e) = f.read_exact(&mut b) {
+                logf!("power key: read failed: {e}");
+                return;
+            }
+            if is_power_press(decode_event(&b)) && tx.send((Instant::now(), In::Power)).is_err() {
                 return;
             }
         }
@@ -333,6 +369,9 @@ struct Session {
     wifi_note: String,
     last_refresh: Option<String>,
     battery: Option<u8>,
+    orientation: Orientation,
+    /// Selected light segment 0..=2.
+    light: u8,
 }
 
 impl Session {
@@ -363,26 +402,29 @@ impl Session {
             ),
             status: classify(self.cache.read_at(K_STATUS, now), sa),
             reading: self.reading_feed(now),
-            light: 0,
+            light: self.light,
         }
     }
 
     fn render(&mut self, now: u64) {
         let (frame, pages) = match &self.view {
             View::Dashboard => (
-                ui::dashboard(&self.fonts, &self.dashboard_input(now), ORIENTATION),
+                ui::dashboard(&self.fonts, &self.dashboard_input(now), self.orientation),
                 1,
             ),
-            View::Index { page } => {
-                ui::reading_index(&self.fonts, &self.reading_feed(now), *page, ORIENTATION)
-            }
+            View::Index { page } => ui::reading_index(
+                &self.fonts,
+                &self.reading_feed(now),
+                *page,
+                self.orientation,
+            ),
             View::Item { item, page } => {
                 let images = &self.images;
                 let look = |src: &str| {
                     let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
                     Some(ui::Gray { w, h, data })
                 };
-                ui::reading_item_with(&self.fonts, item, *page, ORIENTATION, &look)
+                ui::reading_item_with(&self.fonts, item, *page, self.orientation, &look)
             }
         };
         self.pages = pages.max(1);
@@ -494,45 +536,111 @@ pub fn navigate(view: &View, target: &Target, pages: usize) -> Option<View> {
     }
 }
 
-/// Fixed until WP-5 wires the rotate toggle and `state.json`.
-const ORIENTATION: Orientation = Orientation::Portrait;
-
 struct Display {
     fb: Oriented<Framebuffer>,
     marker: u32,
+    /// Waveform of the minute partials (config `waveforms.clock`).
+    clock: Waveform,
+}
+
+/// When an update was submitted and (if waited on) completed.
+#[derive(Clone, Copy, Default)]
+struct Timing {
+    submitted: Option<Instant>,
+    complete: Option<Instant>,
 }
 
 impl Display {
-    fn update(&mut self, surface: &screen::Surface, rect: Rect, wf: Waveform, mode: UpdateMode) {
+    fn update(
+        &mut self,
+        surface: &screen::Surface,
+        rect: Rect,
+        wf: Waveform,
+        mode: UpdateMode,
+    ) -> Timing {
+        self.marker = self.marker.wrapping_add(1).max(1);
+        let m = self.marker;
+        let mut t = Timing::default();
+        let r = self
+            .fb
+            .present(surface, rect)
+            .and_then(|_| self.fb.send_update(rect, wf, mode, m))
+            .and_then(|_| {
+                t.submitted = Some(Instant::now());
+                self.fb.wait(m, WAIT)
+            });
+        match r {
+            Ok(_) => t.complete = Some(Instant::now()),
+            Err(e) => logf!("display update {rect:?} {wf:?}: {e}"),
+        }
+        t
+    }
+
+    /// Present and submit without waiting on the marker (the touch-down highlight).
+    fn flash(&mut self, surface: &screen::Surface, rect: Rect, wf: Waveform) {
         self.marker = self.marker.wrapping_add(1).max(1);
         let m = self.marker;
         let r = self
             .fb
             .present(surface, rect)
-            .and_then(|_| self.fb.send_update(rect, wf, mode, m))
-            .and_then(|_| self.fb.wait(m, WAIT));
+            .and_then(|_| self.fb.send_update(rect, wf, UpdateMode::Partial, m));
         if let Err(e) = r {
-            logf!("display update {rect:?} {wf:?}: {e}");
+            logf!("display flash {rect:?} {wf:?}: {e}");
         }
+    }
+
+    /// The whole frame in one update.
+    fn whole(&mut self, frame: &Frame, wf: Waveform, mode: UpdateMode) -> Timing {
+        let (w, h) = frame.size();
+        self.update(&frame.surface, Rect::new(0, 0, w, h), wf, mode)
     }
 
     fn draw(&mut self, frame: &Frame, how: Redraw) {
         match how {
             Redraw::None => {}
-            Redraw::Full => self.update(
-                &frame.surface,
-                {
-                    let (w, h) = frame.size();
-                    Rect::new(0, 0, w, h)
-                },
-                Waveform::Gc16,
-                UpdateMode::Full,
-            ),
+            Redraw::Full => {
+                self.whole(frame, Waveform::Gc16, UpdateMode::Full);
+            }
             Redraw::Partial => {
                 for r in &frame.dynamic {
-                    self.update(&frame.surface, *r, Waveform::Du, UpdateMode::Partial);
+                    self.update(&frame.surface, *r, self.clock, UpdateMode::Partial);
                 }
             }
+        }
+    }
+}
+
+/// Invert a `border`-px outline of `r` in place (clipped to the surface). Inversion is its own
+/// inverse, so a second call restores the surface.
+pub fn invert_outline(s: &mut screen::Surface, r: Rect, border: u32) {
+    let (sw, sh) = (s.width() as i32, s.height() as i32);
+    let x0 = r.x.max(0);
+    let y0 = r.y.max(0);
+    let x1 = (r.x + r.w as i32).min(sw);
+    let y1 = (r.y + r.h as i32).min(sh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let b = border as i32;
+    for y in y0..y1 {
+        let edge_row = y < r.y + b || y >= r.y + r.h as i32 - b;
+        let xs: Vec<i32> = if edge_row {
+            (x0..x1).collect()
+        } else {
+            (x0..x1)
+                .filter(|x| *x < r.x + b || *x >= r.x + r.w as i32 - b)
+                .collect()
+        };
+        // Runs of consecutive x, inverted pixel by pixel through one blit per run.
+        let mut i = 0;
+        while i < xs.len() {
+            let start = xs[i];
+            let mut row = Vec::new();
+            while i < xs.len() && xs[i] == start + row.len() as i32 {
+                row.push(255 - s.pixel(xs[i] as u32, y as u32).unwrap_or(255));
+                i += 1;
+            }
+            let _ = s.blit(&row, row.len() as u32, 1, start, y);
         }
     }
 }
@@ -574,6 +682,20 @@ pub fn run() -> i32 {
     apply_tz(cfg.tz.as_deref());
     let _ = std::fs::remove_file(clean_marker_path(HEARTBEAT));
     beat();
+    let (state, err) = State::load(Path::new(config::STATE_PATH));
+    if let Some(e) = err {
+        logf!("state: {e}; using defaults");
+    }
+    logf!(
+        "state: orientation {:?}, light {}",
+        state.orientation,
+        state.light
+    );
+    let (wf, errs) = cfg.waveforms.resolve();
+    for e in errs {
+        logf!("config: {e}");
+    }
+    logf!("waveforms: {wf:?}");
 
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -589,11 +711,14 @@ pub fn run() -> i32 {
         return 1;
     }
     let _ = TOOK_OVER.set(());
-    if let Err(e) = sysops::takeover(&mut RealOps) {
-        logf!("takeover failed: {e}; restoring");
-        finish();
-        return 1;
-    }
+    let light_ok = match sysops::takeover(&mut RealOps) {
+        Ok(l) => l,
+        Err(e) => {
+            logf!("takeover failed: {e}; restoring");
+            finish();
+            return 1;
+        }
+    };
     let fb = match Framebuffer::open(sysops::FB) {
         Ok(f) => f,
         Err(e) => {
@@ -605,33 +730,95 @@ pub fn run() -> i32 {
     let code = session(
         cfg,
         Display {
-            fb: Oriented::new(fb, ORIENTATION),
+            fb: Oriented::new(fb, state.orientation),
             marker: 0,
+            clock: wf.clock,
         },
+        wf,
+        state,
+        light_ok,
     );
     finish();
     logf!("datapad exiting ({code})");
     code
 }
 
-fn poll_power(ops: &mut RealOps) -> bool {
-    match ops.lipc_get(POWERD, "state") {
-        Ok(s) => s.eq_ignore_ascii_case("screenSaver"),
-        Err(e) => {
-            logf!("powerd state: {e}");
-            false
-        }
+/// The same view at page 0 (pagination changes with orientation).
+pub fn first_page(view: View) -> View {
+    match view {
+        View::Index { .. } => View::Index { page: 0 },
+        View::Item { item, .. } => View::Item { item, page: 0 },
+        v => v,
     }
 }
 
-fn session(cfg: Config, mut disp: Display) -> i32 {
+/// The highlightable target rect under a logical touch-down; the exit corner is never highlighted.
+pub fn target_rect(frame: &Frame, x: i32, y: i32) -> Option<Rect> {
+    let inside = |r: &Rect| x >= r.x && y >= r.y && x < r.x + r.w as i32 && y < r.y + r.h as i32;
+    if inside(&ui::exit_rect(frame.size().0)) {
+        return None;
+    }
+    frame
+        .targets
+        .iter()
+        .find(|(r, _)| inside(r))
+        .map(|(r, _)| *r)
+}
+
+/// Milliseconds from `from` to `to`, or "-" when that stage did not happen.
+fn ms_since(from: Instant, to: Option<Instant>) -> String {
+    to.map_or_else(
+        || "-".into(),
+        |t| t.saturating_duration_since(from).as_millis().to_string(),
+    )
+}
+
+fn set_light(ops: &mut RealOps, ok: bool, level: u8) {
+    if !ok {
+        logf!("light {level}: skipped (no valid snapshot, control off)");
+        return;
+    }
+    match ops.lipc_set(POWERD, "flIntensity", &level.to_string()) {
+        Ok(()) => logf!("light: flIntensity {level}"),
+        Err(e) => logf!("light: flIntensity {level} FAILED: {e}"),
+    }
+}
+
+fn persist(s: &Session) {
+    let st = State {
+        orientation: s.orientation,
+        light: s.light,
+    };
+    match st.save(Path::new(config::STATE_PATH)) {
+        Ok(()) => logf!("state saved: {st:?}"),
+        Err(e) => logf!("state save: {e}"),
+    }
+}
+
+const HIGHLIGHT_PX: u32 = 4;
+
+fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool) -> i32 {
     let (tx, rx) = mpsc::channel();
-    input_thread(tx);
+    input_thread(tx.clone());
+    power_thread(tx);
     let t0 = Instant::now();
     let ms = |t: Instant| t.duration_since(t0).as_millis() as u64;
-    let mut rec = Recogniser::new(ui::WIDTH, ui::HEIGHT, ui::EXIT_SIZE, ORIENTATION);
+    let mut rec = Recogniser::new(ui::WIDTH, ui::HEIGHT, ui::EXIT_SIZE, state.orientation);
     let mut sched = Scheduler::new(cfg.refresh_secs, cfg.full_refresh_every);
-    let power_every = Duration::from_secs(cfg.power_poll_secs);
+    let mut ops = RealOps;
+    let fl_max = ops
+        .lipc_get(POWERD, "flMaxIntensity")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .unwrap_or_else(|| {
+            logf!("light: flMaxIntensity unreadable, using {}", sysops::FL_MAX);
+            sysops::FL_MAX
+        });
+    let levels = clamp_levels(cfg.light_levels, fl_max);
+    logf!(
+        "light: levels {levels:?} (max {fl_max}), control {}",
+        if light_ok { "on" } else { "off" }
+    );
     let mut s = Session {
         cache: Cache::new(feeds::cache::DEFAULT_DIR),
         fonts: Fonts::embedded(),
@@ -643,10 +830,14 @@ fn session(cfg: Config, mut disp: Display) -> i32 {
         wifi_note: "off".into(),
         last_refresh: None,
         battery: None,
+        orientation: state.orientation,
+        light: state.light.min(2),
     };
-    let mut ops = RealOps;
-    let mut saver = false;
-    let mut last_power: Option<Instant> = None;
+    set_light(&mut ops, light_ok, levels[s.light as usize]);
+    let mut away = false;
+    let mut turns = Turns::new(wf.page_full_every);
+    let mut down_at: Option<Instant> = None;
+    let mut highlighted: Option<Rect> = None;
     let mut last_beat = Instant::now();
     let mut last_tick: Option<Instant> = None;
     let mut input_alive = true;
@@ -661,12 +852,18 @@ fn session(cfg: Config, mut disp: Display) -> i32 {
             Duration::from_millis(500)
         };
         let mut gesture = None;
+        let mut power = false;
+        let mut ev_at = Instant::now();
         if input_alive {
             match rx.recv_timeout(timeout) {
-                Ok((t, ev)) => gesture = rec.event(ev, ms(t)),
+                Ok((t, In::Touch(ev))) => {
+                    ev_at = t;
+                    gesture = rec.event(ev, ms(t));
+                }
+                Ok((_, In::Power)) => power = true,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    logf!("input thread ended; exit only via signal or watchdog");
+                    logf!("input threads ended; exit only via signal or watchdog");
                     input_alive = false;
                 }
             }
@@ -675,59 +872,134 @@ fn session(cfg: Config, mut disp: Display) -> i32 {
         }
         let gesture = gesture.or_else(|| rec.poll(ms(Instant::now())));
         let now = now_secs();
+        if power {
+            let step = power_press(away, levels[s.light as usize]);
+            away = step.away;
+            logf!("power key: {}", if away { "away" } else { "back" });
+            set_light(&mut ops, light_ok, step.light);
+            if step.draw_away {
+                let f = ui::away(&s.fonts, s.orientation, &clock::hhmm(&clock::local(now)));
+                disp.whole(&f, Waveform::Gc16, UpdateMode::Full);
+                highlighted = None;
+            } else {
+                // The scheduler's first tick out of the pause is the single full redraw.
+                sched.screen_changed();
+            }
+        }
         match gesture {
+            // The exit corner stays live while away: it is the safety hatch.
             Some(Gesture::Exit) => {
                 logf!("exit gesture");
                 return 0;
             }
+            Some(g) if away => logf!("away: ignoring {g:?}"),
+            Some(Gesture::Down(x, y)) => {
+                down_at = Some(ev_at);
+                if let Some(f) = s.frame.as_mut() {
+                    if let Some(r) = target_rect(f, x, y) {
+                        invert_outline(&mut f.surface, r, HIGHLIGHT_PX);
+                        disp.flash(&f.surface, r, wf.highlight);
+                        invert_outline(&mut f.surface, r, HIGHLIGHT_PX);
+                        highlighted = Some(r);
+                    }
+                }
+            }
             Some(Gesture::Tap(x, y)) => {
+                let t_down = down_at.take().unwrap_or(ev_at);
                 let target = s.frame.as_ref().and_then(|f| ui::hit_test(f, x, y));
-                logf!("tap {x},{y} -> {target:?}");
-                match target {
-                    Some(Target::Card(c)) if s.card_needs_refresh(&c, now) && !saver => {
+                let nav = (wf.nav, UpdateMode::Full);
+                let mut draw = None;
+                match &target {
+                    Some(Target::Card(c)) if s.card_needs_refresh(c, now) => {
                         s.refresh(now);
                         sched.refreshed(now);
-                        sched.screen_changed();
+                        draw = Some(nav);
                     }
-                    Some(Target::Light(_) | Target::Rotate) => {
-                        // Logged above; light and rotation are wired in WP-5.
+                    Some(Target::Light(i)) if *i <= 2 => {
+                        s.light = *i;
+                        set_light(&mut ops, light_ok, levels[*i as usize]);
+                        persist(&s);
+                        draw = Some(nav);
+                    }
+                    Some(Target::Rotate) => {
+                        s.orientation = s.orientation.toggled();
+                        disp.fb.set_orientation(s.orientation);
+                        rec.set_orientation(s.orientation);
+                        s.view = first_page(std::mem::replace(&mut s.view, View::Dashboard));
+                        logf!("rotate: now {:?}", s.orientation);
+                        persist(&s);
+                        turns.reset();
+                        draw = Some((Waveform::Gc16, UpdateMode::Full));
                     }
                     Some(Target::ReadingRow(id)) => {
-                        if let Some(item) = s.open_item(&id) {
+                        if let Some(item) = s.open_item(id) {
                             s.view = View::Item {
                                 item: Box::new(item),
                                 page: 0,
                             };
-                            sched.screen_changed();
+                            turns.reset();
+                            draw = Some(nav);
                         }
                     }
                     Some(t) => {
-                        if let Some(v) = navigate(&s.view, &t, s.pages) {
+                        if let Some(v) = navigate(&s.view, t, s.pages) {
                             s.view = v;
-                            sched.screen_changed();
+                            draw = Some(if matches!(t, Target::PrevPage | Target::NextPage) {
+                                if turns.turn() {
+                                    nav
+                                } else {
+                                    (wf.page_turn, UpdateMode::Partial)
+                                }
+                            } else {
+                                turns.reset();
+                                nav
+                            });
                         }
                     }
                     None => {}
                 }
+                let (mut rendered, mut timing) = (None, Timing::default());
+                if let Some((w, mode)) = draw {
+                    s.render(now_secs());
+                    rendered = Some(Instant::now());
+                    if let Some(f) = &s.frame {
+                        timing = disp.whole(f, w, mode);
+                    }
+                    sched.drawn_full();
+                    highlighted = None;
+                }
+                logf!(
+                    "tap {x},{y} {target:?} recognized={} rendered={} submitted={} complete={} ms",
+                    ms_since(t_down, Some(ev_at)),
+                    ms_since(t_down, rendered),
+                    ms_since(t_down, timing.submitted),
+                    ms_since(t_down, timing.complete),
+                );
             }
             None => {}
+        }
+        if let Some(r) = highlighted.filter(|_| !rec.is_down()) {
+            // No redraw replaced the highlight (drag, or a tap that changed nothing): clear it.
+            if let Some(f) = &s.frame {
+                disp.update(&f.surface, r, wf.page_turn, UpdateMode::Partial);
+            }
+            highlighted = None;
         }
         if last_beat.elapsed() >= HEARTBEAT_EVERY {
             beat();
             last_beat = Instant::now();
         }
-        if last_power.is_none_or(|t| t.elapsed() >= power_every) {
-            saver = poll_power(&mut ops);
-            last_power = Some(Instant::now());
-        }
-        if last_tick.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) && gesture.is_none() {
+        if last_tick.is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+            && gesture.is_none()
+            && !power
+        {
             continue;
         }
         last_tick = Some(Instant::now());
         let plan = sched.tick(Tick {
             mono: t0.elapsed().as_secs_f64(),
             wall: now,
-            screensaver: saver,
+            screensaver: away,
         });
         if plan.resumed {
             logf!("suspend gap detected; full redraw");
@@ -904,5 +1176,46 @@ mod tests {
         let f: Feed<ui::Status> = classify(cache.read_at("nope", 0), 3600);
         assert_eq!(f, Feed::Missing(None));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rotate_resets_pages() {
+        assert_eq!(first_page(View::Index { page: 3 }), View::Index { page: 0 });
+        let v = first_page(View::Item {
+            item: item(),
+            page: 5,
+        });
+        assert!(matches!(v, View::Item { page: 0, .. }));
+        assert_eq!(first_page(View::Dashboard), View::Dashboard);
+    }
+
+    #[test]
+    fn highlight_target_and_outline() {
+        let r = Rect::new(10, 10, 20, 12);
+        let f = Frame {
+            orientation: Orientation::Portrait,
+            surface: screen::Surface::new(ui::WIDTH, ui::HEIGHT, 255),
+            dynamic: Vec::new(),
+            targets: vec![
+                (r, Target::Back),
+                (ui::exit_rect(ui::WIDTH), Target::Rotate),
+            ],
+        };
+        assert_eq!(target_rect(&f, 15, 15), Some(r));
+        assert_eq!(target_rect(&f, 500, 500), None);
+        assert_eq!(
+            target_rect(&f, ui::WIDTH as i32 - 5, 5),
+            None,
+            "exit corner"
+        );
+        let mut s = f.surface;
+        invert_outline(&mut s, r, 4);
+        assert_eq!(s.pixel(10, 10), Some(0), "corner");
+        assert_eq!(s.pixel(29, 21), Some(0), "far corner");
+        assert_eq!(s.pixel(13, 15), Some(0), "left border");
+        assert_eq!(s.pixel(14, 15), Some(255), "interior untouched");
+        assert_eq!(s.pixel(30, 10), Some(255), "outside untouched");
+        invert_outline(&mut s, r, 4);
+        assert!(s.data().iter().all(|p| *p == 255), "second call restores");
     }
 }
