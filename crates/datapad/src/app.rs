@@ -12,7 +12,7 @@ use feeds::cache::{now_secs, Cache, CacheError, Cached};
 use feeds::http::get_with;
 use feeds::models::parse_daily;
 use feeds::wifi::{with_wifi, RealLipc, WifiOpts};
-use screen::{Framebuffer, Rect, Screen, UpdateMode, Waveform};
+use screen::{Framebuffer, Orientation, Oriented, Rect, Screen, UpdateMode, Waveform};
 use ui::{
     CardId, DashboardInput, DeviceStatus, Feed, Fonts, Frame, ReadingIndex, ReadingItem, Target,
 };
@@ -230,14 +230,20 @@ impl Session {
             ),
             status: classify(self.cache.read_at(K_STATUS, now), sa),
             reading: self.reading_feed(now),
+            light: 0,
         }
     }
 
     fn render(&mut self, now: u64) {
         let (frame, pages) = match &self.view {
-            View::Dashboard => (ui::dashboard(&self.fonts, &self.dashboard_input(now)), 1),
-            View::Index { page } => ui::reading_index(&self.fonts, &self.reading_feed(now), *page),
-            View::Item { item, page } => ui::reading_item(&self.fonts, item, *page),
+            View::Dashboard => (
+                ui::dashboard(&self.fonts, &self.dashboard_input(now), ORIENTATION),
+                1,
+            ),
+            View::Index { page } => {
+                ui::reading_index(&self.fonts, &self.reading_feed(now), *page, ORIENTATION)
+            }
+            View::Item { item, page } => ui::reading_item(&self.fonts, item, *page, ORIENTATION),
         };
         self.pages = pages.max(1);
         self.frame = Some(frame);
@@ -324,8 +330,11 @@ pub fn navigate(view: &View, target: &Target, pages: usize) -> Option<View> {
     }
 }
 
+/// Fixed until WP-5 wires the rotate toggle and `state.json`.
+const ORIENTATION: Orientation = Orientation::Portrait;
+
 struct Display {
-    fb: Framebuffer,
+    fb: Oriented<Framebuffer>,
     marker: u32,
 }
 
@@ -348,7 +357,10 @@ impl Display {
             Redraw::None => {}
             Redraw::Full => self.update(
                 &frame.surface,
-                Rect::new(0, 0, ui::WIDTH, ui::HEIGHT),
+                {
+                    let (w, h) = frame.size();
+                    Rect::new(0, 0, w, h)
+                },
                 Waveform::Gc16,
                 UpdateMode::Full,
             ),
@@ -426,7 +438,13 @@ pub fn run() -> i32 {
             return 1;
         }
     };
-    let code = session(cfg, Display { fb, marker: 0 });
+    let code = session(
+        cfg,
+        Display {
+            fb: Oriented::new(fb, ORIENTATION),
+            marker: 0,
+        },
+    );
     finish();
     logf!("datapad exiting ({code})");
     code
@@ -447,7 +465,7 @@ fn session(cfg: Config, mut disp: Display) -> i32 {
     input_thread(tx);
     let t0 = Instant::now();
     let ms = |t: Instant| t.duration_since(t0).as_millis() as u64;
-    let mut rec = Recogniser::new(ui::WIDTH, ui::EXIT_SIZE);
+    let mut rec = Recogniser::new(ui::WIDTH, ui::HEIGHT, ui::EXIT_SIZE, ORIENTATION);
     let mut sched = Scheduler::new(cfg.refresh_secs, cfg.full_refresh_every);
     let power_every = Duration::from_secs(cfg.power_poll_secs);
     let mut s = Session {
@@ -505,6 +523,9 @@ fn session(cfg: Config, mut disp: Display) -> i32 {
                         s.refresh(now);
                         sched.refreshed(now);
                         sched.screen_changed();
+                    }
+                    Some(Target::Light(_) | Target::Rotate) => {
+                        // Logged above; light and rotation are wired in WP-5.
                     }
                     Some(Target::ReadingRow(id)) => {
                         if let Some(item) = s.open_item(&id) {

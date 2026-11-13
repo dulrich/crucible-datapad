@@ -179,5 +179,6 @@ pub fn dashboard_input(age: Option<u64>) -> DashboardInput {
         daily: feed(daily(), age),
         status: feed(status(), age),
         reading: feed(entries(5), age),
+        light: 0,
     }
 }

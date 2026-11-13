@@ -1,6 +1,8 @@
 //! Touch input: 16-byte armv7 `input_event` decode (copied from `probe::evdev`) and a gesture recogniser
 //! for MT type B slot 0 (taps, and the long-press exit in the top-right corner).
 
+use screen::{to_logical_point, Orientation};
+
 pub const EVENT_SIZE: usize = 16;
 pub const EV_SYN: u16 = 0;
 pub const EV_ABS: u16 = 3;
@@ -49,7 +51,9 @@ struct Down {
 /// hold fires without waiting for further events.
 #[derive(Debug)]
 pub struct Recogniser {
-    width: i32,
+    phys_w: u32,
+    phys_h: u32,
+    orientation: Orientation,
     corner: i32,
     slot: i32,
     x: i32,
@@ -60,9 +64,13 @@ pub struct Recogniser {
 }
 
 impl Recogniser {
-    pub fn new(width: u32, corner: u32) -> Recogniser {
+    /// Raw touches are 1:1 with the `phys_w` x `phys_h` portrait panel; taps and the exit corner are
+    /// reported and tested in `orientation`'s logical coordinates.
+    pub fn new(phys_w: u32, phys_h: u32, corner: u32, orientation: Orientation) -> Recogniser {
         Recogniser {
-            width: width as i32,
+            phys_w,
+            phys_h,
+            orientation,
             corner: corner as i32,
             slot: 0,
             x: 0,
@@ -77,8 +85,20 @@ impl Recogniser {
         self.down.is_some()
     }
 
+    /// Used by the rotate toggle (wired in WP-5).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_orientation(&mut self, o: Orientation) {
+        self.orientation = o;
+    }
+
+    fn logical(&self, x: i32, y: i32) -> (i32, i32) {
+        to_logical_point(self.orientation, self.phys_w, self.phys_h, x, y)
+    }
+
     fn in_corner(&self, x: i32, y: i32) -> bool {
-        x >= self.width - self.corner && x < self.width && (0..self.corner).contains(&y)
+        let (x, y) = self.logical(x, y);
+        let width = self.orientation.logical_size(self.phys_w, self.phys_h).0 as i32;
+        x >= width - self.corner && x < width && (0..self.corner).contains(&y)
     }
 
     pub fn event(&mut self, e: RawEvent, now_ms: u64) -> Option<Gesture> {
@@ -117,7 +137,8 @@ impl Recogniser {
             let d = self.down.take()?;
             if !d.fired && now.saturating_sub(d.t0) <= TAP_MAX_MS && d.max_travel <= TAP_MAX_TRAVEL
             {
-                return Some(Gesture::Tap(d.x0, d.y0));
+                let (x, y) = self.logical(d.x0, d.y0);
+                return Some(Gesture::Tap(x, y));
             }
             return None;
         }
@@ -145,6 +166,7 @@ impl Recogniser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use screen::to_physical_point;
 
     fn abs(code: u16, value: i32) -> RawEvent {
         RawEvent {
@@ -187,7 +209,7 @@ mod tests {
 
     #[test]
     fn tap() {
-        let mut r = Recogniser::new(1072, 160);
+        let mut r = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
         assert_eq!(press(&mut r, 100, 200, 0), None);
         assert_eq!(mv(&mut r, 110, 205, 100), None);
         assert_eq!(lift(&mut r, 300), Some(Gesture::Tap(100, 200)));
@@ -196,7 +218,7 @@ mod tests {
 
     #[test]
     fn drag_and_slow_press_rejected() {
-        let mut r = Recogniser::new(1072, 160);
+        let mut r = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
         press(&mut r, 100, 200, 0);
         mv(&mut r, 200, 200, 100);
         mv(&mut r, 100, 200, 200);
@@ -207,7 +229,7 @@ mod tests {
 
     #[test]
     fn other_slots_ignored() {
-        let mut r = Recogniser::new(1072, 160);
+        let mut r = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
         r.event(abs(ABS_MT_SLOT, 1), 0);
         r.event(abs(ABS_MT_TRACKING_ID, 3), 0);
         r.event(SYN, 0);
@@ -216,7 +238,7 @@ mod tests {
 
     #[test]
     fn long_press_exit_in_corner_fires_on_hold() {
-        let mut r = Recogniser::new(1072, 160);
+        let mut r = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
         press(&mut r, 1000, 50, 0);
         assert_eq!(r.poll(1000), None);
         assert_eq!(r.poll(1500), Some(Gesture::Exit));
@@ -226,7 +248,7 @@ mod tests {
 
     #[test]
     fn long_press_outside_corner_does_nothing() {
-        let mut r = Recogniser::new(1072, 160);
+        let mut r = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
         press(&mut r, 500, 50, 0);
         assert_eq!(r.poll(2000), None);
         assert_eq!(lift(&mut r, 2100), None);
@@ -237,8 +259,25 @@ mod tests {
     }
 
     #[test]
+    fn landscape_logical_top_right_is_the_exit_corner() {
+        let o = Orientation::Landscape;
+        let mut r = Recogniser::new(1072, 1448, 160, o);
+        let (px, py) = to_physical_point(o, 1072, 1448, 1440, 10);
+        press(&mut r, px, py, 0);
+        assert_eq!(lift(&mut r, 100), Some(Gesture::Tap(1440, 10)));
+        press(&mut r, px, py, 1000);
+        assert_eq!(r.poll(2500), Some(Gesture::Exit));
+        lift(&mut r, 2600);
+        // The portrait corner (physical top-right) is not the landscape corner.
+        press(&mut r, 1000, 50, 3000);
+        assert_eq!(r.poll(5000), None);
+        r.set_orientation(Orientation::Portrait);
+        assert_eq!(r.poll(5000), Some(Gesture::Exit));
+    }
+
+    #[test]
     fn short_tap_in_corner_is_a_tap_not_exit() {
-        let mut r = Recogniser::new(1072, 160);
+        let mut r = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
         press(&mut r, 1000, 50, 0);
         assert_eq!(lift(&mut r, 200), Some(Gesture::Tap(1000, 50)));
     }

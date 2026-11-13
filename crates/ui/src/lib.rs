@@ -1,13 +1,18 @@
 //! ui: host-previewable rendering for the datapad: text, cards dashboard, reading index and reader.
 //! Everything here is a pure function from models to a [`Frame`] (surface + dynamic rects + hit targets).
 
+mod away;
+mod controls;
 mod dashboard;
 mod reader;
 mod text;
 
 use feeds::cache::Cached;
+pub use screen::Orientation;
 use screen::{Rect, Surface};
 
+pub use away::away;
+pub use controls::LIGHT_SEGMENTS;
 pub use dashboard::{dashboard, DashboardInput, DeviceStatus};
 pub use feeds::models::{
     Daily, Forecast, Host, RateLimits, ReadingEntry, ReadingIndex, ReadingItem, Status,
@@ -19,6 +24,11 @@ pub const WIDTH: u32 = 1072;
 pub const HEIGHT: u32 = 1448;
 /// Side of the fixed top-right exit corner (WP-3 owns the long-press timing).
 pub const EXIT_SIZE: u32 = 160;
+
+/// Logical (width, height) for an orientation: portrait 1072x1448, landscape 1448x1072.
+pub fn size(o: Orientation) -> (u32, u32) {
+    o.logical_size(WIDTH, HEIGHT)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CardId {
@@ -38,9 +48,15 @@ pub enum Target {
     NextPage,
     Back,
     Exit,
+    /// Light segment 0..=2 (Moon, Contrast, Sun).
+    Light(u8),
+    /// Toggle portrait / landscape.
+    Rotate,
 }
 
 pub struct Frame {
+    /// Logical orientation; the surface is `size(orientation)`.
+    pub orientation: Orientation,
     pub surface: Surface,
     /// Rects that change per minute (clock, status line).
     pub dynamic: Vec<Rect>,
@@ -84,8 +100,16 @@ pub fn fmt_age(secs: u64) -> String {
     }
 }
 
-pub(crate) fn exit_rect() -> Rect {
-    Rect::new((WIDTH - EXIT_SIZE) as i32, 0, EXIT_SIZE, EXIT_SIZE)
+impl Frame {
+    /// Logical (width, height) of this frame.
+    pub fn size(&self) -> (u32, u32) {
+        (self.surface.width(), self.surface.height())
+    }
+}
+
+/// The exit corner at the logical top-right of a `width`-wide frame.
+pub fn exit_rect(width: u32) -> Rect {
+    Rect::new(width as i32 - EXIT_SIZE as i32, 0, EXIT_SIZE, EXIT_SIZE)
 }
 
 pub(crate) fn contains(r: Rect, x: i32, y: i32) -> bool {
@@ -94,7 +118,7 @@ pub(crate) fn contains(r: Rect, x: i32, y: i32) -> bool {
 
 /// First matching target; `Exit` (the fixed top-right corner) is checked before the frame's own targets.
 pub fn hit_test(frame: &Frame, x: i32, y: i32) -> Option<Target> {
-    if contains(exit_rect(), x, y) {
+    if contains(exit_rect(frame.surface.width()), x, y) {
         return Some(Target::Exit);
     }
     frame

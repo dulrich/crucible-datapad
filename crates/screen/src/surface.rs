@@ -65,6 +65,9 @@ impl Surface {
     pub fn data(&self) -> &[u8] {
         &self.data
     }
+    pub(crate) fn data_mut(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
 
     pub fn pixel(&self, x: u32, y: u32) -> Option<u8> {
         if x >= self.width || y >= self.height {

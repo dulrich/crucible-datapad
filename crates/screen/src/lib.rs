@@ -3,12 +3,17 @@
 mod abi;
 #[cfg(target_os = "linux")]
 mod fb;
+mod orient;
 mod soft;
 mod surface;
 
 pub use abi::{UpdateMode, Waveform};
 #[cfg(target_os = "linux")]
 pub use fb::Framebuffer;
+pub use orient::{
+    to_logical_point, to_logical_rect, to_physical_point, to_physical_rect, Orientation, Oriented,
+    LANDSCAPE_CLOCKWISE,
+};
 pub use soft::{Software, UpdateRecord};
 pub use surface::{Rect, Surface};
 

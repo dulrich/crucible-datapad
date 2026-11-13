@@ -1,12 +1,12 @@
 //! Cards dashboard (layout follows `references/spikes/2026-11-12-cards`).
 
+use crate::controls::{strip, STRIP_W};
 use crate::text::{Fonts, Weight};
-use crate::{frame_rect, CardId, Feed, Frame, Target, HEIGHT, WIDTH};
+use crate::{frame_rect, size, CardId, Feed, Frame, Orientation, Target};
 use feeds::models::{Daily, Forecast, RateLimits, ReadingIndex, Status};
 use screen::{Rect, Surface};
 
 const M: i32 = 40;
-const W: i32 = WIDTH as i32;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceStatus {
@@ -27,6 +27,8 @@ pub struct DashboardInput {
     pub daily: Feed<Daily>,
     pub status: Feed<Status>,
     pub reading: Feed<ReadingIndex>,
+    /// Active light segment (0 Moon, 1 Contrast, 2 Sun).
+    pub light: u8,
 }
 
 fn n0(v: Option<f64>) -> String {
@@ -151,14 +153,22 @@ fn moon_words(key: &str) -> String {
     key.replace('-', " ")
 }
 
-pub fn dashboard(fonts: &Fonts, input: &DashboardInput) -> Frame {
+/// The cards dashboard in `orientation`. Portrait stacks the cards; landscape lays them out in two
+/// columns under the same header. The control strip sits at the header's right, below the exit corner.
+pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation) -> Frame {
+    let (fw, fh) = size(orientation);
+    let (wi, hi) = (fw as i32, fh as i32);
     let mut c = Cx {
-        s: Surface::new(WIDTH, HEIGHT, 255),
+        s: Surface::new(fw, fh, 255),
         f: fonts,
         targets: Vec::new(),
     };
     let mut dynamic = Vec::new();
-    let (x, w) = (M, W - 2 * M);
+    let (x, w) = (M, wi - 2 * M);
+    let strip_x = wi - M - STRIP_W;
+
+    // Control strip first: its targets win over the clock card (first match).
+    c.targets.extend(strip(&mut c.s, strip_x, 172, input.light));
 
     // Header: device status line (dynamic), clock (dynamic), date. Stays clear of the exit corner.
     let status_rect = Rect::new(M, 14, 850, 40);
@@ -180,32 +190,47 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput) -> Frame {
         44.0,
         M + 8,
         250,
-        W - 2 * M - 8,
+        strip_x - 16 - (M + 8),
         0x20,
     );
-    c.targets
-        .push((Rect::new(0, 0, WIDTH, 290), Target::Card(CardId::Clock)));
+    c.targets.push((
+        Rect::new(0, 0, (strip_x - 8) as u32, 290),
+        Target::Card(CardId::Clock),
+    ));
 
-    weather_card(&mut c, input, Rect::new(x, 290, w as u32, 470));
-    burn_card(&mut c, input, Rect::new(x, 790, w as u32, 360));
-
-    let hw = ((w - 24) / 2) as u32;
-    fleet_card(&mut c, &input.status, Rect::new(x, 1180, hw, 210));
-    reading_card(
-        &mut c,
-        &input.reading,
-        Rect::new(x + hw as i32 + 24, 1180, hw, 210),
-    );
+    match orientation {
+        Orientation::Portrait => {
+            weather_card(&mut c, input, Rect::new(x, 290, w as u32, 470));
+            burn_card(&mut c, input, Rect::new(x, 790, w as u32, 360));
+            let hw = ((w - 24) / 2) as u32;
+            fleet_card(&mut c, &input.status, Rect::new(x, 1180, hw, 210));
+            reading_card(
+                &mut c,
+                &input.reading,
+                Rect::new(x + hw as i32 + 24, 1180, hw, 210),
+            );
+        }
+        Orientation::Landscape => {
+            let lw = (w - 24) / 2 - 8;
+            let rx = x + lw + 24;
+            let rw = (wi - M - rx) as u32;
+            weather_card(&mut c, input, Rect::new(x, 290, lw as u32, 470));
+            fleet_card(&mut c, &input.status, Rect::new(x, 784, lw as u32, 226));
+            burn_card(&mut c, input, Rect::new(rx, 290, rw, 360));
+            reading_card(&mut c, &input.reading, Rect::new(rx, 674, rw, 336));
+        }
+    }
 
     c.text(
         Weight::Regular,
         "Weather data by Open-Meteo.com",
         22.0,
         M,
-        HEIGHT as i32 - 22,
+        hi - 22,
         0x50,
     );
     Frame {
+        orientation,
         surface: c.s,
         dynamic,
         targets: c.targets,
@@ -279,12 +304,14 @@ fn weather_card(c: &mut Cx, input: &DashboardInput, r: Rect) {
     if let Some(m) = &fc.moon {
         let phase = m.phase.as_deref().map(moon_words).unwrap_or_default();
         let il = m.illumination.map_or(String::new(), |i| pct0(Some(i)));
-        c.right(
+        // Right half only, so a narrow (landscape) card never collides with the condition label.
+        c.fit_right(
             Weight::Regular,
             format!("Moon {phase} {il}").trim_end(),
             30.0,
             rx,
             y + 235,
+            w / 2 - 24,
             0x20,
         );
     }

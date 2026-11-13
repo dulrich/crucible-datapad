@@ -3,9 +3,12 @@ mod common;
 use screen::Rect;
 use std::collections::BTreeMap;
 use ui::{
-    dashboard, hit_test, reading_index, reading_item, CardId, Feed, Fonts, Frame, Target, HEIGHT,
-    WIDTH,
+    away, dashboard, hit_test, reading_index, reading_item, CardId, Feed, Fonts, Frame,
+    Orientation, Target, HEIGHT, WIDTH,
 };
+
+const P: Orientation = Orientation::Portrait;
+const L: Orientation = Orientation::Landscape;
 
 fn fnv1a(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -47,30 +50,45 @@ fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
     long_input.date =
         "Wednesday 30 September with a deliberately overlong date string for the header".into();
     let item = common::item("Three page item", 30);
-    let (_, pages) = reading_item(f, &item, 0);
+    let (_, pages) = reading_item(f, &item, 0, P);
     assert!(pages >= 3, "fixture must span 3+ pages, got {pages}");
     vec![
         (
             "dashboard-fresh",
-            dashboard(f, &common::dashboard_input(Some(30))),
+            dashboard(f, &common::dashboard_input(Some(30)), P),
         ),
         (
             "dashboard-stale",
-            dashboard(f, &common::dashboard_input(Some(7200))),
+            dashboard(f, &common::dashboard_input(Some(7200)), P),
         ),
         (
             "dashboard-missing",
-            dashboard(f, &common::dashboard_input(None)),
+            dashboard(f, &common::dashboard_input(None), P),
         ),
-        ("dashboard-long-title", dashboard(f, &long_input)),
-        ("reading-item-long-title", reading_item(f, &long, 0).0),
-        ("reading-item-p1", reading_item(f, &item, 0).0),
-        ("reading-item-last", reading_item(f, &item, pages - 1).0),
-        ("reading-index", reading_index(f, &idx_feed(12), 0).0),
+        ("dashboard-long-title", dashboard(f, &long_input, P)),
+        ("reading-item-long-title", reading_item(f, &long, 0, P).0),
+        ("reading-item-p1", reading_item(f, &item, 0, P).0),
+        ("reading-item-last", reading_item(f, &item, pages - 1, P).0),
+        ("reading-index", reading_index(f, &idx_feed(12), 0, P).0),
         (
             "reading-index-missing",
-            reading_index(f, &Feed::Missing(None), 0).0,
+            reading_index(f, &Feed::Missing(None), 0, P).0,
         ),
+        (
+            "dashboard-fresh-landscape",
+            dashboard(f, &common::dashboard_input(Some(30)), L),
+        ),
+        (
+            "dashboard-missing-landscape",
+            dashboard(f, &common::dashboard_input(None), L),
+        ),
+        (
+            "reading-index-landscape",
+            reading_index(f, &idx_feed(12), 0, L).0,
+        ),
+        ("reading-item-p1-landscape", reading_item(f, &item, 0, L).0),
+        ("away-portrait", away(f, P, "14:05")),
+        ("away-landscape", away(f, L, "14:05")),
     ]
 }
 
@@ -81,8 +99,9 @@ fn goldens() {
     for (n, fr) in fixtures(&f) {
         // No ink in the outer margins (text overflow guard).
         let sf = &fr.surface;
-        for y in 0..HEIGHT {
-            for x in (0..32).chain(WIDTH - 32..WIDTH) {
+        let (w, h) = fr.size();
+        for y in 0..h {
+            for x in (0..32).chain(w - 32..w) {
                 assert_eq!(sf.pixel(x, y), Some(255), "{n}: ink in margin at ({x},{y})");
             }
         }
@@ -108,13 +127,13 @@ fn goldens() {
 #[test]
 fn rendering_is_deterministic() {
     let f = Fonts::embedded();
-    let a = hash(&dashboard(&f, &common::dashboard_input(Some(30))));
-    let b = hash(&dashboard(&f, &common::dashboard_input(Some(30))));
+    let a = hash(&dashboard(&f, &common::dashboard_input(Some(30)), P));
+    let b = hash(&dashboard(&f, &common::dashboard_input(Some(30)), P));
     assert_eq!(a, b);
     let item = common::item("x", 20);
     assert_eq!(
-        hash(&reading_item(&f, &item, 1).0),
-        hash(&reading_item(&f, &item, 1).0)
+        hash(&reading_item(&f, &item, 1, P).0),
+        hash(&reading_item(&f, &item, 1, P).0)
     );
 }
 
@@ -123,7 +142,7 @@ fn states_differ_visibly() {
     let f = Fonts::embedded();
     let h: Vec<u64> = [Some(30), Some(7200), None]
         .iter()
-        .map(|a| hash(&dashboard(&f, &common::dashboard_input(*a))))
+        .map(|a| hash(&dashboard(&f, &common::dashboard_input(*a), P)))
         .collect();
     assert!(h[0] != h[1] && h[1] != h[2] && h[0] != h[2]);
 }
@@ -135,7 +154,7 @@ fn center(r: Rect) -> (i32, i32) {
 #[test]
 fn dashboard_hit_testing() {
     let f = Fonts::embedded();
-    let fr = dashboard(&f, &common::dashboard_input(Some(30)));
+    let fr = dashboard(&f, &common::dashboard_input(Some(30)), P);
     assert_eq!((fr.surface.width(), fr.surface.height()), (WIDTH, HEIGHT));
     // The exit corner wins even over the clock card it overlaps.
     assert_eq!(hit_test(&fr, 1071, 0), Some(Target::Exit));
@@ -168,7 +187,7 @@ fn dashboard_hit_testing() {
 #[test]
 fn reading_index_hit_testing() {
     let f = Fonts::embedded();
-    let (fr, pages) = reading_index(&f, &idx_feed(12), 0);
+    let (fr, pages) = reading_index(&f, &idx_feed(12), 0, P);
     assert_eq!(pages, 2);
     let rows: Vec<_> = fr
         .targets
@@ -186,7 +205,7 @@ fn reading_index_hit_testing() {
     assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
     assert_eq!(hit_test(&fr, 1000, 80), Some(Target::Exit));
     // Page 2 lists the rest; out-of-range pages clamp.
-    let (fr2, _) = reading_index(&f, &idx_feed(12), 99);
+    let (fr2, _) = reading_index(&f, &idx_feed(12), 99, P);
     let ids: Vec<_> = fr2
         .targets
         .iter()
@@ -199,7 +218,7 @@ fn reading_index_hit_testing() {
         })
         .collect();
     assert_eq!(ids, ["item-7", "item-8", "item-9", "item-10", "item-11"]);
-    let (_, empty_pages) = reading_index(&f, &Feed::Missing(None), 0);
+    let (_, empty_pages) = reading_index(&f, &Feed::Missing(None), 0, P);
     assert_eq!(empty_pages, 1);
 }
 
@@ -207,7 +226,7 @@ fn reading_index_hit_testing() {
 fn item_page_zones() {
     let f = Fonts::embedded();
     let item = common::item("Zones", 30);
-    let (fr, pages) = reading_item(&f, &item, 1);
+    let (fr, pages) = reading_item(&f, &item, 1, P);
     assert!(pages >= 3);
     assert_eq!(hit_test(&fr, 100, 700), Some(Target::PrevPage));
     assert_eq!(hit_test(&fr, 536, 700), None);
@@ -215,10 +234,10 @@ fn item_page_zones() {
     assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
     assert_eq!(hit_test(&fr, 1000, 100), Some(Target::Exit));
     // Pages differ; out-of-range clamps to the last page.
-    assert_ne!(hash(&reading_item(&f, &item, 0).0), hash(&fr));
+    assert_ne!(hash(&reading_item(&f, &item, 0, P).0), hash(&fr));
     assert_eq!(
-        hash(&reading_item(&f, &item, pages + 5).0),
-        hash(&reading_item(&f, &item, pages - 1).0)
+        hash(&reading_item(&f, &item, pages + 5, P).0),
+        hash(&reading_item(&f, &item, pages - 1, P).0)
     );
 }
 
@@ -276,5 +295,106 @@ fn card_bottoms_clear_of_text() {
         fetched_at: 0,
         age_secs: 1,
     });
-    assert_card_bottoms_clear("fleet-many", &dashboard(&f, &input));
+    assert_card_bottoms_clear("fleet-many", &dashboard(&f, &input, P));
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w as i32
+        && b.x < a.x + a.w as i32
+        && a.y < b.y + b.h as i32
+        && b.y < a.y + a.h as i32
+}
+
+#[test]
+fn control_strip_hit_testing_both_orientations() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let fr = dashboard(&f, &common::dashboard_input(Some(30)), o);
+        assert_eq!(fr.size(), ui::size(o));
+        let exit = Rect::new(fr.size().0 as i32 - 160, 0, 160, 160);
+        let mut want: Vec<Target> = (0..=2).map(Target::Light).collect();
+        want.push(Target::Rotate);
+        for t in want {
+            let (r, _) = fr.targets.iter().find(|(_, x)| *x == t).unwrap();
+            assert!(r.h >= 96, "{o:?} {t:?} too short");
+            assert!(!overlaps(*r, exit), "{o:?} {t:?} in exit corner");
+            for (cr, ct) in &fr.targets {
+                if matches!(ct, Target::Card(_)) {
+                    assert!(!overlaps(*r, *cr), "{o:?} {t:?} overlaps {ct:?}");
+                }
+            }
+            for d in &fr.dynamic {
+                assert!(!overlaps(*r, *d), "{o:?} {t:?} overlaps dynamic {d:?}");
+            }
+            let (x, y) = center(*r);
+            assert_eq!(hit_test(&fr, x, y), Some(t));
+        }
+    }
+}
+
+#[test]
+fn landscape_exit_is_logical_top_right() {
+    let f = Fonts::embedded();
+    let fr = dashboard(&f, &common::dashboard_input(Some(30)), L);
+    assert_eq!(hit_test(&fr, 1447, 0), Some(Target::Exit));
+    assert_eq!(hit_test(&fr, 1288, 159), Some(Target::Exit));
+    assert_ne!(hit_test(&fr, 1287, 159), Some(Target::Exit));
+    assert_ne!(hit_test(&fr, 1071, 0), Some(Target::Exit));
+    let (it, _) = reading_item(&f, &common::item("x", 20), 0, L);
+    assert_eq!(hit_test(&it, 1400, 100), Some(Target::Exit));
+}
+
+#[test]
+fn landscape_dashboard_cards_clear_and_hit() {
+    let f = Fonts::embedded();
+    for age in [Some(30), Some(7200), None] {
+        let fr = dashboard(&f, &common::dashboard_input(age), L);
+        assert_card_bottoms_clear("landscape", &fr);
+        let cards: Vec<_> = fr
+            .targets
+            .iter()
+            .filter(|(_, t)| matches!(t, Target::Card(_)))
+            .collect();
+        assert_eq!(cards.len(), 5);
+        for (i, (a, ta)) in cards.iter().enumerate() {
+            let (x, y) = center(*a);
+            assert_eq!(hit_test(&fr, x, y).as_ref(), Some(ta));
+            assert!(a.x + a.w as i32 <= 1448 && a.y + a.h as i32 <= 1072 - 40);
+            for (b, _) in &cards[i + 1..] {
+                assert!(!overlaps(*a, *b), "{ta:?} overlaps");
+            }
+        }
+    }
+}
+
+#[test]
+fn landscape_reader_paginates() {
+    let f = Fonts::embedded();
+    let item = common::item("Long", 30);
+    let (_, pp) = reading_item(&f, &item, 0, P);
+    let (fr, pl) = reading_item(&f, &item, 0, L);
+    assert!(pl > 1 && pl > pp, "landscape {pl} pages vs portrait {pp}");
+    assert_eq!(fr.size(), (1448, 1072));
+    assert_eq!(hit_test(&fr, 100, 600), Some(Target::PrevPage));
+    assert_eq!(hit_test(&fr, 1300, 600), Some(Target::NextPage));
+    let (ix, ipages) = reading_index(&f, &idx_feed(12), 0, L);
+    assert_eq!(ipages, 3);
+    let rows = ix
+        .targets
+        .iter()
+        .filter(|(_, t)| matches!(t, Target::ReadingRow(_)))
+        .count();
+    assert_eq!(rows, 4);
+}
+
+#[test]
+fn away_is_static() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let fr = away(&f, o, "14:05");
+        assert_eq!(fr.size(), ui::size(o));
+        assert!(fr.targets.is_empty() && fr.dynamic.is_empty());
+        assert!(fr.surface.data().iter().any(|&b| b < 128));
+        assert_eq!(hit_test(&fr, 500, 900), None);
+    }
 }
