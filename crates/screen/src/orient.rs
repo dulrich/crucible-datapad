@@ -105,14 +105,6 @@ impl<S: Screen> Oriented<S> {
         &self.inner
     }
 
-    pub fn inner_mut(&mut self) -> &mut S {
-        &mut self.inner
-    }
-
-    pub fn into_inner(self) -> S {
-        self.inner
-    }
-
     fn phys(&self) -> (u32, u32) {
         let g = self.inner.geometry();
         (g.width, g.height)
@@ -151,9 +143,9 @@ impl<S: Screen> Screen for Oriented<S> {
             self.scratch = Some(Surface::new(pw, ph, WHITE));
         }
         let scratch = self.scratch.as_mut().expect("scratch allocated");
-        let ss = surface.stride() as usize;
+        let ss = surface.width() as usize;
         let src = surface.data();
-        let ds = scratch.stride() as usize;
+        let ds = scratch.width() as usize;
         let dst = scratch.data_mut();
         for ly in y..y + h {
             for lx in x..x + w {

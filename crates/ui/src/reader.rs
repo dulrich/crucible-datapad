@@ -726,17 +726,6 @@ impl ItemLayout {
     }
 }
 
-/// One page of an unmarked item without image buffers (every image draws its placeholder);
-/// lays the item out for just this call.
-pub fn reading_item(
-    fonts: &Fonts,
-    item: &ReadingItem,
-    page: usize,
-    orientation: Orientation,
-) -> Frame {
-    ItemLayout::new(fonts, item, orientation, &|_| None).page_frame(fonts, page, false)
-}
-
 fn draw_image(g: Geo, f: &Fonts, s: &mut Surface, img: &Img, y: i32, h: i32) {
     match &img.pixels {
         Some((w, ph, data)) => {

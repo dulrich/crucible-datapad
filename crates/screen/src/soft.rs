@@ -34,14 +34,6 @@ impl Software {
     pub fn buffer(&self) -> &Surface {
         &self.buf
     }
-
-    pub fn to_pgm_bytes(&self) -> Vec<u8> {
-        self.buf.to_pgm_bytes()
-    }
-
-    pub fn write_pgm(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
-        self.buf.write_pgm(path)
-    }
 }
 
 impl Screen for Software {
@@ -49,7 +41,7 @@ impl Screen for Software {
         Geometry {
             width: self.buf.width(),
             height: self.buf.height(),
-            stride: self.buf.stride(),
+            stride: self.buf.width(),
         }
     }
 

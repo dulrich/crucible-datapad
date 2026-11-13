@@ -19,7 +19,7 @@ pub const POLL: Duration = Duration::from_secs(10);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
-/// Largest accepted `POST` body (`{"read":true}` is 14 bytes).
+/// Largest accepted `POST` body (`{"read":true}` is 13 bytes).
 pub const MAX_BODY_BYTES: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]

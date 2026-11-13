@@ -6,7 +6,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// Bodies larger than this are rejected (device memory guard).
-pub const MAX_BODY: usize = 8 * 1024 * 1024;
+const MAX_BODY: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Response {
@@ -53,7 +53,7 @@ fn io_err(e: std::io::Error) -> HttpError {
 }
 
 /// Split `http://host[:port]/path?query` into (host, port, path-and-query).
-pub fn parse_url(url: &str) -> Result<(String, u16, String), HttpError> {
+fn parse_url(url: &str) -> Result<(String, u16, String), HttpError> {
     if url.starts_with("https://") {
         return Err(HttpError::Url(
             "https:// is not supported (plain http only)".into(),
@@ -83,11 +83,6 @@ pub fn parse_url(url: &str) -> Result<(String, u16, String), HttpError> {
         ));
     }
     Ok((host.to_string(), port, path.to_string()))
-}
-
-/// GET without authentication.
-pub fn get(url: &str, timeout: Duration) -> Result<Response, HttpError> {
-    get_with(url, timeout, None)
 }
 
 /// GET with an optional bearer token. `timeout` bounds connect and each read.
@@ -153,7 +148,7 @@ fn find(h: &[u8], n: &[u8]) -> Option<usize> {
 }
 
 /// Parse a complete raw response (the connection was read to EOF).
-pub fn parse_response(raw: &[u8]) -> Result<Response, HttpError> {
+fn parse_response(raw: &[u8]) -> Result<Response, HttpError> {
     let mal = |s: &str| HttpError::Malformed(s.to_string());
     let hend = find(raw, b"\r\n\r\n").ok_or_else(|| mal("no header terminator"))?;
     let head = std::str::from_utf8(&raw[..hend]).map_err(|_| mal("non-UTF-8 headers"))?;
@@ -235,6 +230,10 @@ mod tests {
     use std::thread;
 
     const T: Duration = Duration::from_secs(2);
+
+    fn get(url: &str, timeout: Duration) -> Result<Response, HttpError> {
+        get_with(url, timeout, None)
+    }
 
     /// Serve one connection: capture the request head, write `reply`, optionally stall.
     fn serve(reply: Vec<u8>, stall: bool) -> (String, mpsc::Receiver<String>) {

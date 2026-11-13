@@ -251,7 +251,8 @@ impl Session {
     }
 
     /// A finished Refresh (worker result): clear busy, note Wi-Fi, set `last_refresh`, evict images
-    /// and confirmed marks the new index no longer lists. Returns the index ids in order.
+    /// the cached index no longer lists (on every outcome, success or failure), and on success
+    /// prune confirmed marks it no longer lists. Returns the index ids in order.
     fn refresh_done(&mut self, r: &Result<(), String>) -> Vec<String> {
         self.busy = false;
         match r {
@@ -739,7 +740,8 @@ mod tests {
         );
         let f = s.frame.as_ref().unwrap();
         assert_eq!(f.orientation, Orientation::Landscape);
-        let fresh = ui::reading_item(&s.fonts, &item, 0, Orientation::Landscape);
+        let fresh = ui::ItemLayout::new(&s.fonts, &item, Orientation::Landscape, &|_| None)
+            .page_frame(&s.fonts, 0, false);
         assert_eq!(f.surface.data(), fresh.surface.data());
         assert_eq!(f.pages, fresh.pages);
         // Opening again (even the same id) rebuilds.

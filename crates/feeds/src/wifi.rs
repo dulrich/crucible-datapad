@@ -7,12 +7,12 @@ use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-pub const CMD_PUBLISHER: &str = "com.lab126.cmd";
-pub const WIRELESS_ENABLE: &str = "wirelessEnable";
-pub const WIFID_PUBLISHER: &str = "com.lab126.wifid";
-pub const CM_STATE: &str = "cmState";
-pub const CONNECTED: &str = "CONNECTED";
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const CMD_PUBLISHER: &str = "com.lab126.cmd";
+const WIRELESS_ENABLE: &str = "wirelessEnable";
+const WIFID_PUBLISHER: &str = "com.lab126.wifid";
+const CM_STATE: &str = "cmState";
+const CONNECTED: &str = "CONNECTED";
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_POLL: Duration = Duration::from_millis(500);
 
 pub trait Lipc {

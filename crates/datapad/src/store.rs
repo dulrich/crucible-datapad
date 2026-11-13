@@ -293,8 +293,8 @@ pub fn stale_image_dirs(present: &[String], keep: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Policy: after a successful reading-index refresh, remove `cache/img/<id>/` for every id not in
-/// the new index. Only real (non-symlink) directories directly under `cache/img/` are removed.
+/// Policy: after every finished refresh (success or failure), remove `cache/img/<id>/` for every
+/// id not in the cached reading index (the caller runs this whenever that index is readable). Only real (non-symlink) directories directly under `cache/img/` are removed.
 pub fn evict_images(cache_dir: &Path, keep: &[String]) {
     let root = cache_dir.join(IMG_DIR);
     let Ok(rd) = std::fs::read_dir(&root) else {

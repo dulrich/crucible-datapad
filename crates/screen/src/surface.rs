@@ -79,7 +79,7 @@ pub(crate) fn copy_rect(
     let Some((x, y, w, h)) = rect.clip(src.width.min(dst_w), src.height.min(dst_h)) else {
         return;
     };
-    let ss = src.stride as usize;
+    let ss = src.width as usize;
     for r in y..y + h {
         let d = dst_base + r * dst_stride + x;
         dst[d..d + w].copy_from_slice(&src.data[r * ss + x..r * ss + x + w]);
@@ -90,17 +90,15 @@ pub(crate) fn copy_rect(
 pub struct Surface {
     width: u32,
     height: u32,
-    stride: u32,
     data: Vec<u8>,
 }
 
 impl Surface {
-    /// New surface filled with `gray`; stride equals width.
+    /// New surface filled with `gray`; rows are packed, so the stride is the width.
     pub fn new(width: u32, height: u32, gray: u8) -> Surface {
         Surface {
             width,
             height,
-            stride: width,
             data: vec![gray; width as usize * height as usize],
         }
     }
@@ -110,9 +108,6 @@ impl Surface {
     }
     pub fn height(&self) -> u32 {
         self.height
-    }
-    pub fn stride(&self) -> u32 {
-        self.stride
     }
     pub fn data(&self) -> &[u8] {
         &self.data
@@ -125,7 +120,7 @@ impl Surface {
         if x >= self.width || y >= self.height {
             return None;
         }
-        Some(self.data[y as usize * self.stride as usize + x as usize])
+        Some(self.data[y as usize * self.width as usize + x as usize])
     }
 
     /// Fill `rect` with `gray`, clipped to the surface (out-of-range is a no-op).
@@ -133,7 +128,7 @@ impl Surface {
         let Some((x, y, w, h)) = rect.clip(self.width, self.height) else {
             return;
         };
-        let stride = self.stride as usize;
+        let stride = self.width as usize;
         for row in y..y + h {
             self.data[row * stride + x..row * stride + x + w].fill(gray);
         }
@@ -141,7 +136,7 @@ impl Surface {
 
     /// Copy `rect` from `src` into this surface at the same coordinates, clipped to both surfaces.
     pub fn copy_rect_from(&mut self, src: &Surface, rect: Rect) {
-        let (stride, w, h) = (self.stride as usize, self.width, self.height);
+        let (stride, w, h) = (self.width as usize, self.width, self.height);
         copy_rect(&mut self.data, 0, stride, w, h, src, rect);
     }
 
@@ -158,7 +153,7 @@ impl Surface {
         };
         let sx = (x as i64 - dst_x as i64) as usize;
         let sy = (y as i64 - dst_y as i64) as usize;
-        let stride = self.stride as usize;
+        let stride = self.width as usize;
         for r in 0..h {
             let s = (sy + r) * src_w as usize + sx;
             self.data[(y + r) * stride + x..(y + r) * stride + x + w]
@@ -178,7 +173,7 @@ impl Surface {
         };
         let sx = (x as i64 - dst_x as i64) as usize;
         let sy = (y as i64 - dst_y as i64) as usize;
-        let stride = self.stride as usize;
+        let stride = self.width as usize;
         for r in 0..ch {
             let s = (sy + r) * w as usize + sx;
             let d = (y + r) * stride + x;
@@ -195,7 +190,7 @@ impl Surface {
     pub fn to_pgm_bytes(&self) -> Vec<u8> {
         let mut out = format!("P5\n{} {}\n255\n", self.width, self.height).into_bytes();
         for row in 0..self.height as usize {
-            let s = row * self.stride as usize;
+            let s = row * self.width as usize;
             out.extend_from_slice(&self.data[s..s + self.width as usize]);
         }
         out

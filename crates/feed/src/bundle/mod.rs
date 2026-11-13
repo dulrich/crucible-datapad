@@ -6,7 +6,7 @@ mod build;
 mod image;
 mod select;
 
-pub use build::{build, build_with, item_id, item_rev, NoteCache, NOTE_CACHE_MAX_AGE};
+pub use build::{build_with, item_id, item_rev, NoteCache, NOTE_CACHE_MAX_AGE};
 pub use image::{dither16, encode_pgm, MAX_IMAGES_PER_ITEM, MAX_IMG_H, MAX_IMG_W};
 pub use select::{
     candidates, day_note_paths, default_sources, merge, parse_source, row_counts, row_is_open,
@@ -85,6 +85,11 @@ fn stamp(p: &Path) -> Option<Stamp> {
 mod testkit {
     use super::*;
     use std::fs;
+
+    /// Renders the bundle for `cands` under `vault` at time `now` with a fresh note cache.
+    pub fn build(cands: &[Candidate], vault: &Path, now: u64) -> Bundle {
+        build_with(cands, vault, now, &mut NoteCache::default())
+    }
 
     pub fn vault_dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("dpfeed-bundle-{}-{name}", std::process::id()));

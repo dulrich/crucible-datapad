@@ -169,9 +169,8 @@ pub(super) fn process_images(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bundle::build::build;
     use crate::bundle::item_id;
-    use crate::bundle::testkit::{cand, pgm_dims, vault_dir};
+    use crate::bundle::testkit::{build, cand, pgm_dims, vault_dir};
     use std::fs;
 
     #[test]

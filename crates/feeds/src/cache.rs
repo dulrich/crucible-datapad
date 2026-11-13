@@ -54,7 +54,7 @@ impl<T> Cached<T> {
     }
 }
 
-pub fn is_stale(age_secs: u64, max_age_secs: u64) -> bool {
+fn is_stale(age_secs: u64, max_age_secs: u64) -> bool {
     age_secs > max_age_secs
 }
 

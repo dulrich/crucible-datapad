@@ -5,9 +5,20 @@ use feeds::cache::Cached;
 use feeds::models::*;
 use std::collections::HashSet;
 use ui::{
-    away, dashboard, reading_index, reading_item, DashboardInput, DeviceStatus, Feed, Fonts, Frame,
-    Gray, ItemLayout, Orientation, ReadingEntry, ReadingIndex,
+    away, dashboard, reading_index, DashboardInput, DeviceStatus, Feed, Fonts, Frame, Gray,
+    ItemLayout, Orientation, ReadingEntry, ReadingIndex,
 };
+
+/// One page of an unmarked item without image buffers (every image draws its placeholder);
+/// lays the item out for just this call.
+pub fn reading_item(
+    fonts: &Fonts,
+    item: &ReadingItem,
+    page: usize,
+    orientation: Orientation,
+) -> Frame {
+    ItemLayout::new(fonts, item, orientation, &|_| None).page_frame(fonts, page, false)
+}
 
 fn cached<T>(value: T, age_secs: u64) -> Cached<T> {
     Cached {

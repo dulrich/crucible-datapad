@@ -1,11 +1,11 @@
 mod common;
 
-use common::{busy_input, fixtures, ids, idx_feed, none, L, P};
+use common::{busy_input, fixtures, ids, idx_feed, none, reading_item, L, P};
 use screen::Rect;
 use std::collections::BTreeMap;
 use ui::{
-    away, busy_rects, dashboard, hit_test, reading_index, reading_item, CardId, Feed, Fonts, Frame,
-    ItemLayout, Target, HEIGHT, WIDTH,
+    away, busy_rects, dashboard, hit_test, reading_index, CardId, Feed, Fonts, Frame, ItemLayout,
+    Target, HEIGHT, WIDTH,
 };
 
 fn fnv1a(data: &[u8]) -> u64 {

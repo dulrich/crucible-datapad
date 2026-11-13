@@ -19,7 +19,7 @@ Kindle PW3 device measurement kit. Logs go to --log-dir (default /mnt/us/datapad
 commands:\n\
   input [--seconds N] [--log-dir D]       enumerate input nodes, record raw events (default 30 s)\n\
   waveforms [--log-dir D]                 every waveform x {PARTIAL,FULL}, ghosting run, GC16 clean-up\n\
-  takeover-screen [--timeout S] [--log-dir D]  draw the takeover screen, wait for a tap (default 60 s)\n\
+  takeover-screen [--timeout S] [--log-dir D]  draw the takeover screen, wait for any key or touch event (default 60 s)\n\
   ota-check [--root R]                    exit 0 only if the OTA binaries are blocked, else 3\n\
   sample [--minutes N] [--log-dir D]      log clock, uptime and battery every 60 s\n\
 \n\

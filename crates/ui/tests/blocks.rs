@@ -1,7 +1,8 @@
 mod common;
 
+use common::reading_item;
 use feeds::models::{Block, BlockKind};
-use ui::{parse_pgm, reading_item, Fonts, Gray, ItemLayout, Orientation};
+use ui::{parse_pgm, Fonts, Gray, ItemLayout, Orientation};
 
 const P: Orientation = Orientation::Portrait;
 

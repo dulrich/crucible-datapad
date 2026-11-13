@@ -1,4 +1,4 @@
-//! Bundle building: item ids and revisions, the per-note render cache, `build`/`build_with`.
+//! Bundle building: item ids and revisions, the per-note render cache, `build_with`.
 
 use super::image::process_images;
 use super::select::day_string;
@@ -36,11 +36,6 @@ pub fn item_rev(doc: &str, imgs: &[Vec<u8>]) -> String {
         h = fnv1a(h, i);
     }
     format!("{h:016x}")
-}
-
-/// Reads each candidate's note under `vault` and renders the bundle at time `now` (epoch secs).
-pub fn build(cands: &[Candidate], vault: &Path, now: u64) -> Bundle {
-    build_with(cands, vault, now, &mut NoteCache::default())
 }
 
 /// One note's rendered output and what it was rendered from.
@@ -172,7 +167,7 @@ pub fn build_with(cands: &[Candidate], vault: &Path, now: u64, cache: &mut NoteC
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bundle::testkit::{cand, vault_dir};
+    use crate::bundle::testkit::{build, cand, vault_dir};
     use serde_json::json;
     use std::fs;
 

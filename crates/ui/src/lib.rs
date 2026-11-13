@@ -12,12 +12,11 @@ pub use screen::Orientation;
 use screen::{Rect, Surface};
 
 pub use away::away;
-pub use controls::LIGHT_SEGMENTS;
 pub use dashboard::{busy_rects, dashboard, DashboardInput, DeviceStatus};
 pub use feeds::models::{
     Daily, Forecast, Host, RateLimits, ReadingEntry, ReadingIndex, ReadingItem, Status,
 };
-pub use reader::{parse_pgm, reading_index, reading_item, Gray, ItemLayout};
+pub use reader::{parse_pgm, reading_index, Gray, ItemLayout};
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
 
 pub const WIDTH: u32 = 1072;
@@ -97,7 +96,7 @@ impl<T> Feed<T> {
 }
 
 /// Coarse age: "now", "N min", "N h", "N d".
-pub fn fmt_age(secs: u64) -> String {
+fn fmt_age(secs: u64) -> String {
     match secs {
         0..=59 => "now".to_string(),
         60..=3599 => format!("{} min", secs / 60),
