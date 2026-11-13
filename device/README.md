@@ -1,6 +1,6 @@
 # device kit
 
-Measurement kit for the Kindle PW3 (WP-4 device session). `scripts/deploy.sh` copies the binary to `/mnt/us/datapad/bin/`, the launchers to `/mnt/us/documents/` (they show up as Library items) and the inner scripts to `/mnt/us/datapad/sh/`. Logs land in `/mnt/us/datapad/logs/`; every probe copies the binary to `/tmp` first and nothing writes outside `/mnt/us` and `/tmp`.
+Measurement kit for the Kindle PW3 (datapad-foundation WP-4 device session), now **frozen**: `scripts/deploy.sh` deploys only the product launcher `datapad.sh`. To re-run a probe, copy its launcher to `/mnt/us/documents/` and any inner script to `/mnt/us/datapad/sh/` by hand, then delete them afterwards. Logs land in `/mnt/us/datapad/logs/`; every probe copies the binary to `/tmp` first and nothing writes outside `/mnt/us` and `/tmp`.
 
 ## Tap order
 

@@ -17,7 +17,8 @@ usage: scripts/deploy.sh
 
 Copies target/armv7-unknown-linux-musleabi/release/{datapad,datapad-probe} to <vol>/datapad/bin/,
 device/config.example.json to <vol>/datapad/, and
-device/launchers/*.sh to <vol>/documents/, device/sh/*.sh to <vol>/datapad/sh/, runs sync, and prints the eject command.
+the product launcher device/launchers/datapad.sh to <vol>/documents/, runs sync, and prints the eject command.
+The frozen probe launchers (device/launchers/datapad-*.sh, device/sh/) are not deployed; copy one by hand for a spike.
 The volume is $DATAPAD_KINDLE_MOUNT, else the mounted filesystem labelled "Kindle".
 Refuses (non-zero) when none is mounted. Never unmounts or powers off anything.
 USAGE
@@ -63,20 +64,9 @@ for b in datapad datapad-probe; do
   cp "$f" "$vol/datapad/bin/"
 done
 cp device/config.example.json "$vol/datapad/config.example.json"
-if [ -d device/launchers ]; then
-  mkdir -p "$vol/documents"
-  for f in device/launchers/*.sh; do
-    [ -f "$f" ] || continue
-    cp "$f" "$vol/documents/"
-  done
-fi
-if [ -d device/sh ]; then
-  mkdir -p "$vol/datapad/sh"
-  for f in device/sh/*.sh; do
-    [ -f "$f" ] || continue
-    cp "$f" "$vol/datapad/sh/"
-  done
-fi
+# product launcher only: the probe launchers and device/sh/ are frozen tooling, copied by hand for a spike
+mkdir -p "$vol/documents"
+cp device/launchers/datapad.sh "$vol/documents/datapad.sh"
 sync
 echo "deployed to $vol"
 echo "eject (run it yourself): util eject-kindle"
