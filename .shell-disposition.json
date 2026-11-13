@@ -1,6 +1,7 @@
 {
   "exclude": [
-    {"path":"references/spikes/","reason":"frozen device-only reference spikes (busybox ash, run from /mnt/us/documents); the mode guard matches the tracked repo path and needs realpath, so it would refuse them on the Kindle; never executed by any gate. Disposition if ever revived: sh, exec."}
+    {"path":"references/spikes/","reason":"frozen device-only reference spikes (busybox ash, run from /mnt/us/documents); the mode guard matches the tracked repo path and needs realpath, so it would refuse them on the Kindle; never executed by any gate. Disposition if ever revived: sh, exec."},
+    {"path":"device/","reason":"device-only launchers and inner scripts (busybox ash, executed from /mnt/us/documents and /mnt/us/datapad/sh). The gate refuses a pending guard on new scripts, and the real guard needs busybox realpath, unmeasured until datapad-foundation WP-4 (datapad-input.sh logs it). Restore steps use set -u without -e by design. Follow-up: once realpath is measured, re-include as sh/exec with exec-suffix=<basename> and the guard, strict via set -eu plus '|| true' on restore steps."}
   ],
   "entries": [
     {"path":"scripts/deploy.sh","disposition":"sh","modes":["exec"]},

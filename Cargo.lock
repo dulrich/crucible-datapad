@@ -7,5 +7,12 @@ name = "datapad"
 version = "0.1.0"
 
 [[package]]
+name = "datapad-probe"
+version = "0.1.0"
+dependencies = [
+ "screen",
+]
+
+[[package]]
 name = "screen"
 version = "0.1.0"

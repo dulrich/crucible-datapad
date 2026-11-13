@@ -16,7 +16,7 @@ usage: scripts/deploy.sh
        scripts/deploy.sh --build | --version
 
 Copies target/armv7-unknown-linux-musleabi/release/<bins> to <vol>/datapad/bin/ and
-device/launchers/*.sh to <vol>/documents/, runs sync, and prints the eject command.
+device/launchers/*.sh to <vol>/documents/, device/sh/*.sh to <vol>/datapad/sh/, runs sync, and prints the eject command.
 The volume is $DATAPAD_KINDLE_MOUNT, else the mounted filesystem labelled "Kindle".
 Refuses (non-zero) when none is mounted. Never unmounts or powers off anything.
 USAGE
@@ -62,6 +62,13 @@ if [ -d device/launchers ]; then
   for f in device/launchers/*.sh; do
     [ -f "$f" ] || continue
     cp "$f" "$vol/documents/"
+  done
+fi
+if [ -d device/sh ]; then
+  mkdir -p "$vol/datapad/sh"
+  for f in device/sh/*.sh; do
+    [ -f "$f" ] || continue
+    cp "$f" "$vol/datapad/sh/"
   done
 fi
 sync
