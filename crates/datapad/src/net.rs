@@ -795,8 +795,8 @@ mod tests {
         assert!(!needs_fetch(true, Some("1"), Some("1")));
         assert!(needs_fetch(true, Some("2"), Some("1")), "changed rev");
         assert!(needs_fetch(true, Some("2"), None), "cached without a rev");
-        let i: feeds::models::ReadingRevs = serde_json::from_str(
-            r#"{"items":[{"id":"a","title":"t","rev":"00ff"},{"id":"b","title":"u"}]}"#,
+        let i: feeds::models::ReadingIndex = serde_json::from_str(
+            r#"{"items":[{"id":"a","title":"t","publication":null,"minutes":null,"fetchedAt":"x","rev":"00ff"},{"id":"b","title":"u","publication":null,"minutes":null,"fetchedAt":"x"}]}"#,
         )
         .unwrap();
         assert_eq!(i.items[0].rev.as_deref(), Some("00ff"));

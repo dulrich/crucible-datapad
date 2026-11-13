@@ -1,6 +1,7 @@
 //! Markdown note -> block model (front matter, headings, paragraphs, list items, quotes).
 
-use serde::Serialize;
+use feeds::models::BlockKind;
+use std::ops::{Deref, DerefMut};
 
 /// A local or remote image reference found in the note (not serialised).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,51 +12,40 @@ pub struct ImgRef {
     pub wiki: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+/// A wire block ([`feeds::models::Block`]) plus the exporter-only image reference it came from.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Block {
-    pub kind: &'static str,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub text: String,
-    pub level: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub quoted: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub callout_type: Option<String>,
-    /// Image blocks: `Some(None)` serialises as `null` (unrenderable).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub src: Option<Option<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub w: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub h: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub alt: Option<String>,
-    #[serde(skip)]
+    pub wire: feeds::models::Block,
     pub img: Option<ImgRef>,
-    /// Bold spans as half-open char offsets into `text`, sorted and non-overlapping.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub bold: Vec<(u32, u32)>,
 }
 
-fn block(kind: &'static str, text: String, level: Option<u8>) -> Block {
+impl Deref for Block {
+    type Target = feeds::models::Block;
+    fn deref(&self) -> &Self::Target {
+        &self.wire
+    }
+}
+
+impl DerefMut for Block {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.wire
+    }
+}
+
+fn block(kind: BlockKind, text: String, level: Option<u8>) -> Block {
     Block {
-        kind,
-        text,
-        level,
-        quoted: None,
-        callout_type: None,
-        src: None,
-        w: None,
-        h: None,
-        alt: None,
+        wire: feeds::models::Block {
+            kind,
+            text,
+            level,
+            ..Default::default()
+        },
         img: None,
-        bold: Vec::new(),
     }
 }
 
 /// A text block from raw inline markdown: cleaned text plus its bold ranges.
-fn text_block(kind: &'static str, raw: &str, level: Option<u8>) -> Option<Block> {
+fn text_block(kind: BlockKind, raw: &str, level: Option<u8>) -> Option<Block> {
     let (text, bold) = clean_inline_bold(raw);
     if text.is_empty() {
         return None;
@@ -369,8 +359,7 @@ fn image_block(target: &str, alt: &str, wiki: bool) -> Option<Block> {
     if alt.is_empty() {
         alt = "image".into();
     }
-    let mut b = block("image", String::new(), None);
-    b.src = Some(None);
+    let mut b = block(BlockKind::Image, String::new(), None);
     b.alt = Some(alt);
     if !remote {
         b.img = Some(ImgRef {
@@ -576,17 +565,20 @@ fn parse_lines(lines: &[&str]) -> Vec<Block> {
 
     fn flush(blocks: &mut Vec<Block>, buf: &mut String, open: &mut Open, level: Option<u8>) {
         let kind = match open {
-            Open::Paragraph => "paragraph",
-            Open::ListItem => "listItem",
-            Open::Quote => "quote",
-            Open::None => "",
+            Open::Paragraph => BlockKind::Paragraph,
+            Open::ListItem => BlockKind::ListItem,
+            Open::Quote => BlockKind::Quote,
+            Open::None => {
+                buf.clear();
+                return;
+            }
         };
-        if kind.is_empty() {
-            buf.clear();
-            return;
-        }
-        let lvl = if kind == "listItem" { level } else { None };
-        if kind == "quote" {
+        let lvl = if kind == BlockKind::ListItem {
+            level
+        } else {
+            None
+        };
+        if kind == BlockKind::Quote {
             if let Some(b) = text_block(kind, buf, None) {
                 blocks.push(b);
             }
@@ -630,7 +622,7 @@ fn parse_lines(lines: &[&str]) -> Vec<Block> {
         if let Some((lv, text)) = heading(t) {
             flush(&mut blocks, &mut buf, &mut open, level);
             stack.clear();
-            if let Some(b) = text_block("heading", text, Some(lv)) {
+            if let Some(b) = text_block(BlockKind::Heading, text, Some(lv)) {
                 blocks.push(b);
             }
             continue;
@@ -650,12 +642,12 @@ fn parse_lines(lines: &[&str]) -> Vec<Block> {
                         body.push(unquote(lines[idx]));
                         idx += 1;
                     }
-                    let mut b = text_block("callout", &title, None)
-                        .unwrap_or_else(|| block("callout", capitalise(&ty), None));
+                    let mut b = text_block(BlockKind::Callout, &title, None)
+                        .unwrap_or_else(|| block(BlockKind::Callout, capitalise(&ty), None));
                     b.callout_type = Some(ty);
                     blocks.push(b);
                     for mut inner in parse_lines(&body) {
-                        inner.quoted = Some(true);
+                        inner.quoted = true;
                         blocks.push(inner);
                     }
                     continue;
@@ -706,10 +698,10 @@ fn parse_lines(lines: &[&str]) -> Vec<Block> {
 mod tests {
     use super::*;
 
-    fn kt(md: &str) -> Vec<(&'static str, String, Option<u8>)> {
+    fn kt(md: &str) -> Vec<(BlockKind, String, Option<u8>)> {
         to_blocks(md)
             .into_iter()
-            .map(|b| (b.kind, b.text, b.level))
+            .map(|b| (b.wire.kind, b.wire.text, b.wire.level))
             .collect()
     }
 
@@ -719,8 +711,8 @@ mod tests {
         assert_eq!(
             kt(md),
             vec![
-                ("heading", "Head".into(), Some(1)),
-                ("paragraph", "Body line.".into(), None)
+                (BlockKind::Heading, "Head".into(), Some(1)),
+                (BlockKind::Paragraph, "Body line.".into(), None)
             ]
         );
     }
@@ -736,15 +728,15 @@ mod tests {
         assert_eq!(
             kt(md),
             vec![
-                ("heading", "Two".into(), Some(2)),
-                ("paragraph", "first line second line".into(), None),
-                ("listItem", "apple".into(), None),
-                ("listItem", "pear".into(), None),
-                ("listItem", "plum".into(), None),
-                ("listItem", "one".into(), None),
-                ("listItem", "two continued".into(), None),
-                ("quote", "quoted more".into(), None),
-                ("heading", "Six".into(), Some(6)),
+                (BlockKind::Heading, "Two".into(), Some(2)),
+                (BlockKind::Paragraph, "first line second line".into(), None),
+                (BlockKind::ListItem, "apple".into(), None),
+                (BlockKind::ListItem, "pear".into(), None),
+                (BlockKind::ListItem, "plum".into(), None),
+                (BlockKind::ListItem, "one".into(), None),
+                (BlockKind::ListItem, "two continued".into(), None),
+                (BlockKind::Quote, "quoted more".into(), None),
+                (BlockKind::Heading, "Six".into(), Some(6)),
             ]
         );
     }
@@ -756,8 +748,8 @@ mod tests {
         assert_eq!(
             kt(md),
             vec![
-                ("paragraph", "before".into(), None),
-                ("paragraph", "after".into(), None)
+                (BlockKind::Paragraph, "before".into(), None),
+                (BlockKind::Paragraph, "after".into(), None)
             ]
         );
     }
@@ -785,17 +777,29 @@ mod tests {
     fn image_only_paragraph_becomes_image_blocks() {
         let b = to_blocks("![pic](a.png)\n\n![[b.png]]\n");
         assert_eq!(b.len(), 2);
-        assert_eq!((b[0].kind, b[0].alt.as_deref()), ("image", Some("pic")));
-        assert_eq!((b[1].kind, b[1].alt.as_deref()), ("image", Some("b")));
+        assert_eq!(
+            (b[0].kind, b[0].alt.as_deref()),
+            (BlockKind::Image, Some("pic"))
+        );
+        assert_eq!(
+            (b[1].kind, b[1].alt.as_deref()),
+            (BlockKind::Image, Some("b"))
+        );
     }
 
     #[test]
     fn linked_image_becomes_image_block() {
         let b = to_blocks("[![](d/_attachments/x_MD5.png)](https://cdn.test/a,b)\n\ntext\n");
         assert_eq!(b.len(), 2);
-        assert_eq!((b[0].kind, b[0].alt.as_deref()), ("image", Some("x_MD5")));
+        assert_eq!(
+            (b[0].kind, b[0].alt.as_deref()),
+            (BlockKind::Image, Some("x_MD5"))
+        );
         assert_eq!(b[0].img.as_ref().unwrap().path, "d/_attachments/x_MD5.png");
-        assert_eq!((b[1].kind, b[1].text.as_str()), ("paragraph", "text"));
+        assert_eq!(
+            (b[1].kind, b[1].text.as_str()),
+            (BlockKind::Paragraph, "text")
+        );
     }
 
     #[test]
@@ -803,13 +807,13 @@ mod tests {
         assert_eq!(
             kt("keep %% hidden %% this\n\n%% a\nmulti\nline %%\nafter\n"),
             vec![
-                ("paragraph", "keep this".into(), None),
-                ("paragraph", "after".into(), None)
+                (BlockKind::Paragraph, "keep this".into(), None),
+                (BlockKind::Paragraph, "after".into(), None)
             ]
         );
         assert_eq!(
             kt("before\n\n%% never closed\nsecret\n"),
-            vec![("paragraph", "before".into(), None)]
+            vec![(BlockKind::Paragraph, "before".into(), None)]
         );
     }
 
@@ -878,11 +882,11 @@ mod tests {
     fn invisible_characters_stripped() {
         assert_eq!(
             kt("a\u{200B}b\u{FEFF}c\u{2060}d\u{034F}e\u{FE0F}f\u{200F}g\n"),
-            vec![("paragraph", "abcdefg".into(), None)]
+            vec![(BlockKind::Paragraph, "abcdefg".into(), None)]
         );
         assert_eq!(
             kt("x\u{00A0}y\u{2007}z\n"),
-            vec![("paragraph", "x y z".into(), None)]
+            vec![(BlockKind::Paragraph, "x y z".into(), None)]
         );
     }
 
@@ -890,19 +894,19 @@ mod tests {
     fn callout_with_and_without_title() {
         let b =
             to_blocks("> [!tip]- Handy trick\n> body line\n> more\n\n> [!WARNING]\n> careful\n");
-        assert_eq!(b[0].kind, "callout");
+        assert_eq!(b[0].kind, BlockKind::Callout);
         assert_eq!(b[0].text, "Handy trick");
         assert_eq!(b[0].callout_type.as_deref(), Some("tip"));
         assert_eq!(
             (b[1].kind, b[1].text.as_str(), b[1].quoted),
-            ("paragraph", "body line more", Some(true))
+            (BlockKind::Paragraph, "body line more", true)
         );
         assert_eq!(
             (b[2].text.as_str(), b[2].callout_type.as_deref()),
             ("Warning", Some("warning"))
         );
-        assert_eq!(b[3].quoted, Some(true));
-        let v = serde_json::to_value(&b[0]).unwrap();
+        assert!(b[3].quoted);
+        let v = serde_json::to_value(&b[0].wire).unwrap();
         assert_eq!(
             v,
             serde_json::json!({"kind":"callout","text":"Handy trick","level":null,"calloutType":"tip"})
@@ -919,10 +923,10 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("callout", "Title", None, None),
-                ("listItem", "one", None, Some(true)),
-                ("listItem", "two", Some(1), Some(true)),
-                ("quote", "deep", None, Some(true)),
+                (BlockKind::Callout, "Title", None, false),
+                (BlockKind::ListItem, "one", None, true),
+                (BlockKind::ListItem, "two", Some(1), true),
+                (BlockKind::Quote, "deep", None, true),
             ]
         );
     }
@@ -931,7 +935,7 @@ mod tests {
     fn plain_quote_is_not_a_callout() {
         assert_eq!(
             kt("> [not a callout] x\n"),
-            vec![("quote", "[not a callout] x".into(), None)]
+            vec![(BlockKind::Quote, "[not a callout] x".into(), None)]
         );
     }
 
@@ -967,12 +971,12 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("paragraph", "before", None),
-                ("image", "", Some("the alt")),
-                ("paragraph", "mid", None),
-                ("image", "", Some("cap")),
-                ("paragraph", "after", None),
-                ("image", "", Some("d")),
+                (BlockKind::Paragraph, "before", None),
+                (BlockKind::Image, "", Some("the alt")),
+                (BlockKind::Paragraph, "mid", None),
+                (BlockKind::Image, "", Some("cap")),
+                (BlockKind::Paragraph, "after", None),
+                (BlockKind::Image, "", Some("d")),
             ]
         );
         assert_eq!(
@@ -989,7 +993,7 @@ mod tests {
                 wiki: true
             })
         );
-        let v = serde_json::to_value(&b[1]).unwrap();
+        let v = serde_json::to_value(&b[1].wire).unwrap();
         assert_eq!(
             v,
             serde_json::json!({"kind":"image","level":null,"src":null,"alt":"the alt"})
@@ -1001,8 +1005,8 @@ mod tests {
         let b = to_blocks(
             "![r](https://x.test/p.png)\n\nsee ![[note]] and [l](a.png) and ![x](doc.pdf) end\n",
         );
-        assert_eq!(b[0].kind, "image");
-        assert_eq!(b[0].src, Some(None));
+        assert_eq!(b[0].kind, BlockKind::Image);
+        assert_eq!(b[0].src, None);
         assert_eq!(b[0].img, None);
         assert_eq!(b.len(), 2);
         assert_eq!(b[1].text, "see and l and end");
@@ -1012,7 +1016,7 @@ mod tests {
     fn hash_without_space_is_paragraph() {
         assert_eq!(
             kt("#tag line\n"),
-            vec![("paragraph", "#tag line".into(), None)]
+            vec![(BlockKind::Paragraph, "#tag line".into(), None)]
         );
     }
 }

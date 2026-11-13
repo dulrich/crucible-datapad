@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use feeds::cache::{now_secs, Cache, CacheError, Cached};
 use feeds::http::{get_with, post_json_with, HttpError};
-use feeds::models::{parse_daily, BlockKind, ReadingRevs};
+pub use feeds::models::item_key;
+use feeds::models::{parse_daily, parse_image_src, valid_item_id, BlockKind};
 use screen::{Framebuffer, Orientation, Oriented, Rect, Screen, UpdateMode, Waveform};
 use ui::{
     CardId, DashboardInput, DeviceStatus, Feed, Fonts, Frame, ReadingIndex, ReadingItem, Target,
@@ -185,10 +186,6 @@ pub fn classify<T>(r: Result<Option<Cached<T>>, CacheError>, stale_after: u64) -
     }
 }
 
-pub fn item_key(id: &str) -> String {
-    format!("reading-item-{id}")
-}
-
 /// Fetch jobs `(cache key, url, bearer)` for one refresh.
 pub fn jobs(cfg: &Config, today: &str) -> Vec<(String, String, Option<String>)> {
     let mut v = vec![
@@ -232,7 +229,7 @@ pub const K_REVS: &str = "reading-revs";
 
 /// `id -> rev` of the cached reading index (`None` = the exporter sent no rev).
 fn index_revs(cache: &Cache) -> Option<HashMap<String, Option<String>>> {
-    let c = cache.read::<ReadingRevs>(K_READING).ok().flatten()?;
+    let c = cache.read::<ReadingIndex>(K_READING).ok().flatten()?;
     Some(c.value.items.into_iter().map(|e| (e.id, e.rev)).collect())
 }
 
@@ -306,7 +303,7 @@ impl Net for DeviceNet {
         let Some(base) = self.cfg.reading_base().map(str::to_string) else {
             return fail;
         };
-        if !id_ok(id) {
+        if !valid_item_id(id) {
             logf!("item {id:?}: refusing id");
             return fail;
         }
@@ -330,7 +327,7 @@ impl Net for DeviceNet {
 
     fn post_read(&mut self, id: &str, read: bool) -> Result<u16, String> {
         let base = self.cfg.reading_base().ok_or("reading not configured")?;
-        if !id_ok(id) {
+        if !valid_item_id(id) {
             return Ok(404);
         }
         let r = post_json_with(
@@ -351,29 +348,10 @@ impl Net for DeviceNet {
 /// Image cache subdirectory of the feed cache: `img/<item id>/<n>.pgm`.
 const IMG_DIR: &str = "img";
 
-fn id_ok(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-/// The image index `n` of a wire `src`, only if it is exactly `<item_id>/img/<digits>.pgm` for the
-/// item being opened and `item_id` is `[0-9a-zA-Z_-]{1,64}`. Anything else is `None`.
+/// The image index `n` of a wire `src`, only if it parses as `<id>/img/<n>.pgm` ([`parse_image_src`])
+/// with `id` equal to the item being opened. Anything else is `None`.
 pub fn image_index(item_id: &str, src: &str) -> Option<u32> {
-    if !id_ok(item_id) {
-        return None;
-    }
-    let mut it = src.split('/');
-    let (id, img, file) = (it.next()?, it.next()?, it.next()?);
-    if it.next().is_some() || id != item_id || img != "img" {
-        return None;
-    }
-    let n = file.strip_suffix(".pgm")?;
-    if n.is_empty() || n.len() > 6 || !n.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    n.parse().ok()
+    parse_image_src(src).and_then(|(id, n)| (id == item_id).then_some(n))
 }
 
 /// `<cache>/img/<item id>/<n>.pgm`.
@@ -1526,6 +1504,12 @@ mod tests {
         assert_eq!(image_index("abc", "abc/pics/0.pgm"), None);
         let long = "a".repeat(65);
         assert_eq!(image_index(&long, &format!("{long}/img/0.pgm")), None);
+        let over = "a".repeat(52);
+        assert_eq!(
+            image_index(&over, &format!("{over}/img/0.pgm")),
+            None,
+            "over the id bound"
+        );
         assert_eq!(image_index("a b", "a b/img/0.pgm"), None);
     }
 

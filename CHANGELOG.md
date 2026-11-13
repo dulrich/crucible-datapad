@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+- datapad, datapad-feed: item ids longer than 51 characters are now rejected up front by both the exporter and the device, instead of failing later at cache I/O; real ids are 32 characters.
+
 ## 0.1.0 — 2026-11-13
 
 - datapad: a desk-side live dashboard for a jailbroken Kindle Paperwhite 3, with a screen layer (8-bpp surface, EPDC updates) and a probe kit used to measure the device.

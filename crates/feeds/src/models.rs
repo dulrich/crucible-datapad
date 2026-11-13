@@ -1,7 +1,7 @@
 //! Typed serde models for each consumed feed. Unknown fields are ignored (no `deny_unknown_fields`);
 //! anything not essential to rendering is optional.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 // ---- weather-tracker /api/forecast/summary ----
 
@@ -135,14 +135,56 @@ pub struct Host {
 }
 
 // ---- reading feed (WP-4 exporter contract) ----
+//
+// One wire contract: the exporter (`datapad-feed`) serializes these types and the device
+// deserializes them.
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// Cache-key prefix of a cached reading item (see [`item_key`]).
+pub const ITEM_KEY_PREFIX: &str = "reading-item-";
+
+/// Longest valid item id: [`item_key`] of any valid id fits the cache key limit.
+pub const MAX_ITEM_ID_LEN: usize = crate::cache::MAX_KEY_LEN - ITEM_KEY_PREFIX.len();
+
+/// Cache key of a cached reading item.
+pub fn item_key(id: &str) -> String {
+    format!("{ITEM_KEY_PREFIX}{id}")
+}
+
+/// The item-id grammar: `[0-9A-Za-z_-]{1,MAX_ITEM_ID_LEN}` (real ids are 32-char hex).
+pub fn valid_item_id(id: &str) -> bool {
+    (1..=MAX_ITEM_ID_LEN).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The image route id `<id>/img/<n>.pgm`.
+pub fn image_src(id: &str, n: usize) -> String {
+    format!("{id}/img/{n}.pgm")
+}
+
+/// `<id>/img/<n>.pgm` -> `(id, n)`: exactly three segments, a valid id, `img`, 1–6 digits,
+/// `.pgm`. Anything else (traversal, non-numeric `n`) is `None`.
+pub fn parse_image_src(src: &str) -> Option<(&str, u32)> {
+    let mut it = src.split('/');
+    let (id, img, file) = (it.next()?, it.next()?, it.next()?);
+    if it.next().is_some() || img != "img" || !valid_item_id(id) {
+        return None;
+    }
+    let n = file.strip_suffix(".pgm")?;
+    if n.is_empty() || n.len() > 6 || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((id, n.parse().ok()?))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReadingIndex {
     #[serde(default)]
     pub items: Vec<ReadingEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReadingEntry {
     pub id: String,
     pub title: String,
@@ -150,28 +192,15 @@ pub struct ReadingEntry {
     pub minutes: Option<u32>,
     #[serde(rename = "fetchedAt")]
     pub fetched_at: String,
+    /// Per-item revision; old exporters send none, which never invalidates a cached item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
     /// Index (created) date `YYYY-MM-DD`; absent from old exporters or when unknown.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
 }
 
-/// The `rev` view of the same `index.json` (`{"items":[{"id","rev"}]}`). Kept apart from
-/// [`ReadingEntry`] so its struct-literal users (ui goldens) are unchanged; old exporters send no
-/// `rev`, which deserializes as `None` (never invalidates a cached item).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ReadingRevs {
-    #[serde(default)]
-    pub items: Vec<ReadingRev>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ReadingRev {
-    pub id: String,
-    #[serde(default)]
-    pub rev: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReadingItem {
     pub id: String,
     pub title: String,
@@ -180,6 +209,8 @@ pub struct ReadingItem {
     pub blocks: Vec<Block>,
 }
 
+/// Serialization omits empty/unset fields; `src` is written only on image blocks, where `None`
+/// is `null` (unrenderable image) — see the `Serialize` impl.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 pub struct Block {
     pub kind: BlockKind,
@@ -206,8 +237,53 @@ pub struct Block {
     pub bold: Vec<(u32, u32)>,
 }
 
-/// Unknown kinds land in `Other`; consumers skip them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+impl Serialize for Block {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("Block", 10)?;
+        st.serialize_field("kind", &self.kind)?;
+        if self.text.is_empty() {
+            st.skip_field("text")?;
+        } else {
+            st.serialize_field("text", &self.text)?;
+        }
+        st.serialize_field("level", &self.level)?;
+        if self.quoted {
+            st.serialize_field("quoted", &true)?;
+        } else {
+            st.skip_field("quoted")?;
+        }
+        opt(&mut st, "calloutType", &self.callout_type)?;
+        if self.kind == BlockKind::Image {
+            st.serialize_field("src", &self.src)?;
+        } else {
+            st.skip_field("src")?;
+        }
+        opt(&mut st, "w", &self.w)?;
+        opt(&mut st, "h", &self.h)?;
+        opt(&mut st, "alt", &self.alt)?;
+        if self.bold.is_empty() {
+            st.skip_field("bold")?;
+        } else {
+            st.serialize_field("bold", &self.bold)?;
+        }
+        st.end()
+    }
+}
+
+fn opt<S: serde::ser::SerializeStruct, T: Serialize>(
+    st: &mut S,
+    key: &'static str,
+    v: &Option<T>,
+) -> Result<(), S::Error> {
+    match v {
+        Some(v) => st.serialize_field(key, v),
+        None => st.skip_field(key),
+    }
+}
+
+/// Unknown kinds land in `Other`; consumers skip them (the exporter never emits it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum BlockKind {
     #[serde(rename = "heading")]
     Heading,
@@ -258,6 +334,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(b.bold, vec![(0, 2), (3, 5)]);
+    }
+
+    #[test]
+    fn item_id_bound_fits_the_cache_key() {
+        let max = "a".repeat(MAX_ITEM_ID_LEN);
+        assert!(valid_item_id(&max));
+        let dir = std::env::temp_dir().join(format!("feeds-idbound-{}", std::process::id()));
+        let cache = crate::cache::Cache::new(dir.clone());
+        cache.write(&item_key(&max), "{}").unwrap();
+        assert!(!valid_item_id(&"a".repeat(MAX_ITEM_ID_LEN + 1)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

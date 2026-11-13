@@ -64,6 +64,9 @@ pub fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Longest cache key (`[0-9A-Za-z_-]`, non-empty) accepted by [`Cache`].
+pub const MAX_KEY_LEN: usize = 64;
+
 pub struct Cache {
     dir: PathBuf,
 }
@@ -79,7 +82,7 @@ impl Cache {
 
     fn path(&self, key: &str) -> Result<PathBuf, CacheError> {
         let ok = !key.is_empty()
-            && key.len() <= 64
+            && key.len() <= MAX_KEY_LEN
             && key
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');

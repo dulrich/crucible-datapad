@@ -116,6 +116,7 @@ pub fn entries(n: usize) -> ReadingIndex {
                 },
                 minutes: if i % 4 == 3 { None } else { Some(3 + i as u32) },
                 fetched_at: "2026-11-12T10:00:00Z".into(),
+                rev: None,
                 date: if i % 5 == 4 {
                     None
                 } else {

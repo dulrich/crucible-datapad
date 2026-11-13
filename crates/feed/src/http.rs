@@ -6,6 +6,7 @@
 use crate::auth::{bearer, ct_eq};
 use crate::bundle::Bundle;
 use crate::cv;
+use feeds::models::{parse_image_src, valid_item_id};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -46,31 +47,11 @@ fn resp(status: u16, body: &str) -> Response {
     }
 }
 
-/// `<id>/img/<n>.pgm` -> `(id, n)`; `None` for anything else (traversal, non-numeric `n`).
-fn parse_img_path(name: &str) -> Option<(&str, usize)> {
-    let mut it = name.split('/');
-    let (id, img, file) = (it.next()?, it.next()?, it.next()?);
-    if it.next().is_some() || img != "img" || !valid_id(id) {
-        return None;
-    }
-    let n = file.strip_suffix(".pgm")?;
-    if n.is_empty() || n.len() > 6 || !n.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some((id, n.parse().ok()?))
-}
-
-fn valid_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
 /// `/reading/<id>/read` -> `id` (query stripped); `None` for any other path.
 fn post_id(path: &str) -> Option<&str> {
     let path = path.split('?').next()?;
     let id = path.strip_prefix("/reading/")?.strip_suffix("/read")?;
-    valid_id(id).then_some(id)
+    valid_item_id(id).then_some(id)
 }
 
 fn error(status: u16, msg: &str) -> Response {
@@ -227,14 +208,14 @@ impl Server {
             return error(404, "not found");
         };
         if name.contains('/') {
-            let Some((id, n)) = parse_img_path(name) else {
+            let Some((id, n)) = parse_image_src(name) else {
                 return error(404, "not found");
             };
             let bundle = match self.current() {
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            return match bundle.images.get(id).and_then(|v| v.get(n)) {
+            return match bundle.images.get(id).and_then(|v| v.get(n as usize)) {
                 Some(bytes) => Response {
                     status: 200,
                     content_type: PGM,
@@ -246,7 +227,7 @@ impl Server {
         let Some(stem) = name.strip_suffix(".json") else {
             return error(404, "not found");
         };
-        if !valid_id(stem) {
+        if !valid_item_id(stem) {
             return error(404, "not found");
         }
         let bundle = match self.current() {

@@ -322,6 +322,7 @@ fn full_stack() {
     assert_eq!(items[0]["fetchedAt"], timeutil::rfc3339_utc(t0()));
     let id = items[0]["id"].as_str().unwrap().to_string();
     assert!(!body.contains("inbox/"), "ids must not leak paths");
+    let index_body = body.clone();
     // 200 item
     let (st, _, body) = get(&addr, "GET", &format!("/reading/{id}.json"), Some("sekrit"));
     assert_eq!(st, 200);
@@ -339,6 +340,17 @@ fn full_stack() {
         ])
     );
     assert!(!body.contains("never be served"));
+    // Pin: the served bytes are exactly the shared `feeds::models` contract (round-trip).
+    let ri: feeds::models::ReadingIndex = serde_json::from_str(&index_body).unwrap();
+    assert_eq!(serde_json::to_string(&ri).unwrap(), index_body);
+    assert!(ri.items.iter().all(|e| e.rev.is_some()));
+    let it: feeds::models::ReadingItem = serde_json::from_str(&body).unwrap();
+    let again = serde_json::to_string(&it).unwrap();
+    assert_eq!(again, body);
+    assert_eq!(
+        serde_json::from_str::<feeds::models::ReadingItem>(&again).unwrap(),
+        it
+    );
     // 404 unknown id
     assert_eq!(
         get(&addr, "GET", "/reading/deadbeef.json", Some("sekrit")).0,

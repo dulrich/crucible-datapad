@@ -4,7 +4,7 @@
 use crate::cv::{Cell, ViewResult};
 use crate::markdown;
 use crate::timeutil::{parse_day, rfc3339_utc};
-use serde::Serialize;
+use feeds::models::{image_src, BlockKind, ReadingEntry, ReadingIndex, ReadingItem};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -23,28 +23,6 @@ pub struct Candidate {
     pub publication: Option<String>,
     pub minutes: Option<u32>,
     pub created_day: Option<i64>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct IndexItem<'a> {
-    id: &'a str,
-    title: &'a str,
-    publication: Option<&'a str>,
-    minutes: Option<u32>,
-    fetched_at: &'a str,
-    rev: String,
-    /// `YYYY-MM-DD` from `created_day`; omitted when unknown.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    date: Option<String>,
-}
-
-#[derive(Serialize)]
-struct Doc<'a> {
-    id: &'a str,
-    title: &'a str,
-    publication: Option<&'a str>,
-    blocks: &'a [markdown::Block],
 }
 
 /// A rendered snapshot: the index JSON and one JSON document per item id.
@@ -197,7 +175,7 @@ fn process_images(
     deps: &mut Vec<(PathBuf, Option<Stamp>)>,
 ) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
-    for b in blocks.iter_mut().filter(|b| b.kind == "image") {
+    for b in blocks.iter_mut().filter(|b| b.kind == BlockKind::Image) {
         let Some(r) = b.img.as_ref() else { continue };
         if out.len() >= MAX_IMAGES_PER_ITEM {
             continue;
@@ -216,7 +194,7 @@ fn process_images(
         let Some((w, h, pgm)) = std::fs::read(&path).ok().and_then(|d| encode_pgm(&d)) else {
             continue;
         };
-        b.src = Some(Some(format!("{id}/img/{}.pgm", out.len())));
+        b.src = Some(image_src(id, out.len()));
         b.w = Some(w);
         b.h = Some(h);
         out.push(pgm);
@@ -566,11 +544,11 @@ pub fn build_with(cands: &[Candidate], vault: &Path, now: u64, cache: &mut NoteC
             let mut blocks = markdown::to_blocks(&text);
             let mut deps = Vec::new();
             let imgs = process_images(&mut blocks, vault, &c.path, &id, &mut deps);
-            let doc = Doc {
-                id: &id,
-                title: &c.title,
-                publication: c.publication.as_deref(),
-                blocks: &blocks,
+            let doc = ReadingItem {
+                id: id.clone(),
+                title: c.title.clone(),
+                publication: c.publication.clone(),
+                blocks: blocks.into_iter().map(|b| b.wire).collect(),
             };
             let entry = CachedNote {
                 note,
@@ -600,19 +578,18 @@ pub fn build_with(cands: &[Candidate], vault: &Path, now: u64, cache: &mut NoteC
                 .get(id)
                 .map_or(&[][..], |v: &Arc<Vec<Vec<u8>>>| &v[..]),
         );
-        items.push(IndexItem {
-            id,
-            title: &c.title,
-            publication: c.publication.as_deref(),
+        items.push(ReadingEntry {
+            id: id.clone(),
+            title: c.title.clone(),
+            publication: c.publication.clone(),
             minutes: c.minutes,
-            fetched_at: &fetched,
-            rev,
+            fetched_at: fetched.clone(),
+            rev: Some(rev),
             date: c.created_day.map(day_string),
         });
     }
     cache.entries.retain(|p, _| keep.contains(p));
-    let index_json =
-        serde_json::to_string(&serde_json::json!({ "items": items })).unwrap_or_default();
+    let index_json = serde_json::to_string(&ReadingIndex { items }).unwrap_or_default();
     Bundle {
         built_at: now,
         index_json,
