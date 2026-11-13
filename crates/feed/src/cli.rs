@@ -1,0 +1,234 @@
+//! Command-line decisions as pure functions (tested without touching the process environment).
+
+use crate::bundle::{default_sources, parse_source, Source};
+use std::path::PathBuf;
+
+pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--source SPEC]...\n\
+\x20      datapad-feed [--help | --build | --version]\n\
+\n\
+Serves the unread reading lists from the crucible-vault daemon as bearer-authenticated JSON for\n\
+the Kindle datapad: GET /reading/index.json and GET /reading/<id>.json.\n\
+\n\
+  --source SPEC    a reading source, repeatable: '<view file>#<view name>[|day][|created-desc]'\n\
+                   (day: run per day note for the last 30 days; created-desc: newest first).\n\
+                   Default: 'monthly-reading#Unread|created-desc', 'daily-reading-list#Reading List|day',\n\
+                   'works#Unread' (merged in that order, deduplicated by note path)\n\
+\n\
+  serve            run the exporter (foreground)\n\
+  --bind           listen address (default 0.0.0.0:4791)\n\
+  --vault DIR      vault root (default: the root the cv daemon reports)\n\
+  --token-file     bearer token file, mode 0600 (default $XDG_CONFIG_HOME/datapad-feed/token)\n\
+  --socket PATH    cv daemon socket (default $CV_SOCKET, else $XDG_RUNTIME_DIR/crucible-vault/daemon.sock)\n\
+  probe-views      print per-view row counts from the cv daemon (aggregate counts only)\n\
+  --help           print this usage and exit\n\
+  --build          print the tool-scoped build id and exit\n\
+  --version        print the build id and exit\n";
+
+pub const DEFAULT_BIND: &str = "0.0.0.0:4791";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Help,
+    Build,
+    Version,
+    Serve(ServeOpts),
+    Probe {
+        socket: PathBuf,
+        sources: Vec<Source>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ServeOpts {
+    pub sources: Vec<Source>,
+    pub bind: String,
+    pub vault: Option<PathBuf>,
+    pub token_file: PathBuf,
+    pub socket: PathBuf,
+}
+
+/// Process environment the defaults derive from.
+#[derive(Debug, Default, Clone)]
+pub struct Env {
+    pub home: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
+    pub xdg_runtime_dir: Option<PathBuf>,
+    pub cv_socket: Option<PathBuf>,
+}
+
+impl Env {
+    pub fn from_process() -> Env {
+        let get = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        Env {
+            home: get("HOME"),
+            xdg_config_home: get("XDG_CONFIG_HOME"),
+            xdg_runtime_dir: get("XDG_RUNTIME_DIR"),
+            cv_socket: get("CV_SOCKET"),
+        }
+    }
+
+    fn socket(&self) -> Result<PathBuf, String> {
+        if let Some(s) = &self.cv_socket {
+            return Ok(s.clone());
+        }
+        self.xdg_runtime_dir
+            .as_ref()
+            .map(|r| r.join("crucible-vault/daemon.sock"))
+            .ok_or_else(|| "no cv socket: set CV_SOCKET, XDG_RUNTIME_DIR or --socket".into())
+    }
+
+    fn token_file(&self) -> Result<PathBuf, String> {
+        if let Some(x) = &self.xdg_config_home {
+            return Ok(x.join("datapad-feed/token"));
+        }
+        self.home
+            .as_ref()
+            .map(|h| h.join(".config/datapad-feed/token"))
+            .ok_or_else(|| "no token file: set XDG_CONFIG_HOME, HOME or --token-file".into())
+    }
+}
+
+/// `--help` wins over `--build`, which wins over `--version`, which win over any subcommand.
+pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
+    let has = |f: &str| args.iter().any(|a| a == f);
+    if has("--help") || has("-h") {
+        return Ok(Action::Help);
+    }
+    if has("--build") {
+        return Ok(Action::Build);
+    }
+    if has("--version") {
+        return Ok(Action::Version);
+    }
+    let (cmd, rest) = args
+        .split_first()
+        .ok_or_else(|| "missing subcommand (try --help)".to_string())?;
+    let mut bind = None;
+    let mut vault = None;
+    let mut token_file = None;
+    let mut socket = None;
+    let mut sources: Vec<Source> = Vec::new();
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        if flag == "--source" {
+            let val = it.next().ok_or("--source needs a value")?;
+            sources.push(parse_source(val)?);
+            continue;
+        }
+        let slot = match flag.as_str() {
+            "--bind" => &mut bind,
+            "--vault" => &mut vault,
+            "--token-file" => &mut token_file,
+            "--socket" => &mut socket,
+            other => return Err(format!("unknown argument {other:?}")),
+        };
+        let val = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        *slot = Some(val.clone());
+    }
+    if sources.is_empty() {
+        sources = default_sources();
+    }
+    match cmd.as_str() {
+        "serve" => Ok(Action::Serve(ServeOpts {
+            sources,
+            bind: bind.unwrap_or_else(|| DEFAULT_BIND.to_string()),
+            vault: vault.map(PathBuf::from),
+            token_file: match token_file {
+                Some(t) => PathBuf::from(t),
+                None => env.token_file()?,
+            },
+            socket: match socket {
+                Some(s) => PathBuf::from(s),
+                None => env.socket()?,
+            },
+        })),
+        "probe-views" => {
+            if bind.is_some() || vault.is_some() || token_file.is_some() {
+                return Err("probe-views accepts only --socket and --source".into());
+            }
+            Ok(Action::Probe {
+                sources,
+                socket: match socket {
+                    Some(s) => PathBuf::from(s),
+                    None => env.socket()?,
+                },
+            })
+        }
+        other => Err(format!("unknown subcommand {other:?} (try --help)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn env() -> Env {
+        Env {
+            home: Some("/h".into()),
+            xdg_config_home: None,
+            xdg_runtime_dir: Some("/run/u".into()),
+            cv_socket: None,
+        }
+    }
+
+    #[test]
+    fn flags_precedence() {
+        assert_eq!(
+            decide(&v(&["serve", "--build", "--help"]), &env()),
+            Ok(Action::Help)
+        );
+        assert_eq!(
+            decide(&v(&["--version", "--build"]), &env()),
+            Ok(Action::Build)
+        );
+        assert_eq!(decide(&v(&["--version"]), &env()), Ok(Action::Version));
+    }
+
+    #[test]
+    fn serve_defaults_and_overrides() {
+        let Ok(Action::Serve(o)) = decide(&v(&["serve"]), &env()) else {
+            panic!()
+        };
+        assert_eq!(o.bind, DEFAULT_BIND);
+        assert_eq!(o.token_file, PathBuf::from("/h/.config/datapad-feed/token"));
+        assert_eq!(o.socket, PathBuf::from("/run/u/crucible-vault/daemon.sock"));
+        assert_eq!(o.vault, None);
+        let Ok(Action::Serve(o)) = decide(
+            &v(&[
+                "serve",
+                "--bind",
+                "127.0.0.1:1",
+                "--vault",
+                "/v",
+                "--token-file",
+                "/t",
+                "--socket",
+                "/s",
+            ]),
+            &env(),
+        ) else {
+            panic!()
+        };
+        assert_eq!(o.bind, "127.0.0.1:1");
+        assert_eq!(o.vault, Some("/v".into()));
+        assert_eq!(o.token_file, PathBuf::from("/t"));
+        assert_eq!(o.socket, PathBuf::from("/s"));
+    }
+
+    #[test]
+    fn errors() {
+        assert!(decide(&v(&[]), &env()).is_err());
+        assert!(decide(&v(&["frob"]), &env()).is_err());
+        assert!(decide(&v(&["serve", "--bind"]), &env()).is_err());
+        assert!(decide(&v(&["serve", "--nope", "x"]), &env()).is_err());
+        assert!(decide(&v(&["probe-views", "--bind", "x"]), &env()).is_err());
+    }
+}

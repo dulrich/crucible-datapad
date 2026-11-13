@@ -1,0 +1,7 @@
+{
+  "defaultScope": "user",
+  "units": [
+    { "path": "deploy/datapad-feed.service", "scope": "user" }
+  ],
+  "exclude": []
+}

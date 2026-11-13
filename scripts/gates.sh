@@ -16,7 +16,7 @@ usage: scripts/gates.sh
        scripts/gates.sh --build | --version
 
 Runs, failing fast: cargo fmt --check; clippy (host, armv7); cargo test; armv7 release build;
-help-gate; shell-disposition-gate; cargo audit (if installed); trivy fs.
+help-gate; shell-disposition-gate; unit-hardening-gate; cargo audit (if installed); trivy fs.
 USAGE
     exit 0 ;;
 esac
@@ -40,6 +40,7 @@ step cargo test --workspace
 step cargo build --release --target armv7-unknown-linux-musleabi
 step bun "$CC/help-gate.mjs" .
 step bun "$CC/shell-disposition-gate.mjs" .
+step bun "$CC/unit-hardening-gate.mjs" .
 if command -v cargo-audit >/dev/null 2>&1; then
   step cargo audit
 else

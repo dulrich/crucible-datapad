@@ -1,0 +1,44 @@
+# datapad-feed: workstation exporter serving the unread reading lists to the Kindle over the LAN.
+# Install (user, by hand): cargo build --release -p datapad-feed; cp target/release/datapad-feed ~/.local/bin/;
+# mkdir -p ~/.config/datapad-feed; write a random token to ~/.config/datapad-feed/token and chmod 600 it;
+# cp deploy/datapad-feed.service ~/.config/systemd/user/; systemctl --user daemon-reload; systemctl --user enable --now datapad-feed
+# Read-only: the vault (via ProtectHome=read-only) and the crucible-vault daemon socket ($XDG_RUNTIME_DIR/crucible-vault/daemon.sock).
+[Unit]
+Description=datapad-feed reading-list exporter (LAN JSON for the Kindle datapad)
+After=crucible-vault.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/datapad-feed serve --bind 0.0.0.0:4791
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=default.target
