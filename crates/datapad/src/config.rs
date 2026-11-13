@@ -122,7 +122,8 @@ impl Config {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Waveforms {
-    /// View changes (and every `page_full_every`-th page turn).
+    /// View changes (and every `page_full_every`-th page turn). Defaults (REAGL, REAGL turns, partial nav)
+    /// were chosen on the device: `references/kindle-pw3-qol-1b-acceptance-2026-11-13.md`.
     pub nav: String,
     pub page_turn: String,
     pub page_full_every: u32,
@@ -130,7 +131,7 @@ pub struct Waveforms {
     pub highlight: String,
     /// Minute clock partials.
     pub clock: String,
-    /// Nav redraws (view change, refresh landed, item open): `full` (default) or `partial`.
+    /// Nav redraws (view change, refresh landed, item open): `partial` (default) or `full`.
     pub nav_mode: String,
     /// Under `partial`, every Nth nav redraw is a GC16 full (clamped to >= 1).
     pub nav_full_every: u32,
@@ -139,12 +140,12 @@ pub struct Waveforms {
 impl Default for Waveforms {
     fn default() -> Self {
         Waveforms {
-            nav: "GC16".into(),
-            page_turn: "GL16".into(),
+            nav: "REAGL".into(),
+            page_turn: "REAGL".into(),
             page_full_every: 6,
             highlight: "A2".into(),
             clock: "DU".into(),
-            nav_mode: "full".into(),
+            nav_mode: "partial".into(),
             nav_full_every: 6,
         }
     }
@@ -413,12 +414,12 @@ mod tests {
         assert_eq!(
             wf,
             Wf {
-                nav: Waveform::Gc16,
-                page_turn: Waveform::Gl16,
+                nav: Waveform::Reagl,
+                page_turn: Waveform::Reagl,
                 page_full_every: 6,
                 highlight: Waveform::A2,
                 clock: Waveform::Du,
-                nav_mode: NavMode::Full,
+                nav_mode: NavMode::Partial,
                 nav_full_every: 6,
             }
         );
@@ -447,6 +448,7 @@ mod tests {
     fn nav_policy_sequences() {
         let mut wf = Waveforms::default().resolve().0;
         wf.nav = Waveform::Reagl;
+        wf.nav_mode = NavMode::Full;
         let mut p = NavPolicy::new(&wf);
         for _ in 0..7 {
             assert_eq!(p.next(), (Waveform::Reagl, UpdateMode::Full));
@@ -474,7 +476,7 @@ mod tests {
         let (wf, errs) = c.waveforms.resolve();
         assert_eq!(wf.nav, Waveform::Gc16Fast);
         assert_eq!(wf.clock, Waveform::Du, "unknown falls back to the default");
-        assert_eq!(wf.page_turn, Waveform::Gl16);
+        assert_eq!(wf.page_turn, Waveform::Reagl, "unset keeps the default");
         assert_eq!(wf.page_full_every, 1);
         assert_eq!(errs.len(), 1);
         assert!(errs[0].contains("clock"));
