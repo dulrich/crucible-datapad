@@ -1,8 +1,9 @@
 //! `/mnt/us/datapad/config.json`: every field optional, unknown fields ignored, malformed → defaults.
+//! The file loads once into typed values ([`Config`]); the string forms live only in [`RawConfig`].
 
 use std::path::Path;
 
-use screen::{Orientation, UpdateMode, Waveform};
+use screen::{Orientation, Waveform};
 use serde::Deserialize;
 use ui::UnsupportedGlyphs;
 
@@ -16,8 +17,8 @@ pub struct Reading {
     pub token: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default)]
+/// The loaded, resolved configuration.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub weather_url: String,
     pub rate_limits_url: String,
@@ -25,12 +26,10 @@ pub struct Config {
     pub daily_url: String,
     pub status_url: String,
     pub reading: Reading,
-    /// Feed refresh cadence, seconds.
+    /// Feed refresh cadence, seconds (>= 60).
     pub refresh_secs: u64,
-    /// GC16 full refresh after this many DU partials.
+    /// GC16 full refresh after this many minute partials (>= 1).
     pub full_refresh_every: u32,
-    /// Accepted and ignored: the powerd `state` poll was removed (the power key is read from event0).
-    pub power_poll_secs: u64,
     /// POSIX TZ string applied as `TZ` at startup (e.g. `"CST6"` for Mexico City, no DST). `None` keeps the
     /// process environment / `/etc/localtime`, which on the Kindle has been observed to yield UTC.
     pub tz: Option<String>,
@@ -38,17 +37,63 @@ pub struct Config {
     pub light_levels: [u8; 3],
     pub waveforms: Waveforms,
     /// `"strip"` (default) or `"keep"` (case-insensitive): characters the font cannot draw are
-    /// removed from drawn text, or left to render as the missing-glyph box. See [`Config::unsupported_glyphs_policy`].
-    pub unsupported_glyphs: String,
+    /// removed from drawn text, or left to render as the missing-glyph box. Unknown → strip.
+    pub unsupported_glyphs: UnsupportedGlyphs,
     /// Index items prefetched after each refresh (clamped `0..=50`).
     pub prefetch_top: usize,
     /// Seconds a network window stays open waiting for more jobs (clamped `0..=120`).
     pub net_linger_secs: u64,
+    /// Fallback messages from resolving the values (unknown waveform / mode / glyph policy), in order.
+    pub warnings: Vec<String>,
 }
 
-impl Default for Config {
+/// Per-change EPDC waveforms and redraw cadences, resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waveforms {
+    /// View changes (and every `page_full_every`-th page turn). Defaults (REAGL, REAGL turns, partial nav)
+    /// were chosen on the device: `references/kindle-pw3-qol-1b-acceptance-2026-11-13.md`.
+    pub nav: Waveform,
+    pub page_turn: Waveform,
+    /// >= 1.
+    pub page_full_every: u32,
+    /// Touch-down highlight.
+    pub highlight: Waveform,
+    /// Minute clock partials.
+    pub clock: Waveform,
+    /// Nav redraws (view change, refresh landed, item open): `partial` (default) or `full`.
+    pub nav_mode: NavMode,
+    /// Under `partial`, every Nth nav redraw is a GC16 full (>= 1).
+    pub nav_full_every: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavMode {
+    Full,
+    Partial,
+}
+
+/// The file as written: waveform and policy names are strings until [`RawConfig::resolve`].
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawConfig {
+    weather_url: String,
+    rate_limits_url: String,
+    daily_url: String,
+    status_url: String,
+    reading: Reading,
+    refresh_secs: u64,
+    full_refresh_every: u32,
+    tz: Option<String>,
+    light_levels: [u8; 3],
+    waveforms: RawWaveforms,
+    unsupported_glyphs: String,
+    prefetch_top: usize,
+    net_linger_secs: u64,
+}
+
+impl Default for RawConfig {
     fn default() -> Self {
-        Config {
+        RawConfig {
             weather_url: "http://192.0.2.10:4770/api/forecast/summary".into(),
             rate_limits_url: "http://192.0.2.10:4710/api/rate-limits/current".into(),
             daily_url: "http://192.0.2.10:4710/api/daily".into(),
@@ -56,10 +101,9 @@ impl Default for Config {
             reading: Reading::default(),
             refresh_secs: 1800,
             full_refresh_every: 10,
-            power_poll_secs: 5,
             tz: None,
             light_levels: [0, 4, 8],
-            waveforms: Waveforms::default(),
+            waveforms: RawWaveforms::default(),
             unsupported_glyphs: "strip".into(),
             prefetch_top: 10,
             net_linger_secs: 20,
@@ -67,18 +111,111 @@ impl Default for Config {
     }
 }
 
+/// Per-change EPDC waveform names (case-insensitive, see [`parse_waveform`]).
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawWaveforms {
+    nav: String,
+    page_turn: String,
+    page_full_every: u32,
+    highlight: String,
+    clock: String,
+    nav_mode: String,
+    nav_full_every: u32,
+}
+
+impl Default for RawWaveforms {
+    fn default() -> Self {
+        RawWaveforms {
+            nav: "REAGL".into(),
+            page_turn: "REAGL".into(),
+            page_full_every: 6,
+            highlight: "A2".into(),
+            clock: "DU".into(),
+            nav_mode: "partial".into(),
+            nav_full_every: 6,
+        }
+    }
+}
+
+impl RawWaveforms {
+    /// Resolve the names; each unknown one falls back to its default and yields a message to log.
+    fn resolve(&self, errs: &mut Vec<String>) -> Waveforms {
+        let d = RawWaveforms::default();
+        let mut one = |key: &str, v: &str, def: &str| {
+            parse_waveform(v).unwrap_or_else(|| {
+                errs.push(format!("waveforms.{key}: unknown {v:?}, using {def}"));
+                parse_waveform(def).unwrap_or(Waveform::Gc16)
+            })
+        };
+        let nav = one("nav", &self.nav, &d.nav);
+        let page_turn = one("page_turn", &self.page_turn, &d.page_turn);
+        let highlight = one("highlight", &self.highlight, &d.highlight);
+        let clock = one("clock", &self.clock, &d.clock);
+        let nav_mode = match self.nav_mode.trim().to_ascii_lowercase().as_str() {
+            "full" => NavMode::Full,
+            "partial" => NavMode::Partial,
+            v => {
+                errs.push(format!("waveforms.nav_mode: unknown {v:?}, using full"));
+                NavMode::Full
+            }
+        };
+        Waveforms {
+            nav,
+            page_turn,
+            page_full_every: self.page_full_every.max(1),
+            highlight,
+            clock,
+            nav_mode,
+            nav_full_every: self.nav_full_every.max(1),
+        }
+    }
+}
+
+impl RawConfig {
+    fn resolve(self) -> Config {
+        let mut warnings = Vec::new();
+        let waveforms = self.waveforms.resolve(&mut warnings);
+        let unsupported_glyphs = match self.unsupported_glyphs.trim().to_ascii_lowercase().as_str()
+        {
+            "strip" => UnsupportedGlyphs::Strip,
+            "keep" => UnsupportedGlyphs::Keep,
+            v => {
+                warnings.push(format!("unsupported_glyphs: unknown {v:?}, using strip"));
+                UnsupportedGlyphs::Strip
+            }
+        };
+        Config {
+            weather_url: self.weather_url,
+            rate_limits_url: self.rate_limits_url,
+            daily_url: self.daily_url,
+            status_url: self.status_url,
+            reading: self.reading,
+            refresh_secs: self.refresh_secs.max(60),
+            full_refresh_every: self.full_refresh_every.max(1),
+            tz: self.tz,
+            light_levels: self.light_levels,
+            waveforms,
+            unsupported_glyphs,
+            prefetch_top: self.prefetch_top.min(50),
+            net_linger_secs: self.net_linger_secs.min(120),
+            warnings,
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        RawConfig::default().resolve()
+    }
+}
+
 impl Config {
     /// Parse `text`; on error return defaults plus the error message (the caller logs it).
+    /// Value fallbacks (unknown names) are in [`Config::warnings`].
     pub fn parse(text: &str) -> (Config, Option<String>) {
-        match serde_json::from_str::<Config>(text) {
-            Ok(mut c) => {
-                c.full_refresh_every = c.full_refresh_every.max(1);
-                c.refresh_secs = c.refresh_secs.max(60);
-                c.power_poll_secs = c.power_poll_secs.max(1);
-                c.prefetch_top = c.prefetch_top.min(50);
-                c.net_linger_secs = c.net_linger_secs.min(120);
-                (c, None)
-            }
+        match serde_json::from_str::<RawConfig>(text) {
+            Ok(raw) => (raw.resolve(), None),
             Err(e) => (Config::default(), Some(format!("malformed config: {e}"))),
         }
     }
@@ -89,18 +226,6 @@ impl Config {
             Ok(t) => Config::parse(&t),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
             Err(e) => (Config::default(), Some(format!("read {path}: {e}"))),
-        }
-    }
-
-    /// Resolved `unsupported_glyphs`; an unknown value falls back to `Strip` with a message to log.
-    pub fn unsupported_glyphs_policy(&self) -> (UnsupportedGlyphs, Option<String>) {
-        match self.unsupported_glyphs.trim().to_ascii_lowercase().as_str() {
-            "strip" => (UnsupportedGlyphs::Strip, None),
-            "keep" => (UnsupportedGlyphs::Keep, None),
-            v => (
-                UnsupportedGlyphs::Strip,
-                Some(format!("unsupported_glyphs: unknown {v:?}, using strip")),
-            ),
         }
     }
 
@@ -118,91 +243,6 @@ impl Config {
     }
 }
 
-/// Per-change EPDC waveform names (case-insensitive, see [`parse_waveform`]).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default)]
-pub struct Waveforms {
-    /// View changes (and every `page_full_every`-th page turn). Defaults (REAGL, REAGL turns, partial nav)
-    /// were chosen on the device: `references/kindle-pw3-qol-1b-acceptance-2026-11-13.md`.
-    pub nav: String,
-    pub page_turn: String,
-    pub page_full_every: u32,
-    /// Touch-down highlight.
-    pub highlight: String,
-    /// Minute clock partials.
-    pub clock: String,
-    /// Nav redraws (view change, refresh landed, item open): `partial` (default) or `full`.
-    pub nav_mode: String,
-    /// Under `partial`, every Nth nav redraw is a GC16 full (clamped to >= 1).
-    pub nav_full_every: u32,
-}
-
-impl Default for Waveforms {
-    fn default() -> Self {
-        Waveforms {
-            nav: "REAGL".into(),
-            page_turn: "REAGL".into(),
-            page_full_every: 6,
-            highlight: "A2".into(),
-            clock: "DU".into(),
-            nav_mode: "partial".into(),
-            nav_full_every: 6,
-        }
-    }
-}
-
-/// Resolved [`Waveforms`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Wf {
-    pub nav: Waveform,
-    pub page_turn: Waveform,
-    pub page_full_every: u32,
-    pub highlight: Waveform,
-    pub clock: Waveform,
-    pub nav_mode: NavMode,
-    pub nav_full_every: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NavMode {
-    Full,
-    Partial,
-}
-
-/// Nav redraw policy: which waveform and update mode the next nav redraw uses.
-#[derive(Debug)]
-pub struct NavPolicy {
-    wf: Waveform,
-    mode: NavMode,
-    every: u32,
-    n: u32,
-}
-
-impl NavPolicy {
-    pub fn new(wf: &Wf) -> NavPolicy {
-        NavPolicy {
-            wf: wf.nav,
-            mode: wf.nav_mode,
-            every: wf.nav_full_every.max(1),
-            n: 0,
-        }
-    }
-
-    /// The waveform and mode of the next nav redraw. Only nav-classified redraws call this.
-    pub fn next(&mut self) -> (Waveform, UpdateMode) {
-        if self.mode == NavMode::Full {
-            return (self.wf, UpdateMode::Full);
-        }
-        self.n += 1;
-        if self.n >= self.every {
-            self.n = 0;
-            (Waveform::Gc16, UpdateMode::Full)
-        } else {
-            (self.wf, UpdateMode::Partial)
-        }
-    }
-}
-
 pub fn parse_waveform(name: &str) -> Option<Waveform> {
     Some(match name.trim().to_ascii_uppercase().as_str() {
         "DU" => Waveform::Du,
@@ -216,37 +256,6 @@ pub fn parse_waveform(name: &str) -> Option<Waveform> {
         "REAGLD" => Waveform::Reagld,
         _ => return None,
     })
-}
-
-impl Waveforms {
-    /// Resolve the names; each unknown one falls back to its default and yields a message to log.
-    pub fn resolve(&self) -> (Wf, Vec<String>) {
-        let d = Waveforms::default();
-        let mut errs = Vec::new();
-        let mut one = |key: &str, v: &str, def: &str| {
-            parse_waveform(v).unwrap_or_else(|| {
-                errs.push(format!("waveforms.{key}: unknown {v:?}, using {def}"));
-                parse_waveform(def).unwrap_or(Waveform::Gc16)
-            })
-        };
-        let wf = Wf {
-            nav: one("nav", &self.nav, &d.nav),
-            page_turn: one("page_turn", &self.page_turn, &d.page_turn),
-            page_full_every: self.page_full_every.max(1),
-            highlight: one("highlight", &self.highlight, &d.highlight),
-            clock: one("clock", &self.clock, &d.clock),
-            nav_mode: match self.nav_mode.trim().to_ascii_lowercase().as_str() {
-                "full" => NavMode::Full,
-                "partial" => NavMode::Partial,
-                v => {
-                    errs.push(format!("waveforms.nav_mode: unknown {v:?}, using full"));
-                    NavMode::Full
-                }
-            },
-            nav_full_every: self.nav_full_every.max(1),
-        };
-        (wf, errs)
-    }
 }
 
 /// Clamp each light level to `0..=max` (`max` from `flMaxIntensity`).
@@ -340,7 +349,10 @@ mod tests {
 
     #[test]
     fn unsupported_glyphs_parses() {
-        let pol = |t: &str| Config::parse(t).0.unsupported_glyphs_policy();
+        let pol = |t: &str| {
+            let c = Config::parse(t).0;
+            (c.unsupported_glyphs, c.warnings.first().cloned())
+        };
         assert_eq!(pol("{}"), (UnsupportedGlyphs::Strip, None));
         assert_eq!(
             pol(r#"{"unsupported_glyphs":"keep"}"#),
@@ -409,11 +421,10 @@ mod tests {
         assert_eq!(c.light_levels, [0, 4, 8]);
         assert_eq!(clamp_levels([0, 30, 8], 25), [0, 25, 8]);
         assert_eq!(clamp_levels([0, 4, 8], 5), [0, 4, 5]);
-        let (wf, errs) = c.waveforms.resolve();
-        assert!(errs.is_empty());
+        assert!(c.warnings.is_empty());
         assert_eq!(
-            wf,
-            Wf {
+            c.waveforms,
+            Waveforms {
                 nav: Waveform::Reagl,
                 page_turn: Waveform::Reagl,
                 page_full_every: 6,
@@ -427,7 +438,10 @@ mod tests {
 
     #[test]
     fn nav_mode_parse() {
-        let wf = |j: &str| Config::parse(j).0.waveforms.resolve();
+        let wf = |j: &str| {
+            let c = Config::parse(j).0;
+            (c.waveforms, c.warnings)
+        };
         let (w, e) = wf(r#"{"waveforms":{"nav_mode":"partial","nav_full_every":0}}"#);
         assert_eq!(
             (w.nav_mode, w.nav_full_every, e.len()),
@@ -445,24 +459,6 @@ mod tests {
     }
 
     #[test]
-    fn nav_policy_sequences() {
-        let mut wf = Waveforms::default().resolve().0;
-        wf.nav = Waveform::Reagl;
-        wf.nav_mode = NavMode::Full;
-        let mut p = NavPolicy::new(&wf);
-        for _ in 0..7 {
-            assert_eq!(p.next(), (Waveform::Reagl, UpdateMode::Full));
-        }
-        wf.nav_mode = NavMode::Partial;
-        wf.nav_full_every = 3;
-        let mut p = NavPolicy::new(&wf);
-        let part = (Waveform::Reagl, UpdateMode::Partial);
-        let full = (Waveform::Gc16, UpdateMode::Full);
-        let got: Vec<_> = (0..7).map(|_| p.next()).collect();
-        assert_eq!(got, vec![part, part, full, part, part, full, part]);
-    }
-
-    #[test]
     fn waveform_names_and_unknown_fallback() {
         assert_eq!(parse_waveform("gc16_fast"), Some(Waveform::Gc16Fast));
         assert_eq!(parse_waveform("Reagld"), Some(Waveform::Reagld));
@@ -473,7 +469,7 @@ mod tests {
             r#"{"waveforms":{"nav":"gc16_fast","clock":"sparkle","page_full_every":0}}"#,
         );
         assert_eq!(e, None);
-        let (wf, errs) = c.waveforms.resolve();
+        let (wf, errs) = (c.waveforms, c.warnings);
         assert_eq!(wf.nav, Waveform::Gc16Fast);
         assert_eq!(wf.clock, Waveform::Du, "unknown falls back to the default");
         assert_eq!(wf.page_turn, Waveform::Reagl, "unset keeps the default");

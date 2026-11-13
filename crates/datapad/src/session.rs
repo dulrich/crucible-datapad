@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use feeds::cache::{now_secs, Cache};
 use feeds::models::{item_key, parse_daily};
-use screen::{Orientation, Rect, UpdateMode, Waveform};
+use screen::{Orientation, Rect};
 use ui::{
     CardId, Daily, DashboardInput, DeviceStatus, Feed, Fonts, Forecast, Frame, RateLimits,
     ReadingIndex, ReadingItem, Status, Target,
@@ -17,11 +17,12 @@ use ui::{
 
 use crate::clock;
 use crate::coalesce;
-use crate::config::{self, Config, NavPolicy, State, Wf};
+use crate::config::{self, Config, State};
 use crate::light::Light;
 use crate::logf;
 use crate::net::{self, NetDone, Outbox};
-use crate::sched::{Redraw, Scheduler, Tick, Turns};
+pub use crate::sched::Wave;
+use crate::sched::{RedrawPolicy, Scheduler, Tick};
 use crate::store::{
     classify, evict_images, item_needs_fetch, load_images, K_DAILY, K_RATE, K_READING, K_STATUS,
     K_WEATHER,
@@ -42,14 +43,6 @@ pub enum NetCmd {
     DropPrefetch,
 }
 
-/// Waveform and mode of a whole-frame redraw.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Wave {
-    /// The nav policy's next redraw ([`crate::display::nav_redraw`], resolved when drawn).
-    Nav,
-    Fixed(Waveform, UpdateMode),
-}
-
 /// One draw, applied in order after the request's network commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Draw {
@@ -66,8 +59,9 @@ pub enum Draw {
     },
     /// Flash the touch-down highlight of the target under this logical point.
     Highlight(i32, i32),
-    /// The scheduler's tick redraw (`full` = the refresh-caused full, nav policy applies).
-    Tick { redraw: Redraw, full: bool },
+    /// The scheduler's tick redraw, as the policy decided it: the whole frame, or (`dynamic`) only
+    /// the frame's dynamic rects (the minute clock partial).
+    Tick { wave: Wave, dynamic: bool },
 }
 
 /// What a handler asks the applier to do.
@@ -98,10 +92,9 @@ pub struct Session {
     pub busy: bool,
     /// An uncached open waiting on its `Fetch` (index row drawn busy).
     pub pending: Option<String>,
-    pub wf: Wf,
     pub sched: Scheduler,
-    pub turns: Turns,
-    pub navp: NavPolicy,
+    /// Every redraw's waveform and mode (nav, page-turn and minute cadences).
+    pub policy: RedrawPolicy,
     /// The flashed touch-down highlight, until a redraw replaces or clears it.
     pub highlighted: Option<Rect>,
     /// A page turn redraw blocks the loop; page input touched down before it finished is stale
@@ -115,7 +108,6 @@ impl Session {
     pub fn new(
         cfg: Config,
         cache: Cache,
-        wf: Wf,
         state: &State,
         light: Light,
         ops: Box<dyn SystemOps>,
@@ -124,8 +116,9 @@ impl Session {
     ) -> Session {
         Session {
             cache,
-            fonts: Fonts::embedded().with_unsupported(cfg.unsupported_glyphs_policy().0),
-            sched: Scheduler::new(cfg.refresh_secs, cfg.full_refresh_every),
+            fonts: Fonts::embedded().with_unsupported(cfg.unsupported_glyphs),
+            sched: Scheduler::new(cfg.refresh_secs),
+            policy: RedrawPolicy::new(cfg.waveforms, cfg.full_refresh_every),
             cfg,
             view: View::Dashboard,
             images: HashMap::new(),
@@ -140,9 +133,6 @@ impl Session {
             outbox,
             busy: false,
             pending: None,
-            turns: Turns::new(wf.page_full_every),
-            navp: NavPolicy::new(&wf),
-            wf,
             highlighted: None,
             turn_quiet: None,
             state_path,
@@ -327,7 +317,7 @@ impl Session {
             page: 0,
             from,
         };
-        self.turns.reset();
+        self.policy.view_changed();
     }
 
     /// Queue a Refresh on the worker and show busy at once (partials of the busy rects only).
@@ -420,8 +410,6 @@ impl Session {
         drain: impl FnOnce(&Session, i32) -> (i32, usize),
     ) -> Req {
         let mut req = Req::default();
-        // Full-cadence page turns keep this tuple and never touch the nav policy.
-        let nav = Wave::Fixed(self.wf.nav, UpdateMode::Full);
         let mut draw = None;
         let mut turned = false;
         // Any tap abandons a pending uncached open (a row tap below may set a new one).
@@ -458,8 +446,7 @@ impl Session {
                 self.view = std::mem::replace(&mut self.view, View::Dashboard).first_page();
                 logf!("rotate: now {:?}", self.orientation);
                 self.persist();
-                self.turns.reset();
-                draw = Some(Wave::Fixed(Waveform::Gc16, UpdateMode::Full));
+                draw = Some(self.policy.rotate());
             }
             Some(Target::ReadingRow(id)) => {
                 let stale = item_needs_fetch(&self.cache, id);
@@ -494,15 +481,12 @@ impl Session {
                     if p != p0 {
                         self.view = std::mem::replace(&mut self.view, View::Dashboard).with_page(p);
                         turned = true;
-                        draw = Some(if self.turns.turn() {
-                            nav
-                        } else {
-                            Wave::Fixed(self.wf.page_turn, UpdateMode::Partial)
-                        });
+                        // Full-cadence page turns never touch the nav cadence.
+                        draw = Some(self.policy.page_turn());
                     }
                 } else if let Some(v) = self.view.navigate(t, self.pages) {
                     self.view = v;
-                    self.turns.reset();
+                    self.policy.view_changed();
                     draw = Some(Wave::Nav);
                 }
             }
@@ -540,11 +524,9 @@ impl Session {
                 .and_then(|v| v.trim().parse().ok());
             self.start_refresh(&mut req);
         }
-        if plan.redraw != Redraw::None {
-            req.draws.push(Draw::Tick {
-                redraw: plan.redraw,
-                full: plan.refresh_full,
-            });
+        if let Some(due) = plan.due {
+            let (wave, dynamic) = self.policy.due(due);
+            req.draws.push(Draw::Tick { wave, dynamic });
         }
         req
     }
@@ -559,6 +541,7 @@ pub fn state_path() -> PathBuf {
 mod tests {
     use super::*;
     use crate::sysops::tests::Fake;
+    use screen::UpdateMode;
 
     struct T {
         s: Session,
@@ -577,14 +560,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = Config::default();
         cfg.reading.url = Some("http://h:9/".into());
-        let (wf, _) = cfg.waveforms.resolve();
         let mut ops = Fake::default();
         let light = Light::new(&mut ops, true, cfg.light_levels, 1);
         let (outbox, _) = Outbox::load(&dir.join("outbox.json"));
         let s = Session::new(
             cfg,
             Cache::new(dir.join("cache")),
-            wf,
             &State::default(),
             light,
             Box::new(ops),
@@ -648,7 +629,7 @@ mod tests {
         s.pages = 5;
         let now = Instant::now();
         let r = s.on_tap(Some(&Target::NextPage), now, 0, no_drain);
-        let partial = Wave::Fixed(s.wf.page_turn, UpdateMode::Partial);
+        let partial = Wave::Fixed(s.cfg.waveforms.page_turn, UpdateMode::Partial);
         assert_eq!(r.draws, [whole(partial, true)]);
         assert_eq!(s.view, View::Index { page: 1 });
         // Two more folded in by the drain: one render to page 3.
@@ -672,13 +653,22 @@ mod tests {
     fn full_cadence_turn_uses_nav_full() {
         let mut t = session("turnfull");
         let s = &mut t.s;
-        s.turns = Turns::new(1);
+        s.policy = RedrawPolicy::new(
+            config::Waveforms {
+                page_full_every: 1,
+                ..s.cfg.waveforms
+            },
+            s.cfg.full_refresh_every,
+        );
         s.view = View::Index { page: 0 };
         s.pages = 2;
         let r = s.on_tap(Some(&Target::NextPage), Instant::now(), 0, no_drain);
         assert_eq!(
             r.draws,
-            [whole(Wave::Fixed(s.wf.nav, UpdateMode::Full), true)]
+            [whole(
+                Wave::Fixed(s.cfg.waveforms.nav, UpdateMode::Full),
+                true
+            )]
         );
     }
 

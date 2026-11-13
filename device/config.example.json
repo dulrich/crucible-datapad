@@ -9,7 +9,6 @@
   },
   "refresh_secs": 1800,
   "full_refresh_every": 10,
-  "power_poll_secs": 5,
   "tz": "CST6",
   "light_levels": [0, 4, 8],
   "prefetch_top": 10,

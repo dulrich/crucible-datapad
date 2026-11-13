@@ -5,17 +5,13 @@ use std::time::{Duration, Instant};
 use screen::{Framebuffer, Oriented, Rect, Screen, UpdateMode, Waveform};
 use ui::{Frame, Target};
 
-use crate::config::NavPolicy;
 use crate::logf;
-use crate::sched::Redraw;
 
 const WAIT: Duration = Duration::from_secs(5);
 
 pub struct Display {
     pub fb: Oriented<Framebuffer>,
     pub marker: u32,
-    /// Waveform of the minute partials (config `waveforms.clock`).
-    pub clock: Waveform,
 }
 
 /// When an update was submitted and (if waited on) completed.
@@ -69,30 +65,6 @@ impl Display {
         let (w, h) = frame.size();
         self.update(&frame.surface, Rect::new(0, 0, w, h), wf, mode)
     }
-
-    pub fn draw(&mut self, frame: &Frame, how: Redraw) {
-        match how {
-            Redraw::None => {}
-            Redraw::Full => {
-                self.whole(frame, Waveform::Gc16, UpdateMode::Full);
-            }
-            Redraw::Partial => {
-                for r in &frame.dynamic {
-                    self.update(&frame.surface, *r, self.clock, UpdateMode::Partial);
-                }
-            }
-        }
-    }
-}
-
-/// The next nav redraw's waveform and mode, logged so device observations match the log.
-pub fn nav_redraw(p: &mut NavPolicy) -> (Waveform, UpdateMode) {
-    let r = p.next();
-    match r.1 {
-        UpdateMode::Full => logf!("nav redraw: full {:?}", r.0),
-        UpdateMode::Partial => logf!("nav redraw: partial {:?}", r.0),
-    }
-    r
 }
 
 /// Invert a `border`-px outline of `r` in place (clipped to the surface). Inversion is its own

@@ -13,10 +13,8 @@ use feeds::cache::{now_secs, Cache};
 use screen::{Screen, UpdateMode, Waveform};
 
 use crate::coalesce;
-use crate::config::{self, Config, State, Wf};
-use crate::display::{
-    invert_outline, ms_since, nav_redraw, target_rect, Display, Timing, HIGHLIGHT_PX,
-};
+use crate::config::{self, Config, State};
+use crate::display::{invert_outline, ms_since, target_rect, Display, Timing, HIGHLIGHT_PX};
 use crate::input::{decode_event, is_power_press, Gesture, RawEvent, Recogniser, EVENT_SIZE};
 use crate::lifecycle::{beat, STOP};
 use crate::light::Light;
@@ -136,7 +134,8 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
             }
             Draw::Away(hhmm) => {
                 let f = ui::away(&s.fonts, s.orientation, &hhmm);
-                disp.whole(&f, Waveform::Gc16, UpdateMode::Full);
+                let (w, m) = s.policy.away();
+                disp.whole(&f, w, m);
                 s.highlighted = None;
             }
             Draw::Whole {
@@ -148,7 +147,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                 shown.rendered = Some(Instant::now());
                 if let Some(f) = &s.frame {
                     let (w, m) = match wave {
-                        Wave::Nav => nav_redraw(&mut s.navp),
+                        Wave::Nav => s.policy.nav(),
                         Wave::Fixed(w, m) => (w, m),
                     };
                     shown.timing = disp.whole(f, w, m);
@@ -157,6 +156,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                     s.turn_quiet = Some(Instant::now());
                 }
                 s.sched.drawn_full();
+                s.policy.drawn_full();
                 s.highlighted = None;
                 if prefetch_index && matches!(s.view, View::Index { .. }) {
                     // Every index page show prefetches that page (never while away: taps are
@@ -173,20 +173,25 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                 if let Some(f) = s.frame.as_mut() {
                     if let Some(r) = target_rect(f, x, y) {
                         invert_outline(&mut f.surface, r, HIGHLIGHT_PX);
-                        disp.flash(&f.surface, r, s.wf.highlight);
+                        disp.flash(&f.surface, r, s.policy.highlight());
                         invert_outline(&mut f.surface, r, HIGHLIGHT_PX);
                         s.highlighted = Some(r);
                     }
                 }
             }
-            Draw::Tick { redraw, full } => {
+            Draw::Tick { wave, dynamic } => {
                 s.render(now_secs());
                 if let Some(f) = &s.frame {
-                    if full {
-                        let (w, m) = nav_redraw(&mut s.navp);
-                        disp.whole(f, w, m);
+                    let (w, m) = match wave {
+                        Wave::Nav => s.policy.nav(),
+                        Wave::Fixed(w, m) => (w, m),
+                    };
+                    if dynamic {
+                        for r in &f.dynamic {
+                            disp.update(&f.surface, *r, w, m);
+                        }
                     } else {
-                        disp.draw(f, redraw);
+                        disp.whole(f, w, m);
                     }
                 }
             }
@@ -202,7 +207,7 @@ fn prefetch(net: &NetHandle, ids: Vec<String>) {
     }
 }
 
-pub fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool) -> i32 {
+pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> i32 {
     let (tx, rx) = mpsc::channel();
     input_thread(tx.clone());
     power_thread(tx.clone());
@@ -240,7 +245,6 @@ pub fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: b
     let mut s = Session::new(
         cfg,
         Cache::new(feeds::cache::DEFAULT_DIR),
-        wf,
         &state,
         light,
         Box::new(ops),
@@ -252,7 +256,8 @@ pub fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: b
     // initial refresh (which then redraws): the dashboard appears in ~1 s, not after the fetches.
     s.render(now_secs());
     if let Some(f) = &s.frame {
-        disp.draw(f, crate::sched::Redraw::Full);
+        let (w, m) = s.policy.away();
+        disp.whole(f, w, m);
         logf!("first paint (cached): {} ms", t0.elapsed().as_millis());
     }
     let mut down_at: Option<Instant> = None;
@@ -369,7 +374,8 @@ pub fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: b
         if let Some(r) = s.highlighted.filter(|_| !rec.is_down()) {
             // No redraw replaced the highlight (drag, or a tap that changed nothing): clear it.
             if let Some(f) = &s.frame {
-                disp.update(&f.surface, r, s.wf.page_turn, UpdateMode::Partial);
+                let (w, m) = s.policy.highlight_clear();
+                disp.update(&f.surface, r, w, m);
             }
             s.highlighted = None;
         }

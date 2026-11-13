@@ -142,20 +142,16 @@ pub fn run() -> i32 {
         state.orientation,
         state.light
     );
-    let (wf, errs) = cfg.waveforms.resolve();
-    for e in errs {
+    for e in &cfg.warnings {
         logf!("config: {e}");
     }
+    let wf = cfg.waveforms;
     logf!(
         "waveforms: {wf:?} (nav_mode {:?}, nav_full_every {})",
         wf.nav_mode,
         wf.nav_full_every
     );
-    let (glyphs, gerr) = cfg.unsupported_glyphs_policy();
-    if let Some(e) = gerr {
-        logf!("config: {e}");
-    }
-    logf!("unsupported_glyphs: {glyphs:?}");
+    logf!("unsupported_glyphs: {:?}", cfg.unsupported_glyphs);
 
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -206,9 +202,7 @@ pub fn run() -> i32 {
         Display {
             fb: Oriented::new(fb, state.orientation),
             marker: 0,
-            clock: wf.clock,
         },
-        wf,
         state,
         light_ok,
     );

@@ -1,23 +1,35 @@
-//! Pure redraw / refresh scheduler, driven by a clock the caller supplies (fake in tests).
+//! Pure redraw / refresh scheduler, driven by a clock the caller supplies (fake in tests), and the one
+//! redraw policy that maps every redraw cause to its waveform and update mode.
+
+use screen::{UpdateMode, Waveform};
+
+use crate::config::{NavMode, Waveforms};
+use crate::logf;
 
 pub const SUSPEND_GAP_SECS: u64 = 60;
 
+/// Why the scheduler wants a redraw this tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Redraw {
-    None,
-    /// DU partial of the frame's dynamic rects.
-    Partial,
-    /// GC16 full screen.
-    Full,
+pub enum Due {
+    /// The session's first tick.
+    Start,
+    /// [`Scheduler::screen_changed`] (navigation, new feed data, away exit by power press).
+    ScreenChanged,
+    /// The first tick after the away pause.
+    AwayExit,
+    /// Wall clock jumped past monotonic (the device slept).
+    SuspendGap,
+    /// Only this tick's feed refresh start (the nav policy applies).
+    RefreshStart,
+    /// A new minute (clock partial, or the every-Nth GC16 full).
+    Minute,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub refresh_feeds: bool,
-    pub redraw: Redraw,
-    /// The `Full` redraw was caused only by this tick's refresh start (nav policy applies);
-    /// any other cause (first tick, screen change, away exit, suspend gap) keeps GC16 Full.
-    pub refresh_full: bool,
+    /// The redraw cause, if a redraw is due.
+    pub due: Option<Due>,
     /// A suspend gap was detected this tick (feed staleness must be re-evaluated).
     pub resumed: bool,
 }
@@ -35,32 +47,33 @@ pub struct Tick {
 #[derive(Debug)]
 pub struct Scheduler {
     refresh_secs: u64,
-    full_every: u32,
     last: Option<(f64, u64)>,
     last_minute: Option<u64>,
-    partials: u32,
     last_refresh: Option<u64>,
     in_saver: bool,
-    need_full: bool,
+    /// A GC16 full is pending, for this (first) cause.
+    pending: Option<Due>,
 }
 
 impl Scheduler {
-    pub fn new(refresh_secs: u64, full_every: u32) -> Scheduler {
+    pub fn new(refresh_secs: u64) -> Scheduler {
         Scheduler {
             refresh_secs,
-            full_every: full_every.max(1),
             last: None,
             last_minute: None,
-            partials: 0,
             last_refresh: None,
             in_saver: false,
-            need_full: true,
+            pending: Some(Due::Start),
         }
+    }
+
+    fn pend(&mut self, due: Due) {
+        self.pending.get_or_insert(due);
     }
 
     /// The screen changed (navigation, new feed data): next tick draws GC16 full.
     pub fn screen_changed(&mut self) {
-        self.need_full = true;
+        self.pend(Due::ScreenChanged);
     }
 
     /// A feed refresh ran (successful or not) at `wall`; on-demand refreshes reset the cadence too.
@@ -68,11 +81,10 @@ impl Scheduler {
         self.last_refresh = Some(wall);
     }
 
-    /// The caller drew the whole screen itself (a tap-driven view change): no pending full, and the
-    /// partial count starts over.
+    /// The caller drew the whole screen itself (a tap-driven view change): no pending full. The
+    /// caller also restarts the minute count ([`RedrawPolicy::drawn_full`]).
     pub fn drawn_full(&mut self) {
-        self.need_full = false;
-        self.partials = 0;
+        self.pending = None;
     }
 
     pub fn tick(&mut self, t: Tick) -> Plan {
@@ -82,7 +94,7 @@ impl Scheduler {
             let dw = t.wall.saturating_sub(w0);
             if dw > dm + SUSPEND_GAP_SECS {
                 resumed = true;
-                self.need_full = true;
+                self.pend(Due::SuspendGap);
             }
         }
         self.last = Some((t.mono, t.wall));
@@ -90,46 +102,148 @@ impl Scheduler {
             self.in_saver = true;
             return Plan {
                 refresh_feeds: false,
-                redraw: Redraw::None,
-                refresh_full: false,
+                due: None,
                 resumed,
             };
         }
         if std::mem::take(&mut self.in_saver) {
-            self.need_full = true;
+            self.pend(Due::AwayExit);
         }
         let refresh_feeds = match self.last_refresh {
             None => true,
             Some(r) => t.wall.saturating_sub(r) >= self.refresh_secs,
         };
-        let other_full = self.need_full;
         if refresh_feeds {
             self.last_refresh = Some(t.wall);
-            self.need_full = true;
         }
         let minute = t.wall / 60;
         let new_minute = self.last_minute != Some(minute);
         self.last_minute = Some(minute);
-        let redraw = if std::mem::take(&mut self.need_full) {
-            self.partials = 0;
-            Redraw::Full
-        } else if new_minute {
-            if self.partials >= self.full_every {
-                self.partials = 0;
-                Redraw::Full
-            } else {
-                self.partials += 1;
-                Redraw::Partial
-            }
-        } else {
-            Redraw::None
+        let due = match self.pending.take() {
+            Some(d) => Some(d),
+            None if refresh_feeds => Some(Due::RefreshStart),
+            None if new_minute => Some(Due::Minute),
+            None => None,
         };
         Plan {
             refresh_feeds,
-            redraw,
-            refresh_full: redraw == Redraw::Full && refresh_feeds && !other_full,
+            due,
             resumed,
         }
+    }
+}
+
+/// Waveform and mode of a whole-frame redraw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wave {
+    /// The nav decision ([`RedrawPolicy::nav`]), resolved and logged when drawn.
+    Nav,
+    Fixed(Waveform, UpdateMode),
+}
+
+/// The one redraw policy: owns the nav, page-turn and minute cadences and maps every redraw cause
+/// to its waveform and update mode.
+#[derive(Debug)]
+pub struct RedrawPolicy {
+    wf: Waveforms,
+    /// Minute partials: GC16 full after this many.
+    minute_every: u32,
+    minutes: u32,
+    turns: u32,
+    navs: u32,
+}
+
+impl RedrawPolicy {
+    pub fn new(wf: Waveforms, full_refresh_every: u32) -> RedrawPolicy {
+        RedrawPolicy {
+            wf,
+            minute_every: full_refresh_every.max(1),
+            minutes: 0,
+            turns: 0,
+            navs: 0,
+        }
+    }
+
+    /// The next nav redraw (view change, refresh landed, item open, refresh start), logged so
+    /// device observations match the log. Under `partial`, every `nav_full_every`-th is GC16 full.
+    pub fn nav(&mut self) -> (Waveform, UpdateMode) {
+        let r = if self.wf.nav_mode == NavMode::Full {
+            (self.wf.nav, UpdateMode::Full)
+        } else {
+            self.navs += 1;
+            if self.navs >= self.wf.nav_full_every.max(1) {
+                self.navs = 0;
+                (Waveform::Gc16, UpdateMode::Full)
+            } else {
+                (self.wf.nav, UpdateMode::Partial)
+            }
+        };
+        match r.1 {
+            UpdateMode::Full => logf!("nav redraw: full {:?}", r.0),
+            UpdateMode::Partial => logf!("nav redraw: partial {:?}", r.0),
+        }
+        r
+    }
+
+    /// One page turn: every `page_full_every`-th is a full `nav` refresh (never the nav cadence),
+    /// the rest `page_turn` partials.
+    pub fn page_turn(&mut self) -> Wave {
+        self.turns += 1;
+        if self.turns >= self.wf.page_full_every.max(1) {
+            self.turns = 0;
+            Wave::Fixed(self.wf.nav, UpdateMode::Full)
+        } else {
+            Wave::Fixed(self.wf.page_turn, UpdateMode::Partial)
+        }
+    }
+
+    /// A view change (a full nav redraw happens anyway): restart the page-turn count.
+    pub fn view_changed(&mut self) {
+        self.turns = 0;
+    }
+
+    /// Rotation: GC16 full, and the page-turn count restarts.
+    pub fn rotate(&mut self) -> Wave {
+        self.turns = 0;
+        Wave::Fixed(Waveform::Gc16, UpdateMode::Full)
+    }
+
+    /// The away screen and the first paint.
+    pub fn away(&self) -> (Waveform, UpdateMode) {
+        (Waveform::Gc16, UpdateMode::Full)
+    }
+
+    /// The whole screen was drawn by a handler: the minute partial count starts over.
+    pub fn drawn_full(&mut self) {
+        self.minutes = 0;
+    }
+
+    /// A scheduler redraw: its wave, and whether it covers only the frame's dynamic rects.
+    pub fn due(&mut self, due: Due) -> (Wave, bool) {
+        match due {
+            Due::Minute if self.minutes < self.minute_every => {
+                self.minutes += 1;
+                (Wave::Fixed(self.wf.clock, UpdateMode::Partial), true)
+            }
+            Due::RefreshStart => {
+                self.minutes = 0;
+                (Wave::Nav, false)
+            }
+            _ => {
+                self.minutes = 0;
+                (Wave::Fixed(Waveform::Gc16, UpdateMode::Full), false)
+            }
+        }
+    }
+
+    /// The touch-down highlight flash (always a partial).
+    pub fn highlight(&self) -> Waveform {
+        self.wf.highlight
+    }
+
+    /// Clearing a highlight no redraw replaced: a `page_turn` partial of its rect.
+    pub fn highlight_clear(&self) -> (Waveform, UpdateMode) {
+        (self.wf.page_turn, UpdateMode::Partial)
     }
 }
 
@@ -161,41 +275,63 @@ pub fn power_press(away: bool, level: u8) -> AwayStep {
     }
 }
 
-/// Page-turn waveform cadence: every `every`-th turn is a full `nav` refresh, the rest `page_turn`.
-#[derive(Debug)]
-pub struct Turns {
-    every: u32,
-    n: u32,
-}
-
-impl Turns {
-    pub fn new(every: u32) -> Turns {
-        Turns {
-            every: every.max(1),
-            n: 0,
-        }
-    }
-
-    /// Count one page turn; true when this one is the full.
-    pub fn turn(&mut self) -> bool {
-        self.n += 1;
-        if self.n >= self.every {
-            self.n = 0;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// A full nav redraw happened anyway (view change): restart the count.
-    pub fn reset(&mut self) {
-        self.n = 0;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+
+    /// The scheduler plus the policy's minute cadence, reported in the pre-policy shape so the
+    /// cadence tests keep their meaning.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Redraw {
+        None,
+        Partial,
+        Full,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Plan {
+        refresh_feeds: bool,
+        redraw: Redraw,
+        /// The full was caused only by the refresh start (nav policy applies).
+        refresh_full: bool,
+        resumed: bool,
+    }
+
+    struct Scheduler {
+        s: super::Scheduler,
+        p: RedrawPolicy,
+    }
+
+    impl Scheduler {
+        fn new(refresh_secs: u64, full_every: u32) -> Scheduler {
+            Scheduler {
+                s: super::Scheduler::new(refresh_secs),
+                p: RedrawPolicy::new(Config::default().waveforms, full_every),
+            }
+        }
+        fn tick(&mut self, t: Tick) -> Plan {
+            let plan = self.s.tick(t);
+            let redraw = match plan.due.map(|d| self.p.due(d)) {
+                None => Redraw::None,
+                Some((_, true)) => Redraw::Partial,
+                Some((_, false)) => Redraw::Full,
+            };
+            Plan {
+                refresh_feeds: plan.refresh_feeds,
+                redraw,
+                refresh_full: plan.due == Some(Due::RefreshStart),
+                resumed: plan.resumed,
+            }
+        }
+        fn screen_changed(&mut self) {
+            self.s.screen_changed();
+        }
+        fn drawn_full(&mut self) {
+            self.s.drawn_full();
+            self.p.drawn_full();
+        }
+    }
 
     struct Clock {
         mono: f64,
@@ -364,20 +500,142 @@ mod tests {
         assert!(!p[0].refresh_full);
     }
 
+    fn policy(json: &str, every: u32) -> RedrawPolicy {
+        let (c, e) = Config::parse(json);
+        assert_eq!((e, c.warnings.len()), (None, 0));
+        RedrawPolicy::new(c.waveforms, every)
+    }
+
+    fn resolve(p: &mut RedrawPolicy, w: Wave) -> (Waveform, UpdateMode) {
+        match w {
+            Wave::Nav => p.nav(),
+            Wave::Fixed(w, m) => (w, m),
+        }
+    }
+
     #[test]
     fn page_turn_cadence() {
-        let mut t = Turns::new(3);
-        let v: Vec<bool> = (0..7).map(|_| t.turn()).collect();
+        let mut p = policy(r#"{"waveforms":{"page_full_every":3}}"#, 10);
+        let full =
+            |p: &mut RedrawPolicy| p.page_turn() == Wave::Fixed(Waveform::Reagl, UpdateMode::Full);
+        let v: Vec<bool> = (0..7).map(|_| full(&mut p)).collect();
         assert_eq!(v, [false, false, true, false, false, true, false]);
-        t.reset();
-        assert!(!t.turn());
-        let mut one = Turns::new(0);
+        p.view_changed();
+        assert!(!full(&mut p));
+        let _ = p.rotate();
         assert!(
-            one.turn() && one.turn(),
+            !full(&mut p) && !full(&mut p) && full(&mut p),
+            "rotate restarts the count"
+        );
+        let mut one = policy(r#"{"waveforms":{"page_full_every":0}}"#, 10);
+        assert!(
+            full(&mut one) && full(&mut one),
             "every 0 clamps to every turn full"
         );
     }
 
+    #[test]
+    fn nav_policy_sequences() {
+        let mut p = policy(r#"{"waveforms":{"nav_mode":"full"}}"#, 10);
+        for _ in 0..7 {
+            assert_eq!(p.nav(), (Waveform::Reagl, UpdateMode::Full));
+        }
+        let mut p = policy(
+            r#"{"waveforms":{"nav_mode":"partial","nav_full_every":3}}"#,
+            10,
+        );
+        let part = (Waveform::Reagl, UpdateMode::Partial);
+        let full = (Waveform::Gc16, UpdateMode::Full);
+        let got: Vec<_> = (0..7).map(|_| p.nav()).collect();
+        assert_eq!(got, vec![part, part, full, part, part, full, part]);
+    }
+
+    /// Pins the device-visible `(Waveform, UpdateMode)` sequence per redraw kind, for the default
+    /// config and `nav_mode: "full"` — taken from the pre-policy code (`eee69c9`).
+    #[test]
+    fn redraw_policy_table() {
+        use UpdateMode::{Full as F, Partial as P};
+        use Waveform::{Du, Gc16, Reagl};
+        type Seq = Vec<(Waveform, UpdateMode)>;
+        let run = |json: &str| -> [Seq; 6] {
+            let fresh = || policy(json, 10);
+            let mut p = fresh();
+            let nav = (0..7).map(|_| resolve(&mut p, Wave::Nav)).collect();
+            let mut p = fresh();
+            let turns = (0..7)
+                .map(|_| {
+                    let w = p.page_turn();
+                    resolve(&mut p, w)
+                })
+                .collect();
+            let mut p = fresh();
+            let minutes = (0..11)
+                .map(|_| {
+                    let (w, dynamic) = p.due(Due::Minute);
+                    assert_eq!(dynamic, matches!(w, Wave::Fixed(_, P)));
+                    resolve(&mut p, w)
+                })
+                .collect();
+            let mut p = fresh();
+            let others = [
+                Due::Start,
+                Due::ScreenChanged,
+                Due::AwayExit,
+                Due::SuspendGap,
+            ]
+            .map(|d| {
+                let (w, dynamic) = p.due(d);
+                assert!(!dynamic);
+                resolve(&mut p, w)
+            })
+            .to_vec();
+            let mut p = fresh();
+            let (w, dynamic) = p.due(Due::RefreshStart);
+            assert!(!dynamic);
+            let refresh = vec![resolve(&mut p, w)];
+            let mut p = fresh();
+            let r = p.rotate();
+            let rotate = vec![resolve(&mut p, r), p.away()];
+            [nav, turns, minutes, others, refresh, rotate]
+        };
+        let turns = vec![
+            (Reagl, P),
+            (Reagl, P),
+            (Reagl, P),
+            (Reagl, P),
+            (Reagl, P),
+            (Reagl, F),
+            (Reagl, P),
+        ];
+        let mut minutes = vec![(Du, P); 10];
+        minutes.push((Gc16, F));
+        let gc = vec![(Gc16, F); 4];
+        let rotate = vec![(Gc16, F), (Gc16, F)];
+        let mut nav = vec![(Reagl, P); 5];
+        nav.extend([(Gc16, F), (Reagl, P)]);
+        assert_eq!(
+            run("{}"),
+            [
+                nav,
+                turns.clone(),
+                minutes.clone(),
+                gc.clone(),
+                vec![(Reagl, P)],
+                rotate.clone()
+            ]
+        );
+        assert_eq!(
+            run(r#"{"waveforms":{"nav_mode":"full"}}"#),
+            [
+                vec![(Reagl, F); 7],
+                turns,
+                minutes,
+                gc,
+                vec![(Reagl, F)],
+                rotate
+            ]
+        );
+    }
     #[test]
     fn drawn_full_clears_pending_full() {
         let (mut s, mut c) = start();
