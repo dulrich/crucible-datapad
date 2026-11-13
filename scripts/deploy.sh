@@ -35,13 +35,12 @@ esac
 cd "$(dirname "$0")/.."
 
 vol=${DATAPAD_KINDLE_MOUNT:-}
-src=
 if [ -z "$vol" ]; then
   # findmnt prints "TARGET SOURCE"; match the filesystem label via lsblk.
   while read -r target source; do
     case "$source" in /dev/*) ;; *) continue ;; esac
     label=$(lsblk -no LABEL "$source" 2>/dev/null | head -n 1 || true)
-    if [ "$label" = "Kindle" ]; then vol=$target; src=$source; break; fi
+    if [ "$label" = "Kindle" ]; then vol=$target; break; fi
   done <<MOUNTS
 $(findmnt -rn -o TARGET,SOURCE 2>/dev/null || true)
 MOUNTS
@@ -73,4 +72,4 @@ if [ -d device/sh ]; then
 fi
 sync
 echo "deployed to $vol"
-echo "eject (run it yourself): sync; udisksctl unmount -b ${src:-<dev>} && udisksctl power-off -b <disk>"
+echo "eject (run it yourself): util eject-kindle"
