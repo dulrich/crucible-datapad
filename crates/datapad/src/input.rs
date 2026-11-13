@@ -1,18 +1,12 @@
-//! Touch input: 16-byte armv7 `input_event` decode (copied from `probe::evdev`) and a gesture recogniser
+//! Touch input: a gesture recogniser over decoded `evdev::RawEvent`s
 //! for MT type B slot 0 (taps, and the long-press exit in the top-right corner).
 
 use screen::{to_logical_point, Orientation};
 
-pub const EVENT_SIZE: usize = 16;
-pub const EV_SYN: u16 = 0;
-pub const EV_KEY: u16 = 1;
-pub const EV_ABS: u16 = 3;
-pub const KEY_POWER: u16 = 116;
-pub const SYN_REPORT: u16 = 0;
-pub const ABS_MT_SLOT: u16 = 0x2f;
-pub const ABS_MT_POSITION_X: u16 = 0x35;
-pub const ABS_MT_POSITION_Y: u16 = 0x36;
-pub const ABS_MT_TRACKING_ID: u16 = 0x39;
+use evdev::{
+    RawEvent, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_SLOT, ABS_MT_TRACKING_ID, EV_ABS,
+    EV_KEY, EV_SYN, KEY_POWER, SYN_REPORT,
+};
 
 pub const TAP_MAX_MS: u64 = 600;
 pub const TAP_MAX_TRAVEL: i32 = 40;
@@ -25,25 +19,9 @@ pub const SWIPE_RATIO: i32 = 2;
 /// ... and a duration no longer than this (a slow drag is not a flick).
 pub const SWIPE_MAX_MS: u64 = 800;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RawEvent {
-    pub typ: u16,
-    pub code: u16,
-    pub value: i32,
-}
-
 /// An event0 record that is a power-key press (value 1; release 0 and autorepeat 2 are not).
 pub fn is_power_press(e: RawEvent) -> bool {
     e.typ == EV_KEY && e.code == KEY_POWER && e.value == 1
-}
-
-/// Decode `u32 sec, u32 usec, u16 type, u16 code, i32 value` (little-endian); timestamps are unused.
-pub fn decode_event(b: &[u8; EVENT_SIZE]) -> RawEvent {
-    RawEvent {
-        typ: u16::from_le_bytes([b[8], b[9]]),
-        code: u16::from_le_bytes([b[10], b[11]]),
-        value: i32::from_le_bytes([b[12], b[13], b[14], b[15]]),
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,12 +182,16 @@ mod tests {
 
     fn abs(code: u16, value: i32) -> RawEvent {
         RawEvent {
+            sec: 0,
+            usec: 0,
             typ: EV_ABS,
             code,
             value,
         }
     }
     const SYN: RawEvent = RawEvent {
+        sec: 0,
+        usec: 0,
         typ: EV_SYN,
         code: SYN_REPORT,
         value: 0,
@@ -230,15 +212,6 @@ mod tests {
     fn lift(r: &mut Recogniser, t: u64) -> Option<Gesture> {
         r.event(abs(ABS_MT_TRACKING_ID, -1), t);
         r.event(SYN, t)
-    }
-
-    #[test]
-    fn decode() {
-        let mut b = [0u8; 16];
-        b[8] = 3;
-        b[10] = 0x39;
-        b[12..16].copy_from_slice(&(-1i32).to_le_bytes());
-        assert_eq!(decode_event(&b), abs(ABS_MT_TRACKING_ID, -1));
     }
 
     #[test]
@@ -376,6 +349,8 @@ mod tests {
     #[test]
     fn power_key_press_only() {
         let k = |code, value| RawEvent {
+            sec: 0,
+            usec: 0,
             typ: EV_KEY,
             code,
             value,
@@ -389,7 +364,7 @@ mod tests {
         b[8] = 1;
         b[10] = 116;
         b[12] = 1;
-        assert!(is_power_press(decode_event(&b)));
+        assert!(is_power_press(evdev::decode_event(&b)));
     }
 
     #[test]

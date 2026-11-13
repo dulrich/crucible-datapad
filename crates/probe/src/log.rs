@@ -1,6 +1,6 @@
 //! Timestamped run log: one file per run, every line echoed to stdout.
 
-use crate::evdev::RawEvent;
+use ::evdev::RawEvent;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;

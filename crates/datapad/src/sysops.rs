@@ -185,13 +185,6 @@ pub fn restore(ops: &mut dyn SystemOps, done: &AtomicBool) -> bool {
 
 // ---- real implementation ----
 
-extern "C" {
-    fn ioctl(fd: i32, req: std::ffi::c_ulong, ...) -> i32;
-}
-
-/// `_IOW('E', 0x90, int)`.
-const EVIOCGRAB: u32 = (1 << 30) | (4 << 16) | ((b'E' as u32) << 8) | 0x90;
-
 /// The grabbed touch node, opened once per process; the input thread reads a clone of it.
 static TOUCH_FILE: OnceLock<File> = OnceLock::new();
 
@@ -314,8 +307,7 @@ impl SystemOps for RealOps {
         let Some(f) = f else {
             return Err("touch node unavailable".into());
         };
-        // SAFETY: EVIOCGRAB takes an int by value; the fd is owned by a live 'static File.
-        let r = unsafe { ioctl(f.as_raw_fd(), EVIOCGRAB as std::ffi::c_ulong, on as i32) };
+        let r = evdev::grab(f.as_raw_fd(), on);
         if r < 0 {
             Err(format!("EVIOCGRAB {on}: {}", io::Error::last_os_error()))
         } else {
@@ -619,10 +611,5 @@ pub(crate) mod tests {
         remove_light_file(&p).unwrap();
         assert!(!p.exists());
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn eviocgrab_number() {
-        assert_eq!(EVIOCGRAB, 0x4004_4590);
     }
 }

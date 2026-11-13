@@ -15,7 +15,7 @@ use screen::{Screen, UpdateMode, Waveform};
 use crate::coalesce;
 use crate::config::{self, Config, State};
 use crate::display::{invert_outline, ms_since, target_rect, Display, Timing, HIGHLIGHT_PX};
-use crate::input::{decode_event, is_power_press, Gesture, RawEvent, Recogniser, EVENT_SIZE};
+use crate::input::{is_power_press, Gesture, Recogniser};
 use crate::lifecycle::{beat, STOP};
 use crate::light::Light;
 use crate::logf;
@@ -24,6 +24,7 @@ use crate::session::{state_path, Draw, NetCmd, Req, Session, Wave};
 use crate::store::DeviceNet;
 use crate::sysops::{self, RealOps};
 use crate::view::{drain_step, resolve, View};
+use evdev::{decode_event, RawEvent, EVENT_SIZE};
 
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
 

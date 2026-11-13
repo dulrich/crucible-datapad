@@ -71,6 +71,7 @@ pub fn final_page(page: usize, delta: i32, pages: usize) -> usize {
 mod tests {
     use super::*;
     use crate::input::*;
+    use evdev::*;
     use screen::Orientation;
     use std::collections::VecDeque;
 
@@ -82,12 +83,16 @@ mod tests {
 
     fn abs(code: u16, value: i32) -> Item {
         Item::Raw(RawEvent {
+            sec: 0,
+            usec: 0,
             typ: EV_ABS,
             code,
             value,
         })
     }
     const SYN: Item = Item::Raw(RawEvent {
+        sec: 0,
+        usec: 0,
         typ: EV_SYN,
         code: SYN_REPORT,
         value: 0,

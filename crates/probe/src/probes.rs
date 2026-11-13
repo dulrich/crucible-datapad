@@ -1,8 +1,9 @@
 //! The measurement subcommands. Screen drawing is generic over `screen::Screen` so it is host-testable.
 
-use crate::evdev::{self, Nodes, EV_ABS, EV_KEY};
+use crate::evdev::{self, Nodes};
 use crate::font::{draw_text, DEFAULT_SCALE};
 use crate::log::{fmt_event, unix_secs, Log};
+use ::evdev::{EV_ABS, EV_KEY};
 use screen::{Rect, Screen, Surface, UpdateMode, Waveform, BLACK, WHITE};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
