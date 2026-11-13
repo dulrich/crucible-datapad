@@ -1,10 +1,10 @@
 mod common;
 
 use screen::Rect;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use ui::{
-    away, dashboard, hit_test, reading_index, reading_item, reading_item_with, CardId, Feed, Fonts,
-    Frame, Orientation, Target, HEIGHT, WIDTH,
+    away, busy_rects, dashboard, hit_test, reading_index, reading_item, reading_item_with, CardId,
+    Feed, Fonts, Frame, Orientation, Target, HEIGHT, WIDTH,
 };
 
 const P: Orientation = Orientation::Portrait;
@@ -23,12 +23,26 @@ fn hash(f: &Frame) -> u64 {
     fnv1a(f.surface.data())
 }
 
+fn none() -> HashSet<String> {
+    HashSet::new()
+}
+
+fn ids(v: &[&str]) -> HashSet<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
 fn idx_feed(n: usize) -> Feed<ui::ReadingIndex> {
     Feed::Fresh(feeds::cache::Cached {
         value: common::entries(n),
         fetched_at: 0,
         age_secs: 5,
     })
+}
+
+fn busy_input() -> ui::DashboardInput {
+    let mut i = common::dashboard_input(Some(30));
+    i.busy = true;
+    i
 }
 
 fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
@@ -69,10 +83,13 @@ fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ("reading-item-long-title", reading_item(f, &long, 0, P).0),
         ("reading-item-p1", reading_item(f, &item, 0, P).0),
         ("reading-item-last", reading_item(f, &item, pages - 1, P).0),
-        ("reading-index", reading_index(f, &idx_feed(12), 0, P).0),
+        (
+            "reading-index",
+            reading_index(f, &idx_feed(12), 0, P, &none(), None).0,
+        ),
         (
             "reading-index-missing",
-            reading_index(f, &Feed::Missing(None), 0, P).0,
+            reading_index(f, &Feed::Missing(None), 0, P, &none(), None).0,
         ),
         (
             "dashboard-fresh-landscape",
@@ -84,9 +101,43 @@ fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ),
         (
             "reading-index-landscape",
-            reading_index(f, &idx_feed(12), 0, L).0,
+            reading_index(f, &idx_feed(12), 0, L, &none(), None).0,
         ),
         ("reading-item-p1-landscape", reading_item(f, &item, 0, L).0),
+        ("dashboard-busy", dashboard(f, &busy_input(), P)),
+        ("dashboard-busy-landscape", dashboard(f, &busy_input(), L)),
+        (
+            "reading-item-unmarked",
+            reading_item_with(f, &item, 0, P, false, &|_| None).0,
+        ),
+        (
+            "reading-item-marked",
+            reading_item_with(f, &item, 0, P, true, &|_| None).0,
+        ),
+        (
+            "reading-item-unmarked-landscape",
+            reading_item_with(f, &item, 0, L, false, &|_| None).0,
+        ),
+        (
+            "reading-item-marked-landscape",
+            reading_item_with(f, &item, 0, L, true, &|_| None).0,
+        ),
+        (
+            "reading-index-pending",
+            reading_index(f, &idx_feed(12), 0, P, &none(), Some("item-1")).0,
+        ),
+        (
+            "reading-index-read-filtered",
+            reading_index(
+                f,
+                &idx_feed(12),
+                0,
+                P,
+                &ids(&["item-0", "item-2", "item-5"]),
+                None,
+            )
+            .0,
+        ),
         ("away-portrait", away(f, P, "14:05")),
         ("away-landscape", away(f, L, "14:05")),
         (
@@ -107,7 +158,7 @@ fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                     data: &buf[..],
                 })
             };
-            reading_item_with(f, &it, 0, P, &look).0
+            reading_item_with(f, &it, 0, P, false, &look).0
         }),
         ("reading-item-image-placeholder", {
             let buf = common::gradient(100, 50);
@@ -130,7 +181,7 @@ fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                     data: &buf[..],
                 })
             };
-            reading_item_with(f, &it, 0, P, &look).0
+            reading_item_with(f, &it, 0, P, false, &look).0
         }),
     ]
 }
@@ -230,7 +281,7 @@ fn dashboard_hit_testing() {
 #[test]
 fn reading_index_hit_testing() {
     let f = Fonts::embedded();
-    let (fr, pages) = reading_index(&f, &idx_feed(12), 0, P);
+    let (fr, pages) = reading_index(&f, &idx_feed(12), 0, P, &none(), None);
     assert_eq!(pages, 2);
     let rows: Vec<_> = fr
         .targets
@@ -248,7 +299,7 @@ fn reading_index_hit_testing() {
     assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
     assert_eq!(hit_test(&fr, 1000, 80), Some(Target::Exit));
     // Page 2 lists the rest; out-of-range pages clamp.
-    let (fr2, _) = reading_index(&f, &idx_feed(12), 99, P);
+    let (fr2, _) = reading_index(&f, &idx_feed(12), 99, P, &none(), None);
     let ids: Vec<_> = fr2
         .targets
         .iter()
@@ -261,7 +312,7 @@ fn reading_index_hit_testing() {
         })
         .collect();
     assert_eq!(ids, ["item-7", "item-8", "item-9", "item-10", "item-11"]);
-    let (_, empty_pages) = reading_index(&f, &Feed::Missing(None), 0, P);
+    let (_, empty_pages) = reading_index(&f, &Feed::Missing(None), 0, P, &none(), None);
     assert_eq!(empty_pages, 1);
 }
 
@@ -356,6 +407,7 @@ fn control_strip_hit_testing_both_orientations() {
         assert_eq!(fr.size(), ui::size(o));
         let exit = Rect::new(fr.size().0 as i32 - 160, 0, 160, 160);
         let mut want: Vec<Target> = (0..=2).map(Target::Light).collect();
+        want.push(Target::Refresh);
         want.push(Target::Rotate);
         for t in want {
             let (r, _) = fr.targets.iter().find(|(_, x)| *x == t).unwrap();
@@ -420,7 +472,7 @@ fn landscape_reader_paginates() {
     assert_eq!(fr.size(), (1448, 1072));
     assert_eq!(hit_test(&fr, 100, 600), Some(Target::PrevPage));
     assert_eq!(hit_test(&fr, 1300, 600), Some(Target::NextPage));
-    let (ix, ipages) = reading_index(&f, &idx_feed(12), 0, L);
+    let (ix, ipages) = reading_index(&f, &idx_feed(12), 0, L, &none(), None);
     assert_eq!(ipages, 3);
     let rows = ix
         .targets
@@ -439,5 +491,133 @@ fn away_is_static() {
         assert!(fr.targets.is_empty() && fr.dynamic.is_empty());
         assert!(fr.surface.data().iter().any(|&b| b < 128));
         assert_eq!(hit_test(&fr, 500, 900), None);
+    }
+}
+
+#[test]
+fn refresh_target_hit_tests_in_both_orientations() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        for busy in [false, true] {
+            let mut input = common::dashboard_input(Some(30));
+            input.busy = busy;
+            let fr = dashboard(&f, &input, o);
+            let (r, _) = fr
+                .targets
+                .iter()
+                .find(|(_, t)| *t == Target::Refresh)
+                .expect("refresh target");
+            let (x, y) = center(*r);
+            assert_eq!(hit_test(&fr, x, y), Some(Target::Refresh), "{o:?}");
+            assert_eq!(busy_rects(o)[1], *r, "{o:?} busy rect is the refresh rect");
+        }
+    }
+}
+
+fn ui_contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.w as i32 && y < r.y + r.h as i32
+}
+
+#[test]
+fn busy_diff_is_confined_to_busy_rects() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let idle = dashboard(&f, &common::dashboard_input(Some(30)), o);
+        let busy = dashboard(&f, &busy_input(), o);
+        assert_ne!(hash(&idle), hash(&busy), "{o:?} busy must differ");
+        let rects = busy_rects(o);
+        let (w, h) = idle.size();
+        let (mut in_refresh, mut in_status) = (0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                if idle.surface.pixel(x, y) == busy.surface.pixel(x, y) {
+                    continue;
+                }
+                let (xi, yi) = (x as i32, y as i32);
+                let hit = rects.iter().position(|r| ui_contains(*r, xi, yi));
+                assert!(hit.is_some(), "{o:?}: diff outside busy rects at ({x},{y})");
+                if hit == Some(0) {
+                    in_status += 1;
+                } else {
+                    in_refresh += 1;
+                }
+            }
+        }
+        assert!(in_status > 0 && in_refresh > 0, "{o:?}: both rects change");
+    }
+}
+
+#[test]
+fn mark_read_target_and_states() {
+    let f = Fonts::embedded();
+    let item = common::item("Three page item", 30);
+    for o in [P, L] {
+        let (_, pages) = reading_item(&f, &item, 0, o);
+        let mut hashes = Vec::new();
+        for marked in [false, true] {
+            for page in 0..pages {
+                let (fr, _) = reading_item_with(&f, &item, page, o, marked, &|_| None);
+                let (r, _) = fr
+                    .targets
+                    .iter()
+                    .find(|(_, t)| *t == Target::MarkRead)
+                    .unwrap_or_else(|| panic!("{o:?} p{page}: mark-read target"));
+                let exit = Rect::new(fr.size().0 as i32 - 160, 0, 160, 160);
+                assert!(!overlaps(*r, exit), "{o:?} mark-read in exit corner");
+                let (x, y) = center(*r);
+                assert_eq!(hit_test(&fr, x, y), Some(Target::MarkRead));
+                if page == 0 {
+                    hashes.push(hash(&fr));
+                }
+            }
+        }
+        assert_ne!(hashes[0], hashes[1], "{o:?} marked differs from unmarked");
+    }
+}
+
+#[test]
+fn read_set_filters_index_and_page_count() {
+    let f = Fonts::embedded();
+    // Portrait fits 7 rows per page: 8 items = 2 pages, minus one read = 1 page.
+    let (_, full) = reading_index(&f, &idx_feed(8), 0, P, &none(), None);
+    assert_eq!(full, 2);
+    let (fr, filtered) = reading_index(&f, &idx_feed(8), 0, P, &ids(&["item-3"]), None);
+    assert_eq!(filtered, 1);
+    let rows: Vec<&Target> = fr
+        .targets
+        .iter()
+        .map(|(_, t)| t)
+        .filter(|t| matches!(t, Target::ReadingRow(_)))
+        .collect();
+    assert_eq!(rows.len(), 7);
+    assert!(!rows.contains(&&Target::ReadingRow("item-3".into())));
+    // Unknown ids in the read set are harmless.
+    let (_, same) = reading_index(&f, &idx_feed(8), 0, P, &ids(&["nope"]), None);
+    assert_eq!(same, 2);
+}
+
+#[test]
+fn pending_row_is_drawn_busy_only_for_that_row() {
+    let f = Fonts::embedded();
+    let plain = reading_index(&f, &idx_feed(12), 0, P, &none(), None).0;
+    let pend = reading_index(&f, &idx_feed(12), 0, P, &none(), Some("item-1")).0;
+    let unknown = reading_index(&f, &idx_feed(12), 0, P, &none(), Some("nope")).0;
+    assert_ne!(hash(&plain), hash(&pend));
+    assert_eq!(hash(&plain), hash(&unknown));
+    let (row, _) = pend
+        .targets
+        .iter()
+        .find(|(_, t)| *t == Target::ReadingRow("item-1".into()))
+        .unwrap();
+    for y in 0..plain.size().1 {
+        for x in 0..plain.size().0 {
+            if plain.surface.pixel(x, y) != pend.surface.pixel(x, y) {
+                let (xi, yi) = (x as i32, y as i32);
+                assert!(
+                    ui_contains(*row, xi, yi),
+                    "diff outside pending row ({x},{y})"
+                );
+            }
+        }
     }
 }

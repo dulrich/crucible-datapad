@@ -59,9 +59,9 @@ fn image_never_splits_across_pages() {
         for _ in 0..n {
             it.blocks.insert(0, para.clone());
         }
-        let (_, pages) = reading_item_with(&f, &it, 0, P, &look);
+        let (_, pages) = reading_item_with(&f, &it, 0, P, false, &look);
         let per_page: Vec<usize> = (0..pages)
-            .map(|p| solid_rows(&reading_item_with(&f, &it, p, P, &look).0, 0x77, 600))
+            .map(|p| solid_rows(&reading_item_with(&f, &it, p, P, false, &look).0, 0x77, 600))
             .collect();
         assert!(
             per_page.iter().all(|&r| r == 0 || r == 300),
@@ -90,7 +90,7 @@ fn mismatched_or_missing_buffer_draws_placeholder() {
             data: &small[..],
         })
     };
-    let a = reading_item_with(&f, &it, 0, P, &wrong).0;
+    let a = reading_item_with(&f, &it, 0, P, false, &wrong).0;
     assert_eq!(a.surface.data(), &want[..], "wrong size == no buffer");
     let short = [0x77u8; 10];
     let trunc = |_: &str| {
@@ -100,7 +100,7 @@ fn mismatched_or_missing_buffer_draws_placeholder() {
             data: &short[..],
         })
     };
-    let b = reading_item_with(&f, &it, 0, P, &trunc).0;
+    let b = reading_item_with(&f, &it, 0, P, false, &trunc).0;
     assert_eq!(b.surface.data(), &want[..], "short data == no buffer");
     // src null never consults the lookup.
     let null = common::image_item(None, 600, 300, "alt text");
@@ -112,7 +112,7 @@ fn mismatched_or_missing_buffer_draws_placeholder() {
             data: &ok[..],
         })
     };
-    let c = reading_item_with(&f, &null, 0, P, &look).0;
+    let c = reading_item_with(&f, &null, 0, P, false, &look).0;
     assert_eq!(solid_rows(&c, 0x77, 600), 0);
 }
 
@@ -128,7 +128,7 @@ fn oversized_image_and_deep_levels_do_not_panic() {
         })
     };
     let it = common::image_item(Some("item-0/img/0.pgm"), 900, 1500, "tall");
-    let (fr, pages) = reading_item_with(&f, &it, 1, P, &look);
+    let (fr, pages) = reading_item_with(&f, &it, 1, P, false, &look);
     assert!(pages >= 2);
     assert!(solid_rows(&fr, 0x77, 600) <= 1170, "clipped to the body");
     let mut deep = common::nested_list_item();

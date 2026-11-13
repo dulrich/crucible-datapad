@@ -2,7 +2,8 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 
-use ui::{away, dashboard, reading_index, reading_item, Fonts, Orientation};
+use std::collections::HashSet;
+use ui::{away, dashboard, reading_index, reading_item, reading_item_with, Fonts, Orientation};
 
 fn main() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ui-preview");
@@ -42,7 +43,7 @@ fn main() {
     let im = common::image_item(Some("item-0/img/0.pgm"), 600, 300, "gradient");
     write(
         "reading-item-image",
-        &ui::reading_item_with(&f, &im, 0, Orientation::Portrait, &look)
+        &ui::reading_item_with(&f, &im, 0, Orientation::Portrait, false, &look)
             .0
             .surface,
     );
@@ -69,8 +70,35 @@ fn main() {
         );
         write(
             &format!("reading-index{sfx}"),
-            &reading_index(&f, &idx, 0, o).0.surface,
+            &reading_index(&f, &idx, 0, o, &HashSet::new(), None)
+                .0
+                .surface,
         );
+        write(
+            &format!("reading-index-pending{sfx}"),
+            &reading_index(&f, &idx, 0, o, &HashSet::new(), Some("item-1"))
+                .0
+                .surface,
+        );
+        let read: HashSet<String> = ["item-0", "item-2"].iter().map(|s| s.to_string()).collect();
+        write(
+            &format!("reading-index-read-filtered{sfx}"),
+            &reading_index(&f, &idx, 0, o, &read, None).0.surface,
+        );
+        let mut busy = common::dashboard_input(Some(30));
+        busy.busy = true;
+        write(
+            &format!("dashboard-busy{sfx}"),
+            &dashboard(&f, &busy, o).surface,
+        );
+        for (marked, name) in [(false, "unmarked"), (true, "marked")] {
+            write(
+                &format!("reading-item-{name}{sfx}"),
+                &reading_item_with(&f, &it, 0, o, marked, &|_| None)
+                    .0
+                    .surface,
+            );
+        }
         write(
             &format!("reading-item-p1{sfx}"),
             &reading_item(&f, &it, 0, o).0.surface,

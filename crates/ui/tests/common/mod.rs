@@ -181,6 +181,7 @@ pub fn dashboard_input(age: Option<u64>) -> DashboardInput {
         status: feed(status(), age),
         reading: feed(entries(5), age),
         light: 0,
+        busy: false,
     }
 }
 

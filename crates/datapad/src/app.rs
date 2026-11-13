@@ -403,6 +403,7 @@ impl Session {
             status: classify(self.cache.read_at(K_STATUS, now), sa),
             reading: self.reading_feed(now),
             light: self.light,
+            busy: false,
         }
     }
 
@@ -417,6 +418,8 @@ impl Session {
                 &self.reading_feed(now),
                 *page,
                 self.orientation,
+                &std::collections::HashSet::new(),
+                None,
             ),
             View::Item { item, page } => {
                 let images = &self.images;
@@ -424,7 +427,7 @@ impl Session {
                     let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
                     Some(ui::Gray { w, h, data })
                 };
-                ui::reading_item_with(&self.fonts, item, *page, self.orientation, &look)
+                ui::reading_item_with(&self.fonts, item, *page, self.orientation, false, &look)
             }
         };
         self.pages = pages.max(1);
@@ -950,6 +953,8 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                             draw = Some(nav);
                         }
                     }
+                    // WP-3: wire refresh and mark-read; ignored until then.
+                    Some(Target::Refresh | Target::MarkRead) => {}
                     Some(t) => {
                         if let Some(v) = navigate(&s.view, t, s.pages) {
                             s.view = v;

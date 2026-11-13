@@ -8,11 +8,22 @@ use screen::{Rect, Surface};
 pub const LIGHT_SEGMENTS: u8 = 3;
 const SEG_W: i32 = 84;
 const GAP: i32 = 12;
+const REF_W: i32 = 84;
 const ROT_W: i32 = 96;
 /// Strip height; also the touch height of every control.
 pub(crate) const STRIP_H: i32 = 100;
 /// Total strip width.
-pub(crate) const STRIP_W: i32 = SEG_W * LIGHT_SEGMENTS as i32 + GAP + ROT_W;
+pub(crate) const STRIP_W: i32 = SEG_W * LIGHT_SEGMENTS as i32 + GAP + REF_W + GAP + ROT_W;
+
+/// The refresh segment of a strip whose top-left is (x, y): the only strip pixels that change with `busy`.
+pub(crate) fn refresh_rect(x: i32, y: i32) -> Rect {
+    Rect::new(
+        x + SEG_W * LIGHT_SEGMENTS as i32 + GAP,
+        y,
+        REF_W as u32,
+        STRIP_H as u32,
+    )
+}
 
 /// Horizontal span fill of a disk centred at (cx, cy); `min_x` clips spans on the left.
 fn disk(s: &mut Surface, cx: i32, cy: i32, r: i32, min_x: i32, g: u8) {
@@ -62,9 +73,61 @@ fn rotate_icon(s: &mut Surface, cx: i32, cy: i32, fg: u8) {
     frame_rect(s, Rect::new(cx - 20, cy - 11, 40, 22), 3, fg);
 }
 
+/// Filled triangle (bounding-box scan, edge-function test).
+pub(crate) fn tri(s: &mut Surface, p: [(i32, i32); 3], g: u8) {
+    let edge = |a: (i32, i32), b: (i32, i32), c: (i32, i32)| {
+        (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+    };
+    let x0 = p.iter().map(|q| q.0).min().unwrap_or(0);
+    let x1 = p.iter().map(|q| q.0).max().unwrap_or(0);
+    let y0 = p.iter().map(|q| q.1).min().unwrap_or(0);
+    let y1 = p.iter().map(|q| q.1).max().unwrap_or(0);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let c = (x, y);
+            let (a, b, d) = (
+                edge(p[0], p[1], c),
+                edge(p[1], p[2], c),
+                edge(p[2], p[0], c),
+            );
+            if (a >= 0 && b >= 0 && d >= 0) || (a <= 0 && b <= 0 && d <= 0) {
+                s.fill_rect(Rect::new(x, y, 1, 1), g);
+            }
+        }
+    }
+}
+
+/// Refresh glyph (lucide rotate-cw style): a clockwise ring open at the upper right, ending in an arrowhead.
+fn refresh_icon(s: &mut Surface, cx: i32, cy: i32, fg: u8, bg: u8) {
+    const R: i32 = 19;
+    ring(s, cx, cy, R, 4, fg, bg);
+    // Open the gap: pixels whose screen angle (y down) lies in (-80 deg, -25 deg).
+    for dy in -R..=R {
+        for dx in -R..=R {
+            if dx * dx + dy * dy > R * R {
+                continue;
+            }
+            let a = (dy as f64).atan2(dx as f64).to_degrees();
+            if a > -80.0 && a < -25.0 {
+                s.fill_rect(Rect::new(cx + dx, cy + dy, 1, 1), bg);
+            }
+        }
+    }
+    // Arrowhead at the clockwise end (about -80 deg), pointing along the tangent (rightwards).
+    let (ex, ey) = (cx + 3, cy - R + 2);
+    tri(s, [(ex - 2, ey - 11), (ex - 2, ey + 11), (ex + 14, ey)], fg);
+}
+
 /// Draw the strip with its top-left at (x, y); `active` is the selected light segment (clamped).
-/// Returns `Light(i)` and `Rotate` targets, each `STRIP_H` tall.
-pub(crate) fn strip(s: &mut Surface, x: i32, y: i32, active: u8) -> Vec<(Rect, Target)> {
+/// `busy` draws the refresh segment filled (inverted). Returns `Light(i)`, `Refresh` and `Rotate`
+/// targets, each `STRIP_H` tall.
+pub(crate) fn strip(
+    s: &mut Surface,
+    x: i32,
+    y: i32,
+    active: u8,
+    busy: bool,
+) -> Vec<(Rect, Target)> {
     let active = active.min(LIGHT_SEGMENTS - 1);
     let mut targets = Vec::new();
     let seg_all = Rect::new(x, y, (SEG_W * LIGHT_SEGMENTS as i32) as u32, STRIP_H as u32);
@@ -86,12 +149,15 @@ pub(crate) fn strip(s: &mut Surface, x: i32, y: i32, active: u8) -> Vec<(Rect, T
         targets.push((r, Target::Light(i)));
     }
     frame_rect(s, seg_all, 3, 0);
-    let rot = Rect::new(
-        x + SEG_W * LIGHT_SEGMENTS as i32 + GAP,
-        y,
-        ROT_W as u32,
-        STRIP_H as u32,
-    );
+    let rf = refresh_rect(x, y);
+    let (fg, bg) = if busy { (255, 0) } else { (0, 255) };
+    if busy {
+        s.fill_rect(rf, 0);
+    }
+    frame_rect(s, rf, 3, 0);
+    refresh_icon(s, rf.x + REF_W / 2, y + STRIP_H / 2, fg, bg);
+    targets.push((rf, Target::Refresh));
+    let rot = Rect::new(rf.x + REF_W + GAP, y, ROT_W as u32, STRIP_H as u32);
     frame_rect(s, rot, 3, 0);
     rotate_icon(s, rot.x + ROT_W / 2, y + STRIP_H / 2, 0);
     targets.push((rot, Target::Rotate));

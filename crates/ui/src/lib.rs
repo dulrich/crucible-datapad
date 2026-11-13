@@ -13,7 +13,7 @@ use screen::{Rect, Surface};
 
 pub use away::away;
 pub use controls::LIGHT_SEGMENTS;
-pub use dashboard::{dashboard, DashboardInput, DeviceStatus};
+pub use dashboard::{busy_rects, dashboard, DashboardInput, DeviceStatus};
 pub use feeds::models::{
     Daily, Forecast, Host, RateLimits, ReadingEntry, ReadingIndex, ReadingItem, Status,
 };
@@ -52,6 +52,10 @@ pub enum Target {
     Light(u8),
     /// Toggle portrait / landscape.
     Rotate,
+    /// Refresh now (control strip).
+    Refresh,
+    /// Toggle the open reading item's read mark (reader chrome).
+    MarkRead,
 }
 
 pub struct Frame {

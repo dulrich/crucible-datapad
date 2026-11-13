@@ -2,8 +2,9 @@
 
 use crate::text::{Fonts, Weight};
 use crate::{frame_rect, size, Feed, Frame, Orientation, Target};
-use feeds::models::{Block, BlockKind, ReadingIndex, ReadingItem};
+use feeds::models::{Block, BlockKind, ReadingEntry, ReadingIndex, ReadingItem};
 use screen::{Rect, Surface};
+use std::collections::HashSet;
 
 const M: i32 = 40;
 const BODY_TOP: i32 = 170;
@@ -58,7 +59,40 @@ fn pages_for(n: usize, per: usize) -> usize {
     n.div_ceil(per).max(1)
 }
 
-/// Back button, optional header text, "n / N" footer, page arrows, and the page-zone targets.
+/// Mark-read button: sits left of the exit corner on every item page.
+fn mark_rect(g: Geo) -> Rect {
+    Rect::new(g.w - crate::EXIT_SIZE as i32 - 16 - 220, 40, 220, 80)
+}
+
+/// Thick line drawn as stepped squares (the check mark; the trimmed Inter lacks U+2713).
+fn thick_line(s: &mut Surface, a: (i32, i32), b: (i32, i32), t: i32, g: u8) {
+    let n = (b.0 - a.0).abs().max((b.1 - a.1).abs()).max(1);
+    for i in 0..=n {
+        let x = a.0 + (b.0 - a.0) * i / n;
+        let y = a.1 + (b.1 - a.1) * i / n;
+        s.fill_rect(Rect::new(x - t / 2, y - t / 2, t as u32, t as u32), g);
+    }
+}
+
+/// The mark-read button: framed `Mark read`, or filled with a procedural check and `Read` when marked.
+fn draw_mark(f: &Fonts, s: &mut Surface, r: Rect, marked: bool) {
+    let (fg, bg) = if marked { (255, 0) } else { (0, 255) };
+    s.fill_rect(r, bg);
+    frame_rect(s, r, 3, 0);
+    let label = if marked { "Read" } else { "Mark read" };
+    let tw = f.measure(Weight::Bold, label, 30.0);
+    let icon_w = if marked { 36 } else { 0 };
+    let x0 = r.x + (r.w as i32 - tw - icon_w) / 2;
+    let cy = r.y + r.h as i32 / 2;
+    if marked {
+        thick_line(s, (x0, cy + 1), (x0 + 9, cy + 10), 5, fg);
+        thick_line(s, (x0 + 9, cy + 10), (x0 + 26, cy - 10), 5, fg);
+    }
+    f.draw(s, Weight::Bold, label, 30.0, x0 + icon_w, cy + 11, fg);
+}
+
+/// Back button, optional header text, optional mark-read button (`mark` = its marked state),
+/// "n / N" footer, page arrows, and the page-zone targets.
 fn chrome(
     g: Geo,
     f: &Fonts,
@@ -66,11 +100,16 @@ fn chrome(
     header: &str,
     page: usize,
     count: usize,
+    mark: Option<bool>,
 ) -> Vec<(Rect, Target)> {
     let back = Rect::new(M, 40, 200, 80);
     frame_rect(s, back, 3, 0);
     f.draw(s, Weight::Bold, "‹ Back", 32.0, M + 28, 94, 0);
-    let t = f.ellipsize(Weight::Medium, header, 26.0, 600);
+    let hdr_w = match mark {
+        Some(_) => (mark_rect(g).x - 16 - (M + 230)).min(600),
+        None => 600,
+    };
+    let t = f.ellipsize(Weight::Medium, header, 26.0, hdr_w);
     f.draw(s, Weight::Medium, &t, 26.0, M + 230, 90, 0x50);
     let label = format!("{} / {}", page + 1, count);
     let w = f.measure(Weight::Medium, &label, 30.0);
@@ -91,33 +130,47 @@ fn chrome(
     }
     let third = (g.w / 3) as u32;
     let body_h = (g.h - BODY_TOP) as u32;
-    vec![
-        (back, Target::Back),
-        (Rect::new(0, BODY_TOP, third, body_h), Target::PrevPage),
-        (
-            Rect::new(g.w - third as i32, BODY_TOP, third, body_h),
-            Target::NextPage,
-        ),
-    ]
+    let mut t = vec![(back, Target::Back)];
+    if let Some(m) = mark {
+        let r = mark_rect(g);
+        draw_mark(f, s, r, m);
+        t.push((r, Target::MarkRead));
+    }
+    t.push((Rect::new(0, BODY_TOP, third, body_h), Target::PrevPage));
+    t.push((
+        Rect::new(g.w - third as i32, BODY_TOP, third, body_h),
+        Target::NextPage,
+    ));
+    t
 }
 
 /// The reading index: one paginated list of items (title, publication, minutes).
+/// Items whose id is in `read` (locally marked read) are omitted from the list and the page count.
+/// The row of `pending` (an open waiting on a fetch) is drawn busy: filled black with inverted text
+/// and a `loading…` marker on its meta line.
 pub fn reading_index(
     fonts: &Fonts,
     feed: &Feed<ReadingIndex>,
     page: usize,
     orientation: Orientation,
+    read: &HashSet<String>,
+    pending: Option<&str>,
 ) -> (Frame, usize) {
     let g = Geo::new(orientation);
     let mut s = g.surface();
-    let entries = feed.value().map_or(&[][..], |i| &i.items[..]);
+    let entries: Vec<&ReadingEntry> = feed
+        .value()
+        .map_or(&[][..], |i| &i.items[..])
+        .iter()
+        .filter(|e| !read.contains(&e.id))
+        .collect();
     let per = rows_per_page(g);
     let count = pages_for(entries.len(), per);
     let page = page.min(count - 1);
     let header = feed.note().map_or("Reading queue".to_string(), |n| {
         format!("Reading queue · {n}")
     });
-    let mut targets = chrome(g, fonts, &mut s, &header, page, count);
+    let mut targets = chrome(g, fonts, &mut s, &header, page, count, None);
     // Row targets are checked before the page zones (first match wins).
     let mut rows = Vec::new();
     if feed.value().is_none() {
@@ -133,11 +186,22 @@ pub fn reading_index(
     }
     for (k, e) in entries.iter().skip(page * per).take(per).enumerate() {
         let y = BODY_TOP + k as i32 * g.row_h();
-        s.fill_rect(Rect::new(g.tx, y, (MEASURE) as u32, 2), 0xB0);
-        let lines = fonts.wrap(Weight::Bold, &e.title, 34.0, MEASURE);
+        let busy = pending == Some(e.id.as_str());
+        // A busy row is filled black and its text inset 16 px, so it stays inside the measure.
+        let (inset, ink, sub) = if busy { (16, 255, 0xD0) } else { (0, 0, 0x50) };
+        if busy {
+            s.fill_rect(
+                Rect::new(g.tx, y + 2, MEASURE as u32, g.row_h() as u32 - 6),
+                0,
+            );
+        } else {
+            s.fill_rect(Rect::new(g.tx, y, (MEASURE) as u32, 2), 0xB0);
+        }
+        let (tx, tw) = (g.tx + inset, MEASURE - 2 * inset);
+        let lines = fonts.wrap(Weight::Bold, &e.title, 34.0, tw);
         for (i, l) in lines.iter().take(2).enumerate() {
             let l = if i == 1 && lines.len() > 2 {
-                fonts.ellipsize(Weight::Bold, &format!("{l} …"), 34.0, MEASURE)
+                fonts.ellipsize(Weight::Bold, &format!("{l} …"), 34.0, tw)
             } else {
                 l.clone()
             };
@@ -146,9 +210,9 @@ pub fn reading_index(
                 Weight::Bold,
                 &l,
                 34.0,
-                g.tx,
+                tx,
                 y + 46 + 42 * i as i32,
-                0,
+                ink,
             );
         }
         let meta = match (e.publication.as_deref(), e.minutes) {
@@ -157,16 +221,21 @@ pub fn reading_index(
             (None, Some(m)) => format!("{m} min"),
             (None, None) => String::new(),
         };
-        let meta = fonts.ellipsize(Weight::Regular, &meta, 26.0, MEASURE);
-        fonts.draw(
-            &mut s,
-            Weight::Regular,
-            &meta,
-            26.0,
-            g.tx,
-            y + 46 + 42 * (lines.len().clamp(1, 2) as i32 - 1) + 40,
-            0x50,
-        );
+        let meta_y = y + 46 + 42 * (lines.len().clamp(1, 2) as i32 - 1) + 40;
+        let meta_w = if busy { tw - 190 } else { tw };
+        let meta = fonts.ellipsize(Weight::Regular, &meta, 26.0, meta_w);
+        fonts.draw(&mut s, Weight::Regular, &meta, 26.0, tx, meta_y, sub);
+        if busy {
+            fonts.draw_right(
+                &mut s,
+                Weight::Bold,
+                "loading…",
+                26.0,
+                g.tx + MEASURE - inset,
+                meta_y,
+                255,
+            );
+        }
         rows.push((
             Rect::new(0, y, g.w as u32, g.row_h() as u32),
             Target::ReadingRow(e.id.clone()),
@@ -495,23 +564,25 @@ fn paginate(g: Geo, lines: &[Line]) -> Vec<Vec<(usize, i32)>> {
     pages
 }
 
-/// [`reading_item_with`] for items without image buffers (every image draws its placeholder).
+/// [`reading_item_with`] for an unmarked item without image buffers (every image draws its placeholder).
 pub fn reading_item(
     fonts: &Fonts,
     item: &ReadingItem,
     page: usize,
     orientation: Orientation,
 ) -> (Frame, usize) {
-    reading_item_with(fonts, item, page, orientation, &|_| None)
+    reading_item_with(fonts, item, page, orientation, false, &|_| None)
 }
 
 /// One page of an item (title first on page 1); returns the frame and the page count.
-/// `images` maps an image block's `src` to its pixels.
+/// `marked` is the item's read mark: the chrome shows `Mark read` (false) or a checked `Read` (true)
+/// as `Target::MarkRead` on every page. `images` maps an image block's `src` to its pixels.
 pub fn reading_item_with<'a>(
     fonts: &Fonts,
     item: &ReadingItem,
     page: usize,
     orientation: Orientation,
+    marked: bool,
     images: &dyn Fn(&str) -> Option<Gray<'a>>,
 ) -> (Frame, usize) {
     let g = Geo::new(orientation);
@@ -520,7 +591,7 @@ pub fn reading_item_with<'a>(
     let count = pages.len();
     let page = page.min(count - 1);
     let mut s = g.surface();
-    let targets = chrome(g, fonts, &mut s, &item.title, page, count);
+    let targets = chrome(g, fonts, &mut s, &item.title, page, count, Some(marked));
     for &(i, y) in &pages[page] {
         let l = &lines[i];
         if let Some(img) = &l.img {

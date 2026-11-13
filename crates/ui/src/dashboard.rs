@@ -1,6 +1,6 @@
 //! Cards dashboard (layout follows `references/spikes/2026-11-12-cards`).
 
-use crate::controls::{strip, STRIP_W};
+use crate::controls::{refresh_rect, strip, STRIP_W};
 use crate::text::{Fonts, Weight};
 use crate::{frame_rect, size, CardId, Feed, Frame, Orientation, Target};
 use feeds::models::{Daily, Forecast, RateLimits, ReadingIndex, Status};
@@ -29,6 +29,26 @@ pub struct DashboardInput {
     pub reading: Feed<ReadingIndex>,
     /// Active light segment (0 Moon, 1 Contrast, 2 Sun).
     pub light: u8,
+    /// A refresh is running: the refresh segment is drawn filled and the status line reads
+    /// `Wi-Fi on · refreshing…`. Only pixels inside [`busy_rects`] differ from the idle frame.
+    pub busy: bool,
+}
+
+const STRIP_Y: i32 = 172;
+
+fn status_rect() -> Rect {
+    Rect::new(M, 14, 850, 40)
+}
+
+fn strip_x(width: i32) -> i32 {
+    width - M - STRIP_W
+}
+
+/// The rects of a dashboard frame in `orientation` whose pixels change with `DashboardInput::busy`:
+/// `[status line, refresh segment]`. A device partial (DU) update of exactly these shows the busy state.
+pub fn busy_rects(orientation: Orientation) -> [Rect; 2] {
+    let (fw, _) = size(orientation);
+    [status_rect(), refresh_rect(strip_x(fw as i32), STRIP_Y)]
 }
 
 fn n0(v: Option<f64>) -> String {
@@ -138,7 +158,10 @@ impl Cx<'_> {
     }
 }
 
-fn status_line(d: &DeviceStatus) -> String {
+fn status_line(d: &DeviceStatus, busy: bool) -> String {
+    if busy {
+        return "Wi-Fi on · refreshing…".to_string();
+    }
     let batt = d
         .battery_pct
         .map_or("Battery ?".to_string(), |b| format!("Battery {b}%"));
@@ -165,16 +188,17 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
     };
     let mut dynamic = Vec::new();
     let (x, w) = (M, wi - 2 * M);
-    let strip_x = wi - M - STRIP_W;
+    let strip_x = strip_x(wi);
 
     // Control strip first: its targets win over the clock card (first match).
-    c.targets.extend(strip(&mut c.s, strip_x, 172, input.light));
+    c.targets
+        .extend(strip(&mut c.s, strip_x, STRIP_Y, input.light, input.busy));
 
     // Header: device status line (dynamic), clock (dynamic), date. Stays clear of the exit corner.
-    let status_rect = Rect::new(M, 14, 850, 40);
+    let status_rect = status_rect();
     c.fit(
         Weight::Regular,
-        &status_line(&input.device),
+        &status_line(&input.device, input.busy),
         24.0,
         M,
         44,
@@ -183,7 +207,8 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
     );
     dynamic.push(status_rect);
     c.text(Weight::Bold, &input.clock, 150.0, M, 190, 0);
-    dynamic.push(Rect::new(M - 4, 70, 620, 130));
+    // Narrowed from 620 so it stays clear of the (wider) control strip.
+    dynamic.push(Rect::new(M - 4, 70, 530, 130));
     c.fit(
         Weight::Medium,
         &input.date,
