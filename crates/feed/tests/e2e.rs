@@ -545,7 +545,7 @@ fn mark_read_disabled_when_export_root_is_not_the_daemon_root() {
         .unwrap()
         .as_ref()
         .unwrap()
-        .docs
+        .items
         .contains_key(&id));
     let (addr, h) = serve_n(slot, 4);
     let path = format!("/reading/{id}/read");

@@ -54,6 +54,44 @@ fn post_id(path: &str) -> Option<&str> {
     valid_item_id(id).then_some(id)
 }
 
+/// What a request addresses, parsed once from method + path (query stripped).
+#[derive(Debug, PartialEq, Eq)]
+enum Route<'a> {
+    Index,
+    Doc(&'a str),
+    Image(&'a str, u32),
+    MarkRead(&'a str),
+    NotFound,
+    MethodNotAllowed,
+}
+
+impl<'a> Route<'a> {
+    /// `POST` of the mark-read path is the one write route; every other non-`GET` is
+    /// [`Route::MethodNotAllowed`]; a `GET` of anything unknown is [`Route::NotFound`].
+    fn parse(method: &str, path: &'a str) -> Route<'a> {
+        if method == "POST" {
+            if let Some(id) = post_id(path) {
+                return Route::MarkRead(id);
+            }
+        }
+        if method != "GET" {
+            return Route::MethodNotAllowed;
+        }
+        let path = path.split('?').next().unwrap_or("");
+        let Some(name) = path.strip_prefix("/reading/") else {
+            return Route::NotFound;
+        };
+        if name.contains('/') {
+            return parse_image_src(name).map_or(Route::NotFound, |(id, n)| Route::Image(id, n));
+        }
+        match name.strip_suffix(".json") {
+            Some("index") => Route::Index,
+            Some(stem) if valid_item_id(stem) => Route::Doc(stem),
+            _ => Route::NotFound,
+        }
+    }
+}
+
 fn error(status: u16, msg: &str) -> Response {
     resp(status, &serde_json::json!({ "error": msg }).to_string())
 }
@@ -146,7 +184,7 @@ impl Builder {
             Ok(b) => {
                 eprintln!(
                     "datapad-feed: bundle rebuilt: {} items, {} skipped, changes {}, {} ms",
-                    b.docs.len(),
+                    b.items.len(),
                     b.skipped,
                     gen.map_or_else(|| "?".into(), |g| g.to_string()),
                     start.elapsed().as_millis()
@@ -193,53 +231,45 @@ impl Server {
     }
 
     /// Pure request handler: method, path (query stripped), `Authorization` header value.
+    /// Order: method (405), bearer (401), then the route (503 / 404 / 200). The mark-read
+    /// route is served only by [`Server::handle_post`]; here it is a 405 like any non-`GET`.
     pub fn handle(&mut self, method: &str, path: &str, auth: Option<&str>) -> Response {
-        if method != "GET" {
+        self.respond(Route::parse(method, path), auth)
+    }
+
+    fn respond(&self, route: Route<'_>, auth: Option<&str>) -> Response {
+        if matches!(route, Route::MethodNotAllowed | Route::MarkRead(_)) {
             return error(405, "method not allowed");
         }
-        let ok = auth
-            .and_then(bearer)
-            .is_some_and(|t| ct_eq(t.as_bytes(), self.token.as_bytes()));
-        if !ok {
+        if !self.authorized(auth) {
             return error(401, "unauthorized");
         }
-        let path = path.split('?').next().unwrap_or("");
-        let Some(name) = path.strip_prefix("/reading/") else {
-            return error(404, "not found");
-        };
-        if name.contains('/') {
-            let Some((id, n)) = parse_image_src(name) else {
-                return error(404, "not found");
-            };
-            let bundle = match self.current() {
-                Ok(b) => b,
-                Err(r) => return r,
-            };
-            return match bundle.images.get(id).and_then(|v| v.get(n as usize)) {
-                Some(bytes) => Response {
-                    status: 200,
-                    content_type: PGM,
-                    body: bytes.clone(),
-                },
-                None => error(404, "not found"),
-            };
-        }
-        let Some(stem) = name.strip_suffix(".json") else {
-            return error(404, "not found");
-        };
-        if !valid_item_id(stem) {
+        if route == Route::NotFound {
             return error(404, "not found");
         }
         let bundle = match self.current() {
             Ok(b) => b,
             Err(r) => return r,
         };
-        if stem == "index" {
-            return resp(200, &bundle.index_json);
-        }
-        match bundle.docs.get(stem) {
-            Some(d) => resp(200, d),
-            None => error(404, "not found"),
+        match route {
+            Route::Index => resp(200, &bundle.index_json),
+            Route::Doc(id) => match bundle.items.get(id) {
+                Some(item) => resp(200, &item.doc),
+                None => error(404, "not found"),
+            },
+            Route::Image(id, n) => match bundle
+                .items
+                .get(id)
+                .and_then(|item| item.images.get(n as usize))
+            {
+                Some(bytes) => Response {
+                    status: 200,
+                    content_type: PGM,
+                    body: bytes.clone(),
+                },
+                None => error(404, "not found"),
+            },
+            _ => error(404, "not found"),
         }
     }
 
@@ -250,17 +280,19 @@ impl Server {
 
     /// Checks before the body is read, in order: bearer (401), `Content-Length` present and
     /// numeric (400), at most [`MAX_BODY_BYTES`] (413). Returns the item id and body length.
-    /// Only called for a `POST` whose path is the mark-read route.
+    /// Any other route is a 404 after the bearer check.
     fn precheck_post<'a>(
         &self,
-        path: &'a str,
+        route: &Route<'a>,
         auth: Option<&str>,
         content_length: Option<&str>,
     ) -> Result<(&'a str, usize), Response> {
         if !self.authorized(auth) {
             return Err(error(401, "unauthorized"));
         }
-        let id = post_id(path).ok_or_else(|| error(404, "not found"))?;
+        let Route::MarkRead(id) = *route else {
+            return Err(error(404, "not found"));
+        };
         let len = content_length
             .map(str::trim)
             .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
@@ -289,7 +321,7 @@ impl Server {
         let Some(socket) = bundle.write_socket.as_deref() else {
             return error(503, "writes disabled");
         };
-        let Some(path) = bundle.paths.get(id) else {
+        let Some(path) = bundle.items.get(id).map(|i| &i.path) else {
             return error(404, "not found");
         };
         let result = cv::Client::connect(socket)
@@ -313,7 +345,7 @@ impl Server {
         content_length: Option<&str>,
         body: &[u8],
     ) -> Response {
-        match self.precheck_post(path, auth, content_length) {
+        match self.precheck_post(&Route::parse("POST", path), auth, content_length) {
             Ok((id, len)) if body.len() == len => self.finish_post(id, body),
             Ok(_) => error(400, "body length mismatch"),
             Err(r) => r,
@@ -325,12 +357,12 @@ impl Server {
         stream: &mut TcpStream,
         head: &[u8],
         extra: &[u8],
-        path: &str,
+        route: &Route<'_>,
         auth: Option<&str>,
         start: Instant,
     ) -> Response {
         let cl = header(head, "content-length");
-        let (id, len) = match self.precheck_post(path, auth, cl.as_deref()) {
+        let (id, len) = match self.precheck_post(route, auth, cl.as_deref()) {
             Ok(x) => x,
             Err(r) => {
                 // Take the (bounded) body the client is still sending so closing the socket
@@ -362,10 +394,12 @@ impl Server {
                     .map_or(buf.len(), |i| i + 4);
                 let (head, extra) = buf.split_at(split);
                 match parse_head(head) {
-                    Some((m, p, a)) if m == "POST" && post_id(&p).is_some() => {
-                        self.serve_post(&mut stream, head, extra, &p, a.as_deref(), start)
-                    }
-                    Some((m, p, a)) => self.handle(&m, &p, a.as_deref()),
+                    Some((m, p, a)) => match Route::parse(&m, &p) {
+                        route @ Route::MarkRead(_) => {
+                            self.serve_post(&mut stream, head, extra, &route, a.as_deref(), start)
+                        }
+                        route => self.respond(route, a.as_deref()),
+                    },
                     None => error(400, "bad request"),
                 }
             }
@@ -478,6 +512,7 @@ fn parse_head(head: &[u8]) -> Option<(String, String, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bundle::Item;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 
@@ -489,10 +524,13 @@ mod tests {
             index_json: format!("{{\"items\":[],\"tag\":\"{tag}\"}}"),
             ..Bundle::default()
         };
-        b.docs.insert("abc123".into(), "{\"id\":\"abc123\"}".into());
-        b.images.insert(
+        b.items.insert(
             "abc123".into(),
-            Arc::new(vec![PGM_BYTES.to_vec(), b"P5\n1 1\n255\n\x11".to_vec()]),
+            Item {
+                doc: "{\"id\":\"abc123\"}".into(),
+                images: Arc::new(vec![PGM_BYTES.to_vec(), b"P5\n1 1\n255\n\x11".to_vec()]),
+                ..Item::default()
+            },
         );
         b
     }
@@ -605,7 +643,7 @@ mod tests {
         // writes on, unknown id: 404 (no cv connection is attempted)
         let mut b = bundle(1000, "1");
         b.write_socket = Some("/nonexistent/cv.sock".into());
-        b.paths.insert("abc123".into(), "in/a.md".into());
+        b.items.get_mut("abc123").unwrap().path = "in/a.md".into();
         *slot.lock().unwrap() = Some(Arc::new(b));
         assert_eq!(s.handle_post("/reading/zzz/read", AUTH, cl, ok).status, 404);
         // known id but the daemon is unreachable: 502
