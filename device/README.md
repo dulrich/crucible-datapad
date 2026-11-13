@@ -12,7 +12,9 @@ Tap each Library item once, in this order, and report what you saw at the prompt
 4. **datapad-coexist** (freezes the UI instead of stopping it). Same screen as takeover. Report: the same, plus whether the home screen redraws cleanly afterwards and whether the Library is intact.
 5. **datapad-wifi** (UI stays up). Refuses to run unless the OTA binaries are blocked (`/usr/bin/otaupd~` and `otav3~` exist, `otaupd` and `otav3` do not); on refusal it logs "OTA block not verified - Wi-Fi probe aborted" and does nothing. Otherwise it enables Wi-Fi, logs connection-state changes for 90 s, logs the addresses, and restores the original Wi-Fi setting. Only the optional fetch step needs `/mnt/us/datapad/wifi-url.txt` (one URL on the first line); without it the fetch is skipped. Report: whether Wi-Fi joined and how long it took.
 6. **datapad-idle** (stops the stock UI, about 25 min). Samples clock, uptime and battery every minute for `DATAPAD_IDLE_MINUTES` (default 20), then restores the UI. Report: the battery percentage before and after, and whether the device was awake when it ended.
+7. **datapad-idle-frozen** (freezes the stock UI, about 15 min). The same sampler under the coexist freeze, leaving powerd alone: does the device suspend while `awesome` is stopped? Report: whether the screen changed during the run and whether Home came back on its own.
+8. **datapad-idle-awake** (freezes the stock UI, about 15 min). The same, holding `com.lab126.powerd preventScreenSaver 1` for the run (always reset to 0 on restore). Report: the same.
 
 ## Recovery
 
-Takeover, coexist and idle each start an independent watchdog that restores the UI after a ceiling (180 s; minutes plus 5 min for idle). If the screen is stuck anyway, hold the power button for 40 s to hard-reset; the stock UI comes back on boot. Nothing here touches system partitions.
+Takeover, coexist and the idle probes each start an independent watchdog that restores the UI after a ceiling (180 s; minutes plus 5 min for idle). If the screen is stuck anyway, hold the power button for 40 s to hard-reset; the stock UI comes back on boot. Nothing here touches system partitions.
