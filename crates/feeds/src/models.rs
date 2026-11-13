@@ -150,6 +150,9 @@ pub struct ReadingEntry {
     pub minutes: Option<u32>,
     #[serde(rename = "fetchedAt")]
     pub fetched_at: String,
+    /// Index (created) date `YYYY-MM-DD`; absent from old exporters or when unknown.
+    #[serde(default)]
+    pub date: Option<String>,
 }
 
 /// The `rev` view of the same `index.json` (`{"items":[{"id","rev"}]}`). Kept apart from
@@ -198,6 +201,9 @@ pub struct Block {
     pub h: Option<u32>,
     #[serde(default)]
     pub alt: Option<String>,
+    /// Bold spans: half-open char offsets into `text` (`[[s,e],…]`), sorted, non-overlapping.
+    #[serde(default)]
+    pub bold: Vec<(u32, u32)>,
 }
 
 /// Unknown kinds land in `Other`; consumers skip them.
@@ -227,6 +233,31 @@ mod tests {
     fn fx(name: &str) -> String {
         let p = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn reading_old_shape_defaults_date_and_bold() {
+        let i: ReadingIndex =
+            serde_json::from_str(r#"{"items":[{"id":"a","title":"T","publication":null,"minutes":null,"fetchedAt":"x"}]}"#)
+                .unwrap();
+        assert_eq!(i.items[0].date, None);
+        let b: Block =
+            serde_json::from_str(r#"{"kind":"paragraph","text":"hi","level":null}"#).unwrap();
+        assert!(b.bold.is_empty());
+    }
+
+    #[test]
+    fn reading_new_shape_parses_date_and_bold() {
+        let i: ReadingIndex = serde_json::from_str(
+            r#"{"items":[{"id":"a","title":"T","publication":null,"minutes":null,"fetchedAt":"x","date":"2026-11-13"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(i.items[0].date.as_deref(), Some("2026-11-13"));
+        let b: Block = serde_json::from_str(
+            r#"{"kind":"paragraph","text":"ab cd","level":null,"bold":[[0,2],[3,5]]}"#,
+        )
+        .unwrap();
+        assert_eq!(b.bold, vec![(0, 2), (3, 5)]);
     }
 
     #[test]

@@ -83,6 +83,7 @@ dependencies = [
 name = "datapad-feed"
 version = "0.1.0"
 dependencies = [
+ "feeds",
  "image",
  "serde",
  "serde_json",

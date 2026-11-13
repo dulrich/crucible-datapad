@@ -20,3 +20,6 @@ image = { version = "=0.25.10", default-features = false, features = ["jpeg", "p
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+feeds = { path = "../feeds" }

@@ -34,6 +34,9 @@ struct IndexItem<'a> {
     minutes: Option<u32>,
     fetched_at: &'a str,
     rev: String,
+    /// `YYYY-MM-DD` from `created_day`; omitted when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    date: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -317,15 +320,18 @@ pub fn default_sources() -> Vec<Source> {
     .collect()
 }
 
+/// Days since the Unix epoch -> `YYYY-MM-DD`.
+fn day_string(d: i64) -> String {
+    let (y, m, dd) = crate::timeutil::civil_from_days(d);
+    format!("{y:04}-{m:02}-{dd:02}")
+}
+
 /// The vault-relative day-note paths for the last [`WINDOW_DAYS`] days (plus tomorrow, to
 /// cover local-vs-UTC skew), newest first.
 pub fn day_note_paths(today: i64) -> Vec<String> {
     (today - WINDOW_DAYS..=today + 1)
         .rev()
-        .map(|d| {
-            let (y, m, dd) = crate::timeutil::civil_from_days(d);
-            format!("daily/day/{y:04}-{m:02}-{dd:02}.md")
-        })
+        .map(|d| format!("daily/day/{}.md", day_string(d)))
         .collect()
 }
 
@@ -601,6 +607,7 @@ pub fn build_with(cands: &[Candidate], vault: &Path, now: u64, cache: &mut NoteC
             minutes: c.minutes,
             fetched_at: &fetched,
             rev,
+            date: c.created_day.map(day_string),
         });
     }
     cache.entries.retain(|p, _| keep.contains(p));
@@ -884,6 +891,28 @@ mod tests {
                 {"kind": "quote", "text": "q", "level": null}
             ])
         );
+    }
+
+    #[test]
+    fn index_date_present_when_known_and_round_trips() {
+        let d = vault_dir("idxdate");
+        fs::write(d.join("in/a.md"), "a **b**\n").unwrap();
+        fs::write(d.join("in/b.md"), "b\n").unwrap();
+        let mut known = cand("in/a.md");
+        known.created_day = Some(crate::timeutil::days_from_civil(2026, 11, 13));
+        let b = build(&[known, cand("in/b.md")], &d, 1_000_000_000);
+        let idx: serde_json::Value = serde_json::from_str(&b.index_json).unwrap();
+        assert_eq!(idx["items"][0]["date"], "2026-11-13");
+        assert!(
+            idx["items"][1].get("date").is_none(),
+            "unknown day: omitted"
+        );
+        let r: feeds::models::ReadingIndex = serde_json::from_str(&b.index_json).unwrap();
+        assert_eq!(r.items[0].date.as_deref(), Some("2026-11-13"));
+        assert_eq!(r.items[1].date, None);
+        let doc: feeds::models::ReadingItem =
+            serde_json::from_str(&b.docs[&item_id("in/a.md")]).unwrap();
+        assert_eq!(doc.blocks[0].bold, vec![(2, 3)]);
     }
 
     fn cand(path: &str) -> Candidate {

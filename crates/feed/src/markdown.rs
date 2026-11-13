@@ -33,6 +33,9 @@ pub struct Block {
     pub alt: Option<String>,
     #[serde(skip)]
     pub img: Option<ImgRef>,
+    /// Bold spans as half-open char offsets into `text`, sorted and non-overlapping.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bold: Vec<(u32, u32)>,
 }
 
 fn block(kind: &'static str, text: String, level: Option<u8>) -> Block {
@@ -47,7 +50,19 @@ fn block(kind: &'static str, text: String, level: Option<u8>) -> Block {
         h: None,
         alt: None,
         img: None,
+        bold: Vec::new(),
     }
+}
+
+/// A text block from raw inline markdown: cleaned text plus its bold ranges.
+fn text_block(kind: &'static str, raw: &str, level: Option<u8>) -> Option<Block> {
+    let (text, bold) = clean_inline_bold(raw);
+    if text.is_empty() {
+        return None;
+    }
+    let mut b = block(kind, text, level);
+    b.bold = bold;
+    Some(b)
 }
 
 const IMAGE_EXTS: [&str; 7] = ["jpg", "jpeg", "png", "webp", "gif", "avif", "svg"];
@@ -97,19 +112,20 @@ fn is_word(c: Option<&char>) -> bool {
 /// Strips `**x**`, `__x__`, `*x*`, `_x_` markers, keeping the text. A pair counts only when
 /// the opener is followed by non-space and the closer preceded by non-space; `_` pairs also
 /// need word boundaries outside, and `*` pairs may not sit inside a word (`2*3*4`).
-fn strip_emphasis(s: &str) -> String {
+fn strip_emphasis(s: &str) -> Vec<(char, bool)> {
     let c: Vec<char> = s.chars().collect();
-    let mut out = String::new();
-    emphasis(&c, &mut out);
+    let mut out = Vec::new();
+    emphasis(&c, false, &mut out);
     out
 }
 
-fn emphasis(c: &[char], out: &mut String) {
+/// Emits the cleaned chars of `c`, each flagged when it sits inside a bold pair (`n >= 2`).
+fn emphasis(c: &[char], bold: bool, out: &mut Vec<(char, bool)>) {
     let mut i = 0;
     while i < c.len() {
         let m = c[i];
         if m != '*' && m != '_' {
-            out.push(m);
+            out.push((m, bold));
             i += 1;
             continue;
         }
@@ -126,13 +142,13 @@ fn emphasis(c: &[char], out: &mut String) {
                 n,
                 is_word(i.checked_sub(1).and_then(|p| c.get(p))),
             ) {
-                emphasis(&c[after..j], out);
+                emphasis(&c[after..j], bold || n >= 2, out);
                 i = j + n;
                 continue;
             }
         }
         for _ in 0..n {
-            out.push(m);
+            out.push((m, bold));
         }
         i = after;
     }
@@ -208,6 +224,52 @@ fn matching_paren(c: &[char], open: usize) -> Option<usize> {
 /// Strips inline markup: links and wikilinks become their text; images and embeds vanish;
 /// emphasis markers are removed.
 pub fn clean_inline(s: &str) -> String {
+    clean_inline_bold(s).0
+}
+
+/// [`clean_inline`] plus the bold ranges (half-open char offsets into the returned text,
+/// sorted, merged). Emphasis is stripped after link removal; whitespace is collapsed last
+/// with the bold flag carried per char, so offsets are valid against the final text.
+fn clean_inline_bold(s: &str) -> (String, Vec<(u32, u32)>) {
+    let flagged = strip_emphasis(&inline_links(s));
+    let mut chars: Vec<(char, bool)> = Vec::with_capacity(flagged.len());
+    let mut pending: Option<bool> = None; // flag of the first whitespace in a pending run
+    for (ch, b) in flagged {
+        if ch.is_whitespace() {
+            pending.get_or_insert(b);
+            continue;
+        }
+        if let Some(wb) = pending.take() {
+            if !chars.is_empty() {
+                chars.push((' ', wb));
+            }
+        }
+        chars.push((ch, b));
+    }
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for (k, &(ch, b)) in chars.iter().enumerate() {
+        let k = u32::try_from(k).unwrap_or(u32::MAX);
+        // A joining space extends a run but never starts one.
+        if !b || (ch == ' ' && ranges.last().is_none_or(|r| r.1 != k)) {
+            continue;
+        }
+        match ranges.last_mut() {
+            Some(r) if r.1 == k => r.1 = k + 1,
+            _ => ranges.push((k, k + 1)),
+        }
+    }
+    // ...and never ends one.
+    for r in &mut ranges {
+        while r.1 > r.0 && chars[r.1 as usize - 1].0 == ' ' {
+            r.1 -= 1;
+        }
+    }
+    ranges.retain(|r| r.0 < r.1);
+    (chars.iter().map(|&(c, _)| c).collect(), ranges)
+}
+
+/// Link/wikilink/image pass of [`clean_inline`]; emphasis is left in place.
+fn inline_links(s: &str) -> String {
     let c: Vec<char> = s.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -242,7 +304,7 @@ pub fn clean_inline(s: &str) -> String {
                 if c.get(close + 1) == Some(&'(') {
                     if let Some(p) = matching_paren(&c, close + 1) {
                         let inner: String = c[i + 1..close].iter().collect();
-                        out.push_str(&clean_inline(&inner));
+                        out.push_str(&inline_links(&inner));
                         i = p + 1;
                         continue;
                     }
@@ -252,10 +314,7 @@ pub fn clean_inline(s: &str) -> String {
         out.push(c[i]);
         i += 1;
     }
-    strip_emphasis(&out)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    out
 }
 
 /// One piece of a paragraph split at its images.
@@ -528,17 +587,15 @@ fn parse_lines(lines: &[&str]) -> Vec<Block> {
         }
         let lvl = if kind == "listItem" { level } else { None };
         if kind == "quote" {
-            let text = clean_inline(buf);
-            if !text.is_empty() {
-                blocks.push(block(kind, text, None));
+            if let Some(b) = text_block(kind, buf, None) {
+                blocks.push(b);
             }
         } else {
             for seg in split_images(buf) {
                 match seg {
                     Seg::Text(t) => {
-                        let text = clean_inline(&t);
-                        if !text.is_empty() {
-                            blocks.push(block(kind, text, lvl));
+                        if let Some(b) = text_block(kind, &t, lvl) {
+                            blocks.push(b);
                         }
                     }
                     Seg::Image(b) => blocks.push(b),
@@ -573,9 +630,8 @@ fn parse_lines(lines: &[&str]) -> Vec<Block> {
         if let Some((lv, text)) = heading(t) {
             flush(&mut blocks, &mut buf, &mut open, level);
             stack.clear();
-            let text = clean_inline(text);
-            if !text.is_empty() {
-                blocks.push(block("heading", text, Some(lv)));
+            if let Some(b) = text_block("heading", text, Some(lv)) {
+                blocks.push(b);
             }
             continue;
         }
@@ -594,13 +650,8 @@ fn parse_lines(lines: &[&str]) -> Vec<Block> {
                         body.push(unquote(lines[idx]));
                         idx += 1;
                     }
-                    let title = clean_inline(&title);
-                    let text = if title.is_empty() {
-                        capitalise(&ty)
-                    } else {
-                        title
-                    };
-                    let mut b = block("callout", text, None);
+                    let mut b = text_block("callout", &title, None)
+                        .unwrap_or_else(|| block("callout", capitalise(&ty), None));
                     b.callout_type = Some(ty);
                     blocks.push(b);
                     for mut inner in parse_lines(&body) {
@@ -760,6 +811,47 @@ mod tests {
             kt("before\n\n%% never closed\nsecret\n"),
             vec![("paragraph", "before".into(), None)]
         );
+    }
+
+    fn cb(s: &str) -> (String, Vec<(u32, u32)>) {
+        clean_inline_bold(s)
+    }
+
+    #[test]
+    fn bold_ranges_for_pairs() {
+        assert_eq!(cb("**a**"), ("a".into(), vec![(0, 1)]));
+        assert_eq!(cb("x __ab__ y"), ("x ab y".into(), vec![(2, 4)]));
+        assert_eq!(cb("***a*** b"), ("a b".into(), vec![(0, 1)]));
+        assert_eq!(cb("*a* _b_"), ("a b".into(), vec![]));
+        assert_eq!(cb("**a"), ("**a".into(), vec![]));
+        assert_eq!(cb("a **b"), ("a **b".into(), vec![]));
+    }
+
+    #[test]
+    fn bold_ranges_nested_and_merged() {
+        assert_eq!(cb("**a *b* c**"), ("a b c".into(), vec![(0, 5)]));
+        assert_eq!(cb("**a __b__ c** d"), ("a b c d".into(), vec![(0, 5)]));
+        assert_eq!(cb("**a** **b**"), ("a b".into(), vec![(0, 1), (2, 3)]));
+    }
+
+    #[test]
+    fn bold_ranges_count_chars_not_bytes() {
+        assert_eq!(cb("é😀 **é😀**"), ("é😀 é😀".into(), vec![(3, 5)]));
+    }
+
+    #[test]
+    fn bold_ranges_survive_later_cleaning() {
+        // links, wikilinks, embeds and whitespace collapse all shift offsets
+        let (t, r) = cb("  [[P|al]]   ![[e.png]]  [**x  y**](u)\t **z**  ");
+        assert_eq!(t, "al x y z");
+        assert_eq!(r, vec![(3, 6), (7, 8)]);
+        let b = to_blocks("%% c %% a  **b** [[X|yy]] **c**\n");
+        assert_eq!(
+            (b[0].text.as_str(), b[0].bold.clone()),
+            ("a b yy c", vec![(2, 3), (7, 8)])
+        );
+        let h = to_blocks("# H **b**\n");
+        assert_eq!(h[0].bold, vec![(2, 3)]);
     }
 
     #[test]
