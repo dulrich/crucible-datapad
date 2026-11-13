@@ -1,6 +1,7 @@
 //! Real Linux framebuffer backend (`/dev/fb0` on the Kindle). Never opened by tests.
 
 use crate::abi::*;
+use crate::surface::copy_rect;
 use crate::{Error, Geometry, Rect, Result, Screen, Surface, WaitOutcome};
 use std::ffi::{c_ulong, c_void};
 use std::fs::{File, OpenOptions};
@@ -101,17 +102,8 @@ impl Screen for Framebuffer {
 
     fn present(&mut self, surface: &Surface, rect: Rect) -> Result<()> {
         let g = self.geo;
-        let Some((x, y, w, h)) =
-            rect.clip(surface.width().min(g.width), surface.height().min(g.height))
-        else {
-            return Ok(());
-        };
-        let (base, stride, ss) = (self.base, g.stride as usize, surface.stride() as usize);
-        let map = self.map();
-        for r in y..y + h {
-            let d = base + r * stride + x;
-            map[d..d + w].copy_from_slice(&surface.data()[r * ss + x..r * ss + x + w]);
-        }
+        let (base, stride) = (self.base, g.stride as usize);
+        copy_rect(self.map(), base, stride, g.width, g.height, surface, rect);
         Ok(())
     }
 
@@ -123,16 +115,7 @@ impl Screen for Framebuffer {
         marker: u32,
     ) -> Result<i32> {
         let g = self.geo;
-        if rect.x < 0
-            || rect.y < 0
-            || rect.x as i64 + rect.w as i64 > g.width as i64
-            || rect.y as i64 + rect.h as i64 > g.height as i64
-        {
-            return Err(Error::OutOfBounds(format!(
-                "{rect:?} outside {}x{}",
-                g.width, g.height
-            )));
-        }
+        rect.check_within(g.width, g.height)?;
         let upd = Update::new(rect, waveform, mode, marker);
         // SAFETY: `upd` is a live 72-byte `repr(C)` mxcfb_update_data the kernel only reads.
         let r = unsafe {

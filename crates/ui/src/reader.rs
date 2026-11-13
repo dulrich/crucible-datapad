@@ -747,7 +747,7 @@ fn draw_image(g: Geo, f: &Fonts, s: &mut Surface, img: &Img, y: i32, h: i32) {
             let rows = (*ph).min((g.body_bottom() - y).max(0) as u32);
             let x = g.tx + (MEASURE - *w as i32) / 2;
             let n = *w as usize * rows as usize;
-            let _ = s.blit(&data[..n], *w, rows, x, y);
+            s.blit(&data[..n], *w, rows, x, y);
         }
         None => {
             let r = Rect::new(g.tx, y, MEASURE as u32, h as u32);

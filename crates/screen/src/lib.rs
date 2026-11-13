@@ -12,7 +12,6 @@ pub use abi::{UpdateMode, Waveform};
 pub use fb::Framebuffer;
 pub use orient::{
     to_logical_point, to_logical_rect, to_physical_point, to_physical_rect, Orientation, Oriented,
-    LANDSCAPE_CLOCKWISE,
 };
 pub use soft::{Software, UpdateRecord};
 pub use surface::{Rect, Surface};
@@ -45,7 +44,6 @@ pub enum Error {
     Ioctl(&'static str, std::io::Error),
     Unsupported(String),
     OutOfBounds(String),
-    BadSource(String),
     Timeout(Duration),
 }
 
@@ -56,7 +54,6 @@ impl fmt::Display for Error {
             Error::Ioctl(name, e) => write!(f, "ioctl {name} failed: {e}"),
             Error::Unsupported(s) => write!(f, "unsupported framebuffer: {s}"),
             Error::OutOfBounds(s) => write!(f, "out of bounds: {s}"),
-            Error::BadSource(s) => write!(f, "bad source: {s}"),
             Error::Timeout(d) => write!(f, "timed out after {d:?}"),
         }
     }

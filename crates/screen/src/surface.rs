@@ -47,6 +47,45 @@ impl Rect {
     }
 }
 
+impl Rect {
+    /// The EPDC update-rect rule shared by the backends: the rect must lie wholly inside a
+    /// `width` x `height` screen (no clipping), else `Error::OutOfBounds`.
+    pub(crate) fn check_within(&self, width: u32, height: u32) -> Result<()> {
+        if self.x < 0
+            || self.y < 0
+            || self.x as i64 + self.w as i64 > width as i64
+            || self.y as i64 + self.h as i64 > height as i64
+        {
+            return Err(Error::OutOfBounds(format!(
+                "{self:?} outside {width}x{height}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The one clipped strided copy: copy `rect` (same coordinates in both) from `src` into a
+/// `dst_w` x `dst_h` buffer whose row `r` starts at `dst_base + r * dst_stride`. The rect is clipped
+/// to both `src` and the destination; an empty intersection copies nothing.
+pub(crate) fn copy_rect(
+    dst: &mut [u8],
+    dst_base: usize,
+    dst_stride: usize,
+    dst_w: u32,
+    dst_h: u32,
+    src: &Surface,
+    rect: Rect,
+) {
+    let Some((x, y, w, h)) = rect.clip(src.width.min(dst_w), src.height.min(dst_h)) else {
+        return;
+    };
+    let ss = src.stride as usize;
+    for r in y..y + h {
+        let d = dst_base + r * dst_stride + x;
+        dst[d..d + w].copy_from_slice(&src.data[r * ss + x..r * ss + x + w]);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Surface {
     width: u32,
@@ -100,27 +139,22 @@ impl Surface {
         }
     }
 
+    /// Copy `rect` from `src` into this surface at the same coordinates, clipped to both surfaces.
+    pub fn copy_rect_from(&mut self, src: &Surface, rect: Rect) {
+        let (stride, w, h) = (self.stride as usize, self.width, self.height);
+        copy_rect(&mut self.data, 0, stride, w, h, src, rect);
+    }
+
     /// Copy a tightly packed `src_w` x `src_h` gray bitmap to (`dst_x`, `dst_y`), clipped.
-    /// Errors if `src` is shorter than `src_w * src_h`.
-    pub fn blit(
-        &mut self,
-        src: &[u8],
-        src_w: u32,
-        src_h: u32,
-        dst_x: i32,
-        dst_y: i32,
-    ) -> Result<()> {
-        let need = src_w as usize * src_h as usize;
-        if src.len() < need {
-            return Err(Error::BadSource(format!(
-                "{} bytes for a {src_w}x{src_h} bitmap (need {need})",
-                src.len()
-            )));
+    /// A `src` shorter than `src_w * src_h` is ignored (returns without drawing).
+    pub fn blit(&mut self, src: &[u8], src_w: u32, src_h: u32, dst_x: i32, dst_y: i32) {
+        if src.len() < src_w as usize * src_h as usize {
+            return;
         }
         let Some((x, y, w, h)) =
             Rect::new(dst_x, dst_y, src_w, src_h).clip(self.width, self.height)
         else {
-            return Ok(());
+            return;
         };
         let sx = (x as i64 - dst_x as i64) as usize;
         let sy = (y as i64 - dst_y as i64) as usize;
@@ -130,7 +164,6 @@ impl Surface {
             self.data[(y + r) * stride + x..(y + r) * stride + x + w]
                 .copy_from_slice(&src[s..s + w]);
         }
-        Ok(())
     }
 
     /// Blend a tightly packed `w` x `h` coverage map (0..=255) of gray `gray` over the surface at
@@ -244,19 +277,20 @@ mod tests {
     }
 
     #[test]
-    fn blit_clips_and_rejects_short_source() {
+    fn blit_clips_and_ignores_short_source() {
         let mut s = Surface::new(4, 3, 255);
         let src = [1, 2, 3, 4, 5, 6];
-        s.blit(&src, 3, 2, -1, 2).unwrap();
+        s.blit(&src, 3, 2, -1, 2);
         // visible: src row 0 cols 1..3 at dst row 2, x 0..2
         assert_eq!(s.pixel(0, 2), Some(2));
         assert_eq!(s.pixel(1, 2), Some(3));
         assert_eq!(s.pixel(2, 2), Some(255));
         assert_eq!(s.pixel(0, 1), Some(255));
         let before = s.clone();
-        s.blit(&src, 3, 2, 99, 0).unwrap();
+        s.blit(&src, 3, 2, 99, 0);
         assert_eq!(s, before);
-        assert!(s.blit(&src[..5], 3, 2, 0, 0).is_err());
+        s.blit(&src[..5], 3, 2, 0, 0);
+        assert_eq!(s, before);
     }
 
     #[test]
@@ -268,5 +302,20 @@ mod tests {
         assert_eq!(&b[..hdr.len()], hdr);
         let px = &b[hdr.len()..];
         assert_eq!(px, &[255, 255, 255, 255, 0, 255]);
+    }
+
+    #[test]
+    fn copy_rect_from_clips_to_both_and_check_within_is_strict() {
+        let mut src = Surface::new(6, 4, 255);
+        src.fill_rect(Rect::new(0, 0, 6, 4), 9);
+        let mut dst = Surface::new(4, 4, 0);
+        dst.copy_rect_from(&src, Rect::new(-2, 2, 99, 99));
+        assert_eq!(
+            (dst.pixel(0, 2), dst.pixel(3, 3), dst.pixel(0, 1)),
+            (Some(9), Some(9), Some(0))
+        );
+        assert!(Rect::new(0, 0, 4, 4).check_within(4, 4).is_ok());
+        assert!(Rect::new(1, 0, 4, 4).check_within(4, 4).is_err());
+        assert!(Rect::new(-1, 0, 1, 1).check_within(4, 4).is_err());
     }
 }

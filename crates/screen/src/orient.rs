@@ -14,11 +14,9 @@ pub enum Orientation {
     Landscape,
 }
 
-/// Landscape direction. `true`: the logical image is turned 90° clockwise onto the portrait panel,
-/// so the logical top edge lies along the physical right edge (logical (0,0) is physical top-right).
-/// Unverified against the device's natural landscape; WP-6 flips this one constant if it is wrong.
-pub const LANDSCAPE_CLOCKWISE: bool = true;
-
+/// Landscape is the logical image turned 90° clockwise onto the portrait panel, so the logical top
+/// edge lies along the physical right edge (logical (0,0) is physical top-right). Confirmed on the
+/// device (`references/kindle-pw3-ui-acceptance-2026-11-12.md`).
 impl Orientation {
     /// Logical (width, height) for a physical (portrait) size.
     pub fn logical_size(self, phys_w: u32, phys_h: u32) -> (u32, u32) {
@@ -41,48 +39,40 @@ fn sat(v: i64) -> i32 {
 }
 
 /// Logical point to physical point (`phys_w` x `phys_h` is the portrait panel). Never panics.
-pub fn to_physical_point(o: Orientation, phys_w: u32, phys_h: u32, x: i32, y: i32) -> (i32, i32) {
-    let (x, y, pw, ph) = (x as i64, y as i64, phys_w as i64, phys_h as i64);
+pub fn to_physical_point(o: Orientation, phys_w: u32, _phys_h: u32, x: i32, y: i32) -> (i32, i32) {
+    let (x, y, pw) = (x as i64, y as i64, phys_w as i64);
     match o {
         Orientation::Portrait => (sat(x), sat(y)),
-        Orientation::Landscape if LANDSCAPE_CLOCKWISE => (sat(pw - 1 - y), sat(x)),
-        Orientation::Landscape => (sat(y), sat(ph - 1 - x)),
+        Orientation::Landscape => (sat(pw - 1 - y), sat(x)),
     }
 }
 
 /// Physical point to logical point; the inverse of [`to_physical_point`]. Never panics.
-pub fn to_logical_point(o: Orientation, phys_w: u32, phys_h: u32, x: i32, y: i32) -> (i32, i32) {
-    let (x, y, pw, ph) = (x as i64, y as i64, phys_w as i64, phys_h as i64);
+pub fn to_logical_point(o: Orientation, phys_w: u32, _phys_h: u32, x: i32, y: i32) -> (i32, i32) {
+    let (x, y, pw) = (x as i64, y as i64, phys_w as i64);
     match o {
         Orientation::Portrait => (sat(x), sat(y)),
-        Orientation::Landscape if LANDSCAPE_CLOCKWISE => (sat(y), sat(pw - 1 - x)),
-        Orientation::Landscape => (sat(ph - 1 - y), sat(x)),
+        Orientation::Landscape => (sat(y), sat(pw - 1 - x)),
     }
 }
 
 /// Logical rect to the physical rect covering the same pixels. Never panics.
-pub fn to_physical_rect(o: Orientation, phys_w: u32, phys_h: u32, r: Rect) -> Rect {
-    let (x, y, w, h) = (r.x as i64, r.y as i64, r.w as i64, r.h as i64);
-    let (pw, ph) = (phys_w as i64, phys_h as i64);
+pub fn to_physical_rect(o: Orientation, phys_w: u32, _phys_h: u32, r: Rect) -> Rect {
+    let (x, y, h) = (r.x as i64, r.y as i64, r.h as i64);
+    let pw = phys_w as i64;
     match o {
         Orientation::Portrait => r,
-        Orientation::Landscape if LANDSCAPE_CLOCKWISE => {
-            Rect::new(sat(pw - y - h), sat(x), r.h, r.w)
-        }
-        Orientation::Landscape => Rect::new(sat(y), sat(ph - x - w), r.h, r.w),
+        Orientation::Landscape => Rect::new(sat(pw - y - h), sat(x), r.h, r.w),
     }
 }
 
 /// Physical rect to logical rect; the inverse of [`to_physical_rect`]. Never panics.
-pub fn to_logical_rect(o: Orientation, phys_w: u32, phys_h: u32, r: Rect) -> Rect {
-    let (x, y, w, h) = (r.x as i64, r.y as i64, r.w as i64, r.h as i64);
-    let (pw, ph) = (phys_w as i64, phys_h as i64);
+pub fn to_logical_rect(o: Orientation, phys_w: u32, _phys_h: u32, r: Rect) -> Rect {
+    let (x, y, w) = (r.x as i64, r.y as i64, r.w as i64);
+    let pw = phys_w as i64;
     match o {
         Orientation::Portrait => r,
-        Orientation::Landscape if LANDSCAPE_CLOCKWISE => {
-            Rect::new(sat(y), sat(pw - x - w), r.h, r.w)
-        }
-        Orientation::Landscape => Rect::new(sat(ph - y - h), sat(x), r.h, r.w),
+        Orientation::Landscape => Rect::new(sat(y), sat(pw - x - w), r.h, r.w),
     }
 }
 
@@ -229,11 +219,7 @@ mod tests {
     fn landscape_clockwise_maps_logical_top_left_to_physical_top_right() {
         assert_eq!(
             to_physical_point(Orientation::Landscape, PW, PH, 0, 0),
-            if LANDSCAPE_CLOCKWISE {
-                (PW as i32 - 1, 0)
-            } else {
-                (0, PH as i32 - 1)
-            }
+            (PW as i32 - 1, 0)
         );
         // Full logical frame covers the full physical panel.
         assert_eq!(
@@ -265,7 +251,7 @@ mod tests {
         s.fill_rect(Rect::new(2, 1, 1, 1), 7);
         sc.present(&s, Rect::new(0, 0, 12, 8)).unwrap();
         let (px, py) = to_physical_point(Orientation::Landscape, 8, 12, 2, 1);
-        assert_eq!((px, py), if LANDSCAPE_CLOCKWISE { (6, 2) } else { (1, 9) });
+        assert_eq!((px, py), (6, 2));
         assert_eq!(sc.inner().buffer().pixel(px as u32, py as u32), Some(7));
         let ink = sc
             .inner()
@@ -277,12 +263,7 @@ mod tests {
         assert_eq!(ink, 1);
         sc.send_update(Rect::new(1, 2, 4, 3), Waveform::Du, UpdateMode::Partial, 9)
             .unwrap();
-        let want = if LANDSCAPE_CLOCKWISE {
-            Rect::new(3, 1, 3, 4)
-        } else {
-            Rect::new(2, 7, 3, 4)
-        };
-        assert_eq!(sc.inner().updates()[0].rect, want);
+        assert_eq!(sc.inner().updates()[0].rect, Rect::new(3, 1, 3, 4));
     }
 
     #[test]

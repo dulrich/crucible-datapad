@@ -97,7 +97,7 @@ pub fn invert_outline(s: &mut screen::Surface, r: Rect, border: u32) {
                 row.push(255 - s.pixel(xs[i] as u32, y as u32).unwrap_or(255));
                 i += 1;
             }
-            let _ = s.blit(&row, row.len() as u32, 1, start, y);
+            s.blit(&row, row.len() as u32, 1, start, y);
         }
     }
 }

@@ -98,8 +98,7 @@ pub fn draw_text(s: &mut Surface, text: &str, x: i32, y: i32, scale: u32) -> u32
     let mut cy = y;
     for line in text.split('\n') {
         let (px, w, h) = render_line(line, scale);
-        // The bitmap is built to exactly w*h bytes, so blit cannot reject it.
-        let _ = s.blit(&px, w, h, x, cy);
+        s.blit(&px, w, h, x, cy);
         cy += h as i32 + scale as i32 * 2;
     }
     (cy - y) as u32

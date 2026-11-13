@@ -1,7 +1,7 @@
 //! In-memory backend for host tests and previews.
 
 use crate::abi::{UpdateMode, Waveform};
-use crate::{Error, Geometry, Rect, Result, Screen, Surface, WaitOutcome, WHITE};
+use crate::{Geometry, Rect, Result, Screen, Surface, WaitOutcome, WHITE};
 use std::time::{Duration, Instant};
 
 /// One recorded `send_update` call.
@@ -54,18 +54,8 @@ impl Screen for Software {
     }
 
     fn present(&mut self, surface: &Surface, rect: Rect) -> Result<()> {
-        let Some((x, y, w, h)) = rect.clip(
-            surface.width().min(self.buf.width()),
-            surface.height().min(self.buf.height()),
-        ) else {
-            return Ok(());
-        };
-        let ss = surface.stride() as usize;
-        let mut tmp = Vec::with_capacity(w * h);
-        for r in y..y + h {
-            tmp.extend_from_slice(&surface.data()[r * ss + x..r * ss + x + w]);
-        }
-        self.buf.blit(&tmp, w as u32, h as u32, x as i32, y as i32)
+        self.buf.copy_rect_from(surface, rect);
+        Ok(())
     }
 
     fn send_update(
@@ -76,16 +66,7 @@ impl Screen for Software {
         marker: u32,
     ) -> Result<i32> {
         let g = self.geometry();
-        if rect.x < 0
-            || rect.y < 0
-            || rect.x as i64 + rect.w as i64 > g.width as i64
-            || rect.y as i64 + rect.h as i64 > g.height as i64
-        {
-            return Err(Error::OutOfBounds(format!(
-                "{rect:?} outside {}x{}",
-                g.width, g.height
-            )));
-        }
+        rect.check_within(g.width, g.height)?;
         self.updates.push(UpdateRecord {
             rect,
             waveform,
