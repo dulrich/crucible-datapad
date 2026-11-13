@@ -15,7 +15,8 @@ case "${1:-}" in
 usage: scripts/deploy.sh
        scripts/deploy.sh --build | --version
 
-Copies target/armv7-unknown-linux-musleabi/release/<bins> to <vol>/datapad/bin/ and
+Copies target/armv7-unknown-linux-musleabi/release/{datapad,datapad-probe} to <vol>/datapad/bin/,
+device/config.example.json to <vol>/datapad/, and
 device/launchers/*.sh to <vol>/documents/, device/sh/*.sh to <vol>/datapad/sh/, runs sync, and prints the eject command.
 The volume is $DATAPAD_KINDLE_MOUNT, else the mounted filesystem labelled "Kindle".
 Refuses (non-zero) when none is mounted. Never unmounts or powers off anything.
@@ -52,10 +53,16 @@ fi
 
 bindir=target/armv7-unknown-linux-musleabi/release
 mkdir -p "$vol/datapad/bin"
-for f in "$bindir"/*; do
-  [ -f "$f" ] && [ -x "$f" ] || continue
+# device binaries only: an explicit allowlist (the host-only datapad-feed exporter never goes to the Kindle)
+for b in datapad datapad-probe; do
+  f=$bindir/$b
+  if [ ! -f "$f" ] || [ ! -x "$f" ]; then
+    echo "deploy: missing $f (run cargo build --release --target armv7-unknown-linux-musleabi)" >&2
+    exit 1
+  fi
   cp "$f" "$vol/datapad/bin/"
 done
+cp device/config.example.json "$vol/datapad/config.example.json"
 if [ -d device/launchers ]; then
   mkdir -p "$vol/documents"
   for f in device/launchers/*.sh; do

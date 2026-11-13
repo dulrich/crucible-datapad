@@ -1,34 +1,71 @@
-//! datapad: stub entrypoint. Real behaviour lands in later plans.
+//! datapad: the Kindle PW3 desk dashboard session binary.
+
+mod app;
+mod clock;
+mod config;
+mod input;
+mod log;
+mod sched;
+mod sysops;
+mod watchdog;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: datapad [--help | --build | --version]\n\
+const USAGE: &str = "usage: datapad run\n\
+       datapad watchdog --pid <primary> --heartbeat <file>\n\
+       datapad [--help | --build | --version]\n\
 \n\
-Kindle PW3 desk dashboard (not implemented yet).\n\
+Kindle PW3 desk dashboard.\n\
 \n\
+  run          freeze the stock UI, show the dashboard until the exit long-press, restore\n\
+  watchdog     (internal) restore the stock UI if the primary hangs or dies\n\
   --help       print this usage and exit\n\
   --build      print the tool-scoped build id and exit\n\
-  --version    print the build id and exit\n";
+  --version    print the build id and exit\n\
+\n\
+Config /mnt/us/datapad/config.json, logs /mnt/us/datapad/logs/, cache /mnt/us/datapad/cache/.\n";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Help,
     Build,
     Version,
-    Stub,
+    Run,
+    Watchdog { pid: i32, heartbeat: String },
+    Usage(String),
 }
 
-/// `--help` wins over `--build`, which wins over `--version`.
+/// `--help` wins over `--build`, which wins over `--version`, which win over subcommands.
 fn decide(args: &[String]) -> Action {
     let has = |f: &str| args.iter().any(|a| a == f);
     if has("--help") || has("-h") {
-        Action::Help
-    } else if has("--build") {
-        Action::Build
-    } else if has("--version") {
-        Action::Version
-    } else {
-        Action::Stub
+        return Action::Help;
+    }
+    if has("--build") {
+        return Action::Build;
+    }
+    if has("--version") {
+        return Action::Version;
+    }
+    match args.first().map(String::as_str) {
+        Some("run") if args.len() == 1 => Action::Run,
+        Some("watchdog") => {
+            let val = |f: &str| {
+                args.iter()
+                    .position(|a| a == f)
+                    .and_then(|i| args.get(i + 1))
+                    .cloned()
+            };
+            match (
+                val("--pid").and_then(|p| p.parse().ok()),
+                val("--heartbeat"),
+            ) {
+                (Some(pid), Some(heartbeat)) if pid > 0 => Action::Watchdog { pid, heartbeat },
+                _ => Action::Usage("watchdog needs --pid <n> --heartbeat <file>".into()),
+            }
+        }
+        Some(other) => Action::Usage(format!("unknown arguments starting at {other:?}")),
+        None => Action::Usage("missing command".into()),
     }
 }
 
@@ -37,8 +74,12 @@ fn main() -> ExitCode {
     match decide(&args) {
         Action::Help => print!("{USAGE}"),
         Action::Build | Action::Version => println!("{}", env!("FLEET_BUILD_ID")),
-        Action::Stub => {
-            eprintln!("datapad: not implemented yet");
+        Action::Run => return ExitCode::from(app::run() as u8),
+        Action::Watchdog { pid, heartbeat } => {
+            return ExitCode::from(watchdog::run(pid, &heartbeat) as u8)
+        }
+        Action::Usage(m) => {
+            eprint!("datapad: {m}\n{USAGE}");
             return ExitCode::from(2);
         }
     }
@@ -56,12 +97,26 @@ mod tests {
     #[test]
     fn help_wins() {
         assert_eq!(decide(&v(&["--build", "--help"])), Action::Help);
+        assert_eq!(decide(&v(&["run", "--help"])), Action::Help);
     }
 
     #[test]
-    fn flags_and_stub() {
+    fn flags_and_commands() {
         assert_eq!(decide(&v(&["--build"])), Action::Build);
         assert_eq!(decide(&v(&["--version"])), Action::Version);
-        assert_eq!(decide(&v(&[])), Action::Stub);
+        assert_eq!(decide(&v(&["run"])), Action::Run);
+        assert!(matches!(decide(&v(&[])), Action::Usage(_)));
+        assert!(matches!(decide(&v(&["run", "x"])), Action::Usage(_)));
+        assert_eq!(
+            decide(&v(&["watchdog", "--pid", "42", "--heartbeat", "/tmp/h"])),
+            Action::Watchdog {
+                pid: 42,
+                heartbeat: "/tmp/h".into()
+            }
+        );
+        assert!(matches!(
+            decide(&v(&["watchdog", "--pid", "0"])),
+            Action::Usage(_)
+        ));
     }
 }

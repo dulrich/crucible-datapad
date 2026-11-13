@@ -1,0 +1,13 @@
+{
+  "weather_url": "http://192.0.2.10:4770/api/forecast/summary",
+  "rate_limits_url": "http://192.0.2.10:4710/api/rate-limits/current",
+  "daily_url": "http://192.0.2.10:4710/api/daily",
+  "status_url": "http://192.0.2.10:4730/api/status",
+  "reading": {
+    "url": "http://WORKSTATION-LAN-IP:PORT",
+    "token": "replace-with-the-exporter-bearer-token"
+  },
+  "refresh_secs": 1800,
+  "full_refresh_every": 10,
+  "power_poll_secs": 5
+}

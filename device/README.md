@@ -18,3 +18,15 @@ Tap each Library item once, in this order, and report what you saw at the prompt
 ## Recovery
 
 Takeover, coexist and the idle probes each start an independent watchdog that restores the UI after a ceiling (180 s; minutes plus 5 min for idle). If the screen is stuck anyway, hold the power button for 40 s to hard-reset; the stock UI comes back on boot. Nothing here touches system partitions.
+
+## datapad (the dashboard)
+
+The **datapad** Library item (`device/launchers/datapad.sh`) copies `/mnt/us/datapad/bin/datapad` to `/tmp/datapad` and starts `/tmp/datapad run` detached. The session freezes the stock UI (pillow disable, STOP `awesome`/`volumd`, `preventScreenSaver 1`, fb saved to `/tmp/datapad-fb.dump`, touch grabbed), shows the dashboard, and restores everything on exit (preventScreenSaver 0, fb written back, `fbink -s`, CONT `awesome`/`volumd`, pillow enable, Home).
+
+- **Exit:** hold the top-right corner for 1.5 s (fires while held).
+- **Navigation:** tap the Reading card for the queue, a row for the article, Back to return; page arrows at the bottom. Tapping a stale or missing card refreshes all feeds now.
+- **Power button:** dims/away toggle; nothing is redrawn while powerd reports `screenSaver`, one full redraw on return.
+- **Config:** copy `/mnt/us/datapad/config.example.json` to `/mnt/us/datapad/config.json` and set `reading.url` / `reading.token` (no defaults; without them the Reading card says "not configured"). All fields are optional; a malformed file is logged and ignored.
+- **Logs:** `/mnt/us/datapad/logs/datapad.log` and `watchdog.log` (rotated to `.1` past ~1 MB). Cache: `/mnt/us/datapad/cache/`.
+- **Watchdog:** `datapad watchdog` runs in its own session; if the heartbeat (`/tmp/datapad.heartbeat`) stops for more than 120 s, or the session dies without its clean marker, it SIGKILLs the session and runs the same restore. Last resort: hold power ~40 s.
+- Wi-Fi is enabled only for a refresh, only after the OTA block re-verifies; on refusal the cards show stale/unavailable and nothing retries in a loop.

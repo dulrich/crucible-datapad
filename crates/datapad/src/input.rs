@@ -1,0 +1,245 @@
+//! Touch input: 16-byte armv7 `input_event` decode (copied from `probe::evdev`) and a gesture recogniser
+//! for MT type B slot 0 (taps, and the long-press exit in the top-right corner).
+
+pub const EVENT_SIZE: usize = 16;
+pub const EV_SYN: u16 = 0;
+pub const EV_ABS: u16 = 3;
+pub const SYN_REPORT: u16 = 0;
+pub const ABS_MT_SLOT: u16 = 0x2f;
+pub const ABS_MT_POSITION_X: u16 = 0x35;
+pub const ABS_MT_POSITION_Y: u16 = 0x36;
+pub const ABS_MT_TRACKING_ID: u16 = 0x39;
+
+pub const TAP_MAX_MS: u64 = 600;
+pub const TAP_MAX_TRAVEL: i32 = 40;
+pub const HOLD_MS: u64 = 1500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawEvent {
+    pub typ: u16,
+    pub code: u16,
+    pub value: i32,
+}
+
+/// Decode `u32 sec, u32 usec, u16 type, u16 code, i32 value` (little-endian); timestamps are unused.
+pub fn decode_event(b: &[u8; EVENT_SIZE]) -> RawEvent {
+    RawEvent {
+        typ: u16::from_le_bytes([b[8], b[9]]),
+        code: u16::from_le_bytes([b[10], b[11]]),
+        value: i32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gesture {
+    Tap(i32, i32),
+    Exit,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Down {
+    t0: u64,
+    x0: i32,
+    y0: i32,
+    max_travel: i32,
+    fired: bool,
+}
+
+/// Feed events with a monotonic millisecond clock; call [`Recogniser::poll`] while a touch is down so a
+/// hold fires without waiting for further events.
+#[derive(Debug)]
+pub struct Recogniser {
+    width: i32,
+    corner: i32,
+    slot: i32,
+    x: i32,
+    y: i32,
+    pending_down: bool,
+    pending_up: bool,
+    down: Option<Down>,
+}
+
+impl Recogniser {
+    pub fn new(width: u32, corner: u32) -> Recogniser {
+        Recogniser {
+            width: width as i32,
+            corner: corner as i32,
+            slot: 0,
+            x: 0,
+            y: 0,
+            pending_down: false,
+            pending_up: false,
+            down: None,
+        }
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.down.is_some()
+    }
+
+    fn in_corner(&self, x: i32, y: i32) -> bool {
+        x >= self.width - self.corner && x < self.width && (0..self.corner).contains(&y)
+    }
+
+    pub fn event(&mut self, e: RawEvent, now_ms: u64) -> Option<Gesture> {
+        match (e.typ, e.code) {
+            (EV_ABS, ABS_MT_SLOT) => self.slot = e.value,
+            (EV_ABS, ABS_MT_TRACKING_ID) if self.slot == 0 => {
+                if e.value < 0 {
+                    self.pending_up = true;
+                } else {
+                    self.pending_down = true;
+                }
+            }
+            (EV_ABS, ABS_MT_POSITION_X) if self.slot == 0 => self.x = e.value,
+            (EV_ABS, ABS_MT_POSITION_Y) if self.slot == 0 => self.y = e.value,
+            (EV_SYN, SYN_REPORT) => return self.sync(now_ms),
+            _ => {}
+        }
+        None
+    }
+
+    fn sync(&mut self, now: u64) -> Option<Gesture> {
+        if std::mem::take(&mut self.pending_down) && self.down.is_none() {
+            self.down = Some(Down {
+                t0: now,
+                x0: self.x,
+                y0: self.y,
+                max_travel: 0,
+                fired: false,
+            });
+        }
+        if let Some(d) = self.down.as_mut() {
+            let t = (self.x - d.x0).abs().max((self.y - d.y0).abs());
+            d.max_travel = d.max_travel.max(t);
+        }
+        if std::mem::take(&mut self.pending_up) {
+            let d = self.down.take()?;
+            if !d.fired && now.saturating_sub(d.t0) <= TAP_MAX_MS && d.max_travel <= TAP_MAX_TRAVEL
+            {
+                return Some(Gesture::Tap(d.x0, d.y0));
+            }
+            return None;
+        }
+        self.poll(now)
+    }
+
+    /// Fire the exit once a press has been held ≥ 1.5 s inside the corner (start and current position).
+    pub fn poll(&mut self, now: u64) -> Option<Gesture> {
+        let (x, y) = (self.x, self.y);
+        let d = self.down?;
+        if !d.fired
+            && now.saturating_sub(d.t0) >= HOLD_MS
+            && self.in_corner(d.x0, d.y0)
+            && self.in_corner(x, y)
+        {
+            if let Some(dm) = self.down.as_mut() {
+                dm.fired = true;
+            }
+            return Some(Gesture::Exit);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn abs(code: u16, value: i32) -> RawEvent {
+        RawEvent {
+            typ: EV_ABS,
+            code,
+            value,
+        }
+    }
+    const SYN: RawEvent = RawEvent {
+        typ: EV_SYN,
+        code: SYN_REPORT,
+        value: 0,
+    };
+
+    fn press(r: &mut Recogniser, x: i32, y: i32, t: u64) -> Option<Gesture> {
+        r.event(abs(ABS_MT_SLOT, 0), t);
+        r.event(abs(ABS_MT_TRACKING_ID, 7), t);
+        r.event(abs(ABS_MT_POSITION_X, x), t);
+        r.event(abs(ABS_MT_POSITION_Y, y), t);
+        r.event(SYN, t)
+    }
+    fn mv(r: &mut Recogniser, x: i32, y: i32, t: u64) -> Option<Gesture> {
+        r.event(abs(ABS_MT_POSITION_X, x), t);
+        r.event(abs(ABS_MT_POSITION_Y, y), t);
+        r.event(SYN, t)
+    }
+    fn lift(r: &mut Recogniser, t: u64) -> Option<Gesture> {
+        r.event(abs(ABS_MT_TRACKING_ID, -1), t);
+        r.event(SYN, t)
+    }
+
+    #[test]
+    fn decode() {
+        let mut b = [0u8; 16];
+        b[8] = 3;
+        b[10] = 0x39;
+        b[12..16].copy_from_slice(&(-1i32).to_le_bytes());
+        assert_eq!(decode_event(&b), abs(ABS_MT_TRACKING_ID, -1));
+    }
+
+    #[test]
+    fn tap() {
+        let mut r = Recogniser::new(1072, 160);
+        assert_eq!(press(&mut r, 100, 200, 0), None);
+        assert_eq!(mv(&mut r, 110, 205, 100), None);
+        assert_eq!(lift(&mut r, 300), Some(Gesture::Tap(100, 200)));
+        assert!(!r.is_down());
+    }
+
+    #[test]
+    fn drag_and_slow_press_rejected() {
+        let mut r = Recogniser::new(1072, 160);
+        press(&mut r, 100, 200, 0);
+        mv(&mut r, 200, 200, 100);
+        mv(&mut r, 100, 200, 200);
+        assert_eq!(lift(&mut r, 300), None);
+        press(&mut r, 100, 200, 1000);
+        assert_eq!(lift(&mut r, 1700), None);
+    }
+
+    #[test]
+    fn other_slots_ignored() {
+        let mut r = Recogniser::new(1072, 160);
+        r.event(abs(ABS_MT_SLOT, 1), 0);
+        r.event(abs(ABS_MT_TRACKING_ID, 3), 0);
+        r.event(SYN, 0);
+        assert!(!r.is_down());
+    }
+
+    #[test]
+    fn long_press_exit_in_corner_fires_on_hold() {
+        let mut r = Recogniser::new(1072, 160);
+        press(&mut r, 1000, 50, 0);
+        assert_eq!(r.poll(1000), None);
+        assert_eq!(r.poll(1500), Some(Gesture::Exit));
+        assert_eq!(r.poll(1600), None, "fires once");
+        assert_eq!(lift(&mut r, 1700), None, "no tap after exit");
+    }
+
+    #[test]
+    fn long_press_outside_corner_does_nothing() {
+        let mut r = Recogniser::new(1072, 160);
+        press(&mut r, 500, 50, 0);
+        assert_eq!(r.poll(2000), None);
+        assert_eq!(lift(&mut r, 2100), None);
+        // starts in the corner, slides out
+        press(&mut r, 1000, 50, 3000);
+        mv(&mut r, 1000, 400, 3100);
+        assert_eq!(r.poll(5000), None);
+    }
+
+    #[test]
+    fn short_tap_in_corner_is_a_tap_not_exit() {
+        let mut r = Recogniser::new(1072, 160);
+        press(&mut r, 1000, 50, 0);
+        assert_eq!(lift(&mut r, 200), Some(Gesture::Tap(1000, 50)));
+    }
+}

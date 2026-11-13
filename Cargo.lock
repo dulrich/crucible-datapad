@@ -20,6 +20,13 @@ dependencies = [
 [[package]]
 name = "datapad"
 version = "0.1.0"
+dependencies = [
+ "feeds",
+ "screen",
+ "serde",
+ "serde_json",
+ "ui",
+]
 
 [[package]]
 name = "datapad-probe"
