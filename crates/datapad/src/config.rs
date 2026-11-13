@@ -27,6 +27,9 @@ pub struct Config {
     pub full_refresh_every: u32,
     /// powerd `state` poll cadence, seconds.
     pub power_poll_secs: u64,
+    /// POSIX TZ string applied as `TZ` at startup (e.g. `"CST6"` for Mexico City, no DST). `None` keeps the
+    /// process environment / `/etc/localtime`, which on the Kindle has been observed to yield UTC.
+    pub tz: Option<String>,
 }
 
 impl Default for Config {
@@ -40,6 +43,7 @@ impl Default for Config {
             refresh_secs: 1800,
             full_refresh_every: 10,
             power_poll_secs: 5,
+            tz: None,
         }
     }
 }
@@ -93,6 +97,14 @@ mod tests {
         assert_eq!(c.refresh_secs, 1800);
         assert_eq!(c.full_refresh_every, 10);
         assert_eq!(c.reading_base(), None);
+    }
+
+    #[test]
+    fn tz_is_optional_and_parsed() {
+        assert_eq!(Config::default().tz, None);
+        let (c, e) = Config::parse(r#"{"tz":"CST6"}"#);
+        assert_eq!(e, None);
+        assert_eq!(c.tz.as_deref(), Some("CST6"));
     }
 
     #[test]

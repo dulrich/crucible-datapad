@@ -361,6 +361,33 @@ impl Display {
     }
 }
 
+/// Logs what the device offers for local time, then applies the configured `TZ` override. Runs before
+/// any thread or child is spawned (the watchdog inherits the environment).
+fn apply_tz(tz: Option<&str>) {
+    let env_tz = std::env::var("TZ").unwrap_or_else(|_| "<unset>".into());
+    let etc = std::fs::read_link("/etc/localtime")
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| {
+            std::fs::metadata("/etc/localtime")
+                .map_or_else(|_| "<absent>".into(), |m| format!("<file {} B>", m.len()))
+        });
+    logf!("tz: env TZ={env_tz}, /etc/localtime -> {etc}");
+    if let Some(tz) = tz.map(str::trim).filter(|t| !t.is_empty()) {
+        clock::set_tz(tz);
+        logf!("tz: config tz={tz} applied");
+    }
+    let now = now_secs();
+    let l = clock::local(now);
+    let utc_min = (now / 60) % (24 * 60);
+    logf!(
+        "tz: local {:02}:{:02}, utc {:02}:{:02}",
+        l.hour,
+        l.minute,
+        utc_min / 60,
+        utc_min % 60
+    );
+}
+
 pub fn run() -> i32 {
     crate::log::init("datapad");
     logf!("datapad {} starting", env!("FLEET_BUILD_ID"));
@@ -368,6 +395,7 @@ pub fn run() -> i32 {
     if let Some(e) = err {
         logf!("config: {e}; running on defaults");
     }
+    apply_tz(cfg.tz.as_deref());
     let _ = std::fs::remove_file(clean_marker_path(HEARTBEAT));
     beat();
 

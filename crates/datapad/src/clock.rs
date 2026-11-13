@@ -25,6 +25,7 @@ extern "C" {
         link_name = "__localtime64_r"
     )]
     fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    fn tzset();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +39,14 @@ pub struct Local {
     pub second: u32,
     /// 0 = Sunday
     pub weekday: u32,
+}
+
+/// Sets `TZ` and re-reads it (glibc caches the zone after the first `localtime_r`; musl re-reads per call).
+/// Call before spawning threads.
+pub fn set_tz(tz: &str) {
+    std::env::set_var("TZ", tz);
+    // SAFETY: no arguments; only reads the environment and updates libc zone state.
+    unsafe { tzset() };
 }
 
 pub fn local(unix: u64) -> Local {
@@ -162,5 +171,10 @@ mod tests {
         let l = local(1_794_484_800);
         assert_eq!((l.year, l.month), (2026, 11));
         assert!((11..=13).contains(&l.day), "{l:?}");
+        // The only test that touches TZ (others build `Local` directly): POSIX strings need no zoneinfo.
+        set_tz("CST6");
+        assert_eq!(local(1_794_484_800).hour, 6, "CST6 is UTC-6");
+        set_tz("UTC0");
+        assert_eq!(local(1_794_484_800).hour, 12);
     }
 }
