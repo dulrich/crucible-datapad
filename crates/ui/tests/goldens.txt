@@ -23,5 +23,3 @@ reading-item-marked-landscape 09fce95a938af1dc
 reading-item-nested-list 812b663138750df5
 reading-item-p1 0940a6549b3b9b8f
 reading-item-p1-landscape 9fff2e44eaa87dbe
-reading-item-unmarked 0940a6549b3b9b8f
-reading-item-unmarked-landscape 9fff2e44eaa87dbe

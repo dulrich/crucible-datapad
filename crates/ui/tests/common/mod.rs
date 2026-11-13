@@ -3,7 +3,11 @@
 
 use feeds::cache::Cached;
 use feeds::models::*;
-use ui::{DashboardInput, DeviceStatus, Feed};
+use std::collections::HashSet;
+use ui::{
+    away, dashboard, reading_index, reading_item, DashboardInput, DeviceStatus, Feed, Fonts, Frame,
+    Gray, ItemLayout, Orientation, ReadingEntry, ReadingIndex,
+};
 
 fn cached<T>(value: T, age_secs: u64) -> Cached<T> {
     Cached {
@@ -283,4 +287,159 @@ pub fn gradient(w: u32, h: u32) -> Vec<u8> {
     (0..h)
         .flat_map(|y| (0..w).map(move |x| ((((x * 15 / w.max(1)) + y / 40) % 16) * 17) as u8))
         .collect()
+}
+
+pub const P: Orientation = Orientation::Portrait;
+pub const L: Orientation = Orientation::Landscape;
+
+pub fn none() -> HashSet<String> {
+    HashSet::new()
+}
+
+pub fn ids(v: &[&str]) -> HashSet<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+pub fn idx_feed(n: usize) -> Feed<ReadingIndex> {
+    Feed::Fresh(Cached {
+        value: entries(n),
+        fetched_at: 0,
+        age_secs: 5,
+    })
+}
+
+pub fn busy_input() -> DashboardInput {
+    let mut i = dashboard_input(Some(30));
+    i.busy = true;
+    i
+}
+
+/// Every golden frame, by name: the single fixture list for the golden test and the preview.
+pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
+    let long = item(
+        "An extraordinarily long title that must wrap across several lines without ever overflowing the page width or colliding with anything else Supercalifragilisticexpialidocious",
+        30,
+    );
+    let mut long_input = dashboard_input(Some(30));
+    long_input.reading = Feed::Fresh(Cached {
+        value: ReadingIndex {
+            items: vec![ReadingEntry {
+                title: "An extraordinarily long reading title that must wrap and be ellipsized in the small card without overflow at all".into(),
+                ..entries(1).items.remove(0)
+            }],
+        },
+        fetched_at: 0,
+        age_secs: 5,
+    });
+    long_input.date =
+        "Wednesday 30 September with a deliberately overlong date string for the header".into();
+    let item = item("Three page item", 30);
+    let pages = reading_item(f, &item, 0, P).pages;
+    assert!(pages >= 3, "fixture must span 3+ pages, got {pages}");
+    vec![
+        (
+            "dashboard-fresh",
+            dashboard(f, &dashboard_input(Some(30)), P),
+        ),
+        (
+            "dashboard-stale",
+            dashboard(f, &dashboard_input(Some(7200)), P),
+        ),
+        ("dashboard-missing", dashboard(f, &dashboard_input(None), P)),
+        ("dashboard-long-title", dashboard(f, &long_input, P)),
+        ("reading-item-long-title", reading_item(f, &long, 0, P)),
+        ("reading-item-p1", reading_item(f, &item, 0, P)),
+        ("reading-item-last", reading_item(f, &item, pages - 1, P)),
+        (
+            "reading-index",
+            reading_index(f, &idx_feed(12), 0, P, &none(), None),
+        ),
+        (
+            "reading-index-missing",
+            reading_index(f, &Feed::Missing(None), 0, P, &none(), None),
+        ),
+        (
+            "dashboard-fresh-landscape",
+            dashboard(f, &dashboard_input(Some(30)), L),
+        ),
+        (
+            "dashboard-missing-landscape",
+            dashboard(f, &dashboard_input(None), L),
+        ),
+        (
+            "reading-index-landscape",
+            reading_index(f, &idx_feed(12), 0, L, &none(), None),
+        ),
+        ("reading-item-p1-landscape", reading_item(f, &item, 0, L)),
+        ("dashboard-busy", dashboard(f, &busy_input(), P)),
+        ("dashboard-busy-landscape", dashboard(f, &busy_input(), L)),
+        (
+            "reading-item-marked",
+            ItemLayout::new(f, &item, P, &|_| None).page_frame(f, 0, true),
+        ),
+        (
+            "reading-item-marked-landscape",
+            ItemLayout::new(f, &item, L, &|_| None).page_frame(f, 0, true),
+        ),
+        (
+            "reading-index-pending",
+            reading_index(f, &idx_feed(12), 0, P, &none(), Some("item-1")),
+        ),
+        (
+            "reading-index-read-filtered",
+            reading_index(
+                f,
+                &idx_feed(12),
+                0,
+                P,
+                &ids(&["item-0", "item-2", "item-5"]),
+                None,
+            ),
+        ),
+        ("away-portrait", away(f, P, "14:05")),
+        ("away-landscape", away(f, L, "14:05")),
+        (
+            "reading-item-callout",
+            reading_item(f, &callout_item(), 0, P),
+        ),
+        (
+            "reading-item-nested-list",
+            reading_item(f, &nested_list_item(), 0, P),
+        ),
+        ("reading-item-image", {
+            let buf = gradient(600, 300);
+            let it = image_item(Some("item-0/img/0.pgm"), 600, 300, "gradient");
+            let look = |_: &str| {
+                Some(Gray {
+                    w: 600,
+                    h: 300,
+                    data: &buf[..],
+                })
+            };
+            ItemLayout::new(f, &it, P, &look).page_frame(f, 0, false)
+        }),
+        ("reading-item-image-placeholder", {
+            let buf = gradient(100, 50);
+            let mut it = image_item(None, 600, 300, "A missing picture");
+            it.blocks.insert(
+                2,
+                Block {
+                    kind: BlockKind::Image,
+                    src: Some("item-0/img/1.pgm".into()),
+                    w: Some(600),
+                    h: Some(300),
+                    alt: Some("wrong-size buffer".into()),
+                    ..Default::default()
+                },
+            );
+            let look = |_: &str| {
+                Some(Gray {
+                    w: 100,
+                    h: 50,
+                    data: &buf[..],
+                })
+            };
+            ItemLayout::new(f, &it, P, &look).page_frame(f, 0, false)
+        }),
+    ]
 }

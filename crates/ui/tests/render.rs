@@ -1,14 +1,12 @@
 mod common;
 
+use common::{busy_input, fixtures, ids, idx_feed, none, L, P};
 use screen::Rect;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use ui::{
     away, busy_rects, dashboard, hit_test, reading_index, reading_item, CardId, Feed, Fonts, Frame,
-    ItemLayout, Orientation, Target, HEIGHT, WIDTH,
+    ItemLayout, Target, HEIGHT, WIDTH,
 };
-
-const P: Orientation = Orientation::Portrait;
-const L: Orientation = Orientation::Landscape;
 
 fn fnv1a(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -23,172 +21,11 @@ fn hash(f: &Frame) -> u64 {
     fnv1a(f.surface.data())
 }
 
-fn none() -> HashSet<String> {
-    HashSet::new()
-}
-
-fn ids(v: &[&str]) -> HashSet<String> {
-    v.iter().map(|s| s.to_string()).collect()
-}
-
-fn idx_feed(n: usize) -> Feed<ui::ReadingIndex> {
-    Feed::Fresh(feeds::cache::Cached {
-        value: common::entries(n),
-        fetched_at: 0,
-        age_secs: 5,
-    })
-}
-
-fn busy_input() -> ui::DashboardInput {
-    let mut i = common::dashboard_input(Some(30));
-    i.busy = true;
-    i
-}
-
-fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
-    let long = common::item(
-        "An extraordinarily long title that must wrap across several lines without ever overflowing the page width or colliding with anything else Supercalifragilisticexpialidocious",
-        30,
-    );
-    let mut long_input = common::dashboard_input(Some(30));
-    long_input.reading = Feed::Fresh(feeds::cache::Cached {
-        value: ui::ReadingIndex {
-            items: vec![ui::ReadingEntry {
-                title: "An extraordinarily long reading title that must wrap and be ellipsized in the small card without overflow at all".into(),
-                ..common::entries(1).items.remove(0)
-            }],
-        },
-        fetched_at: 0,
-        age_secs: 5,
-    });
-    long_input.date =
-        "Wednesday 30 September with a deliberately overlong date string for the header".into();
-    let item = common::item("Three page item", 30);
-    let pages = reading_item(f, &item, 0, P).pages;
-    assert!(pages >= 3, "fixture must span 3+ pages, got {pages}");
-    vec![
-        (
-            "dashboard-fresh",
-            dashboard(f, &common::dashboard_input(Some(30)), P),
-        ),
-        (
-            "dashboard-stale",
-            dashboard(f, &common::dashboard_input(Some(7200)), P),
-        ),
-        (
-            "dashboard-missing",
-            dashboard(f, &common::dashboard_input(None), P),
-        ),
-        ("dashboard-long-title", dashboard(f, &long_input, P)),
-        ("reading-item-long-title", reading_item(f, &long, 0, P)),
-        ("reading-item-p1", reading_item(f, &item, 0, P)),
-        ("reading-item-last", reading_item(f, &item, pages - 1, P)),
-        (
-            "reading-index",
-            reading_index(f, &idx_feed(12), 0, P, &none(), None),
-        ),
-        (
-            "reading-index-missing",
-            reading_index(f, &Feed::Missing(None), 0, P, &none(), None),
-        ),
-        (
-            "dashboard-fresh-landscape",
-            dashboard(f, &common::dashboard_input(Some(30)), L),
-        ),
-        (
-            "dashboard-missing-landscape",
-            dashboard(f, &common::dashboard_input(None), L),
-        ),
-        (
-            "reading-index-landscape",
-            reading_index(f, &idx_feed(12), 0, L, &none(), None),
-        ),
-        ("reading-item-p1-landscape", reading_item(f, &item, 0, L)),
-        ("dashboard-busy", dashboard(f, &busy_input(), P)),
-        ("dashboard-busy-landscape", dashboard(f, &busy_input(), L)),
-        (
-            "reading-item-unmarked",
-            ItemLayout::new(f, &item, P, &|_| None).page_frame(f, 0, false),
-        ),
-        (
-            "reading-item-marked",
-            ItemLayout::new(f, &item, P, &|_| None).page_frame(f, 0, true),
-        ),
-        (
-            "reading-item-unmarked-landscape",
-            ItemLayout::new(f, &item, L, &|_| None).page_frame(f, 0, false),
-        ),
-        (
-            "reading-item-marked-landscape",
-            ItemLayout::new(f, &item, L, &|_| None).page_frame(f, 0, true),
-        ),
-        (
-            "reading-index-pending",
-            reading_index(f, &idx_feed(12), 0, P, &none(), Some("item-1")),
-        ),
-        (
-            "reading-index-read-filtered",
-            reading_index(
-                f,
-                &idx_feed(12),
-                0,
-                P,
-                &ids(&["item-0", "item-2", "item-5"]),
-                None,
-            ),
-        ),
-        ("away-portrait", away(f, P, "14:05")),
-        ("away-landscape", away(f, L, "14:05")),
-        (
-            "reading-item-callout",
-            reading_item(f, &common::callout_item(), 0, P),
-        ),
-        (
-            "reading-item-nested-list",
-            reading_item(f, &common::nested_list_item(), 0, P),
-        ),
-        ("reading-item-image", {
-            let buf = common::gradient(600, 300);
-            let it = common::image_item(Some("item-0/img/0.pgm"), 600, 300, "gradient");
-            let look = |_: &str| {
-                Some(ui::Gray {
-                    w: 600,
-                    h: 300,
-                    data: &buf[..],
-                })
-            };
-            ItemLayout::new(f, &it, P, &look).page_frame(f, 0, false)
-        }),
-        ("reading-item-image-placeholder", {
-            let buf = common::gradient(100, 50);
-            let mut it = common::image_item(None, 600, 300, "A missing picture");
-            it.blocks.insert(
-                2,
-                feeds::models::Block {
-                    kind: feeds::models::BlockKind::Image,
-                    src: Some("item-0/img/1.pgm".into()),
-                    w: Some(600),
-                    h: Some(300),
-                    alt: Some("wrong-size buffer".into()),
-                    ..Default::default()
-                },
-            );
-            let look = |_: &str| {
-                Some(ui::Gray {
-                    w: 100,
-                    h: 50,
-                    data: &buf[..],
-                })
-            };
-            ItemLayout::new(f, &it, P, &look).page_frame(f, 0, false)
-        }),
-    ]
-}
-
 #[test]
 fn goldens() {
     let f = Fonts::embedded();
     let path = format!("{}/tests/goldens.txt", env!("CARGO_MANIFEST_DIR"));
+    let mut got: BTreeMap<&str, u64> = BTreeMap::new();
     for (n, fr) in fixtures(&f) {
         // No ink in the outer margins (text overflow guard).
         let sf = &fr.surface;
@@ -198,8 +35,8 @@ fn goldens() {
                 assert_eq!(sf.pixel(x, y), Some(255), "{n}: ink in margin at ({x},{y})");
             }
         }
+        got.insert(n, hash(&fr));
     }
-    let got: BTreeMap<&str, u64> = fixtures(&f).iter().map(|(n, fr)| (*n, hash(fr))).collect();
     if std::env::var_os("UPDATE_GOLDENS").is_some() {
         let body: String = got.iter().map(|(n, h)| format!("{n} {h:016x}\n")).collect();
         std::fs::write(&path, body).unwrap();
@@ -208,12 +45,22 @@ fn goldens() {
     let text = std::fs::read_to_string(&path)
         .expect("goldens.txt (run UPDATE_GOLDENS=1 cargo test -p ui)");
     let want: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once(' ')).collect();
+    let missing: Vec<&str> = got
+        .keys()
+        .filter(|n| !want.contains_key(*n))
+        .copied()
+        .collect();
+    let stale: Vec<&str> = want
+        .keys()
+        .filter(|n| !got.contains_key(*n))
+        .copied()
+        .collect();
+    assert!(
+        missing.is_empty() && stale.is_empty(),
+        "golden keys differ: fixtures without a golden {missing:?}; goldens without a fixture {stale:?}"
+    );
     for (n, h) in &got {
-        assert_eq!(
-            want.get(n).copied(),
-            Some(format!("{h:016x}").as_str()),
-            "golden mismatch for {n}"
-        );
+        assert_eq!(want[n], format!("{h:016x}"), "golden mismatch for {n}");
     }
 }
 
