@@ -2,6 +2,7 @@
 
 mod app;
 mod clock;
+mod coalesce;
 mod config;
 mod input;
 mod log;

@@ -18,8 +18,9 @@ use ui::{
 };
 
 use crate::clock;
+use crate::coalesce;
 use crate::config::{self, clamp_levels, Config, State, Wf};
-use crate::input::{decode_event, is_power_press, Gesture, RawEvent, Recogniser, EVENT_SIZE};
+use crate::input::{decode_event, is_power_press, Dir, Gesture, RawEvent, Recogniser, EVENT_SIZE};
 use crate::logf;
 use crate::net::{self, Fetched, Job, Net, NetDone, NetHandle, Outbox, RealWifi};
 use crate::sched::{power_press, Redraw, Scheduler, Tick, Turns};
@@ -664,6 +665,39 @@ impl Session {
     }
 }
 
+/// A semantic event set aside by the page-turn drain, processed first on the next loop iteration.
+enum Held {
+    Gesture(Gesture, Instant),
+    Power,
+    Net(NetDone),
+}
+
+/// The page-turn target a swipe maps to (index and item views only).
+fn swipe_target(view: &View, d: Dir) -> Option<Target> {
+    match (view, d) {
+        (View::Index { .. } | View::Item { .. }, Dir::Left) => Some(Target::NextPage),
+        (View::Index { .. } | View::Item { .. }, Dir::Right) => Some(Target::PrevPage),
+        _ => None,
+    }
+}
+
+/// The current page of a paged view.
+fn page_of(view: &View) -> usize {
+    match view {
+        View::Index { page } | View::Item { page, .. } => *page,
+        View::Dashboard => 0,
+    }
+}
+
+/// The same view at `page` (the dashboard has none).
+fn with_page(view: View, page: usize) -> View {
+    match view {
+        View::Index { .. } => View::Index { page },
+        View::Item { item, .. } => View::Item { item, page },
+        v => v,
+    }
+}
+
 /// What a tap on `target` does to the view; `None` = not a navigation.
 pub fn navigate(view: &View, target: &Target, pages: usize) -> Option<View> {
     let last = pages.max(1) - 1;
@@ -1058,6 +1092,7 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
     let mut last_beat = Instant::now();
     let mut last_tick: Option<Instant> = None;
     let mut input_alive = true;
+    let mut held: Option<Held> = None;
     loop {
         if STOP.load(Ordering::SeqCst) {
             logf!("signal received, exiting");
@@ -1072,7 +1107,16 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
         let mut power = false;
         let mut net_done = None;
         let mut ev_at = Instant::now();
-        if input_alive {
+        if let Some(h) = held.take() {
+            match h {
+                Held::Gesture(g, t) => {
+                    ev_at = t;
+                    gesture = Some(g);
+                }
+                Held::Power => power = true,
+                Held::Net(d) => net_done = Some(d),
+            }
+        } else if input_alive {
             match rx.recv_timeout(timeout) {
                 Ok((t, In::Touch(ev))) => {
                     ev_at = t;
@@ -1170,9 +1214,17 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                     }
                 }
             }
-            Some(Gesture::Tap(x, y)) => {
+            Some(g @ (Gesture::Tap(..) | Gesture::Swipe(_))) => {
                 let t_down = down_at.take().unwrap_or(ev_at);
-                let target = s.frame.as_ref().and_then(|f| ui::hit_test(f, x, y));
+                // A swipe maps to a page turn and never activates the target under its start;
+                // like a tap it abandons a pending uncached open.
+                let (x, y, target) = match g {
+                    Gesture::Tap(x, y) => {
+                        (x, y, s.frame.as_ref().and_then(|f| ui::hit_test(f, x, y)))
+                    }
+                    Gesture::Swipe(d) => (0, 0, swipe_target(&s.view, d)),
+                    _ => unreachable!("matched Tap | Swipe"),
+                };
                 let nav = (wf.nav, UpdateMode::Full);
                 let mut draw = None;
                 // Any tap abandons a pending uncached open (a row tap below may set a new one).
@@ -1237,18 +1289,57 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
                         }
                     }
                     Some(t) => {
-                        if let Some(v) = navigate(&s.view, t, s.pages) {
-                            s.view = v;
-                            draw = Some(if matches!(t, Target::PrevPage | Target::NextPage) {
-                                if turns.turn() {
+                        if let (Some(v), Some(first)) =
+                            (navigate(&s.view, t, s.pages), coalesce::turn_of(t))
+                        {
+                            // Fold the already-queued page turns, then render once.
+                            let p0 = page_of(&s.view);
+                            let frame = &s.frame;
+                            let dr = coalesce::drain(
+                                first,
+                                || rx.try_recv().ok(),
+                                |(at, item)| match item {
+                                    In::Touch(ev) => match rec.event(ev, ms(at)) {
+                                        None | Some(Gesture::Down(..)) => coalesce::Step::Skip,
+                                        Some(g @ Gesture::Tap(x, y)) => {
+                                            let hit =
+                                                frame.as_ref().and_then(|f| ui::hit_test(f, x, y));
+                                            match hit.as_ref().and_then(coalesce::turn_of) {
+                                                Some(n) => coalesce::Step::Turn(n),
+                                                None => {
+                                                    coalesce::Step::Barrier(Held::Gesture(g, at))
+                                                }
+                                            }
+                                        }
+                                        Some(Gesture::Swipe(Dir::Left)) => coalesce::Step::Turn(1),
+                                        Some(Gesture::Swipe(Dir::Right)) => {
+                                            coalesce::Step::Turn(-1)
+                                        }
+                                        Some(g @ Gesture::Exit) => {
+                                            coalesce::Step::Barrier(Held::Gesture(g, at))
+                                        }
+                                    },
+                                    In::Power => coalesce::Step::Barrier(Held::Power),
+                                    In::Net(d) => coalesce::Step::Barrier(Held::Net(d)),
+                                },
+                            );
+                            held = dr.barrier;
+                            let p = coalesce::final_page(p0, dr.delta, s.pages);
+                            if dr.turns > 1 {
+                                logf!("page turn: coalesced {} -> page {p}", dr.turns);
+                            }
+                            if p != p0 {
+                                s.view = with_page(v, p);
+                                draw = Some(if turns.turn() {
                                     nav
                                 } else {
                                     (wf.page_turn, UpdateMode::Partial)
-                                }
-                            } else {
-                                turns.reset();
-                                nav
-                            });
+                                });
+                            }
+                        } else if let Some(v) = navigate(&s.view, t, s.pages) {
+                            s.view = v;
+                            turns.reset();
+                            draw = Some(nav);
                         }
                     }
                     None => {}

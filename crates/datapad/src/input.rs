@@ -17,6 +17,13 @@ pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 pub const TAP_MAX_MS: u64 = 600;
 pub const TAP_MAX_TRAVEL: i32 = 40;
 pub const HOLD_MS: u64 = 1500;
+/// A swipe needs at least this much horizontal logical travel (about a ninth of the 1072 px panel
+/// width: clearly deliberate, still easy with a thumb), ...
+pub const SWIPE_MIN_PX: i32 = 120;
+/// ... at least `SWIPE_RATIO` times as much horizontal as vertical travel, ...
+pub const SWIPE_RATIO: i32 = 2;
+/// ... and a duration no longer than this (a slow drag is not a flick).
+pub const SWIPE_MAX_MS: u64 = 800;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RawEvent {
@@ -44,7 +51,15 @@ pub enum Gesture {
     /// Touch-down at a logical point (for the highlight).
     Down(i32, i32),
     Tap(i32, i32),
+    /// A horizontal flick, decided in logical coordinates: `Left` = the finger moved left.
+    Swipe(Dir),
     Exit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    Left,
+    Right,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +166,14 @@ impl Recogniser {
                 let (x, y) = self.logical(d.x0, d.y0);
                 return Some(Gesture::Tap(x, y));
             }
+            if !d.fired && now.saturating_sub(d.t0) <= SWIPE_MAX_MS {
+                let (sx, sy) = self.logical(d.x0, d.y0);
+                let (ex, ey) = self.logical(self.x, self.y);
+                let (dx, dy) = (ex - sx, ey - sy);
+                if dx.abs() >= SWIPE_MIN_PX && dx.abs() >= SWIPE_RATIO * dy.abs() {
+                    return Some(Gesture::Swipe(if dx < 0 { Dir::Left } else { Dir::Right }));
+                }
+            }
             return None;
         }
         self.poll(now)
@@ -236,6 +259,63 @@ mod tests {
         assert_eq!(lift(&mut r, 300), None);
         press(&mut r, 100, 200, 1000);
         assert_eq!(lift(&mut r, 1700), None);
+    }
+
+    #[test]
+    fn swipes_left_and_right_and_never_tap() {
+        let mut r = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
+        press(&mut r, 800, 700, 0);
+        mv(&mut r, 600, 710, 100);
+        mv(&mut r, 500, 720, 200);
+        assert_eq!(lift(&mut r, 250), Some(Gesture::Swipe(Dir::Left)));
+        press(&mut r, 300, 700, 1000);
+        mv(&mut r, 500, 700, 1100);
+        assert_eq!(lift(&mut r, 1150), Some(Gesture::Swipe(Dir::Right)));
+    }
+
+    #[test]
+    fn short_press_is_still_a_tap_not_a_swipe() {
+        let mut r = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
+        press(&mut r, 300, 700, 0);
+        mv(&mut r, 330, 700, 50);
+        assert_eq!(lift(&mut r, 100), Some(Gesture::Tap(300, 700)));
+    }
+
+    #[test]
+    fn slow_vertical_and_short_drags_are_not_swipes() {
+        let mut r = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
+        press(&mut r, 800, 700, 0);
+        mv(&mut r, 500, 700, 100);
+        assert_eq!(lift(&mut r, SWIPE_MAX_MS + 100), None, "slow");
+        press(&mut r, 800, 400, 2000);
+        mv(&mut r, 650, 700, 2100);
+        assert_eq!(lift(&mut r, 2200), None, "too vertical");
+        press(&mut r, 800, 400, 3000);
+        mv(&mut r, 700, 400, 3100);
+        assert_eq!(lift(&mut r, 3200), None, "too short");
+    }
+
+    #[test]
+    fn exit_hold_then_release_is_not_a_swipe() {
+        let mut r = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
+        press(&mut r, 1000, 50, 0);
+        assert_eq!(r.poll(1500), Some(Gesture::Exit));
+        mv(&mut r, 1000, 50, 1550);
+        assert_eq!(lift(&mut r, 1600), None);
+    }
+
+    #[test]
+    fn swipe_direction_is_logical_in_landscape() {
+        let o = Orientation::Landscape;
+        let mut r = Recogniser::new(1072, 1448, 160, o);
+        let (ax, ay) = to_physical_point(o, 1072, 1448, 1200, 700);
+        let (bx, by) = to_physical_point(o, 1072, 1448, 900, 700);
+        press(&mut r, ax, ay, 0);
+        mv(&mut r, bx, by, 100);
+        assert_eq!(lift(&mut r, 150), Some(Gesture::Swipe(Dir::Left)));
+        press(&mut r, bx, by, 1000);
+        mv(&mut r, ax, ay, 1100);
+        assert_eq!(lift(&mut r, 1150), Some(Gesture::Swipe(Dir::Right)));
     }
 
     #[test]
