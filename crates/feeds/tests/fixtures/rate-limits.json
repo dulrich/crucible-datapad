@@ -1,0 +1,3 @@
+{"generatedAt":"t","sources":[
+ {"source":"claude","plan":"max","windows":[{"windowKey":"5h","label":"5 hour","usedPercent":41.5,"resetsAt":"2026-11-12T18:00:00Z","note":"x"}]},
+ {"source":"codex","windows":[{"windowKey":"week","label":"Weekly","usedPercent":12}]}]}

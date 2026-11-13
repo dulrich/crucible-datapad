@@ -1,0 +1,239 @@
+//! Atomic per-feed file cache. Each key is stored as `<key>.json` holding the envelope
+//! `{"fetchedAt":<unix secs>,"body":<raw JSON>}`, written via `<key>.json.tmp` + fsync + rename.
+
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Device default cache directory.
+pub const DEFAULT_DIR: &str = "/mnt/us/datapad/cache/";
+
+#[derive(Debug)]
+pub enum CacheError {
+    BadKey(String),
+    Io(std::io::Error),
+    /// The stored file or body is not valid.
+    Corrupt(String),
+}
+
+impl std::fmt::Display for CacheError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CacheError::BadKey(k) => write!(f, "bad cache key {k:?}"),
+            CacheError::Io(e) => write!(f, "cache io: {e}"),
+            CacheError::Corrupt(s) => write!(f, "cache corrupt: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for CacheError {}
+
+impl From<std::io::Error> for CacheError {
+    fn from(e: std::io::Error) -> Self {
+        CacheError::Io(e)
+    }
+}
+
+/// A cached model plus when it was fetched.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cached<T> {
+    pub value: T,
+    /// Unix seconds when the body was fetched.
+    pub fetched_at: u64,
+    /// Seconds since `fetched_at` (0 if the clock went backwards).
+    pub age_secs: u64,
+}
+
+impl<T> Cached<T> {
+    /// Stale when strictly older than `max_age_secs` (age == max is still fresh).
+    pub fn is_stale(&self, max_age_secs: u64) -> bool {
+        is_stale(self.age_secs, max_age_secs)
+    }
+}
+
+pub fn is_stale(age_secs: u64, max_age_secs: u64) -> bool {
+    age_secs > max_age_secs
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub struct Cache {
+    dir: PathBuf,
+}
+
+impl Cache {
+    pub fn new(dir: impl Into<PathBuf>) -> Cache {
+        Cache { dir: dir.into() }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn path(&self, key: &str) -> Result<PathBuf, CacheError> {
+        let ok = !key.is_empty()
+            && key.len() <= 64
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !ok {
+            return Err(CacheError::BadKey(key.to_string()));
+        }
+        Ok(self.dir.join(format!("{key}.json")))
+    }
+
+    /// Store `raw_body` (must be valid JSON) with the current time.
+    pub fn write(&self, key: &str, raw_body: &str) -> Result<(), CacheError> {
+        self.write_at(key, raw_body, now_secs())
+    }
+
+    pub fn write_at(&self, key: &str, raw_body: &str, fetched_at: u64) -> Result<(), CacheError> {
+        let real = self.path(key)?;
+        let body: Value =
+            serde_json::from_str(raw_body).map_err(|e| CacheError::Corrupt(e.to_string()))?;
+        let env = serde_json::json!({ "fetchedAt": fetched_at, "body": body });
+        fs::create_dir_all(&self.dir)?;
+        let tmp = self.dir.join(format!("{key}.json.tmp"));
+        let mut f = File::create(&tmp)?;
+        f.write_all(env.to_string().as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, &real)?;
+        if let Ok(d) = File::open(&self.dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    }
+
+    /// Read and parse a cached model; `Ok(None)` when the key was never written.
+    pub fn read<T: DeserializeOwned>(&self, key: &str) -> Result<Option<Cached<T>>, CacheError> {
+        self.read_at(key, now_secs())
+    }
+
+    pub fn read_at<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        now: u64,
+    ) -> Result<Option<Cached<T>>, CacheError> {
+        self.read_with(key, now, |b| serde_json::from_value(b))
+    }
+
+    /// Like `read_at` but with a custom body parser (e.g. `parse_daily` input is raw text).
+    pub fn read_with<T>(
+        &self,
+        key: &str,
+        now: u64,
+        parse: impl FnOnce(Value) -> Result<T, serde_json::Error>,
+    ) -> Result<Option<Cached<T>>, CacheError> {
+        let p = self.path(key)?;
+        let text = match fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut env: Value =
+            serde_json::from_str(&text).map_err(|e| CacheError::Corrupt(e.to_string()))?;
+        let fetched_at = env
+            .get("fetchedAt")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| CacheError::Corrupt("missing fetchedAt".into()))?;
+        let body = env
+            .get_mut("body")
+            .map(Value::take)
+            .ok_or_else(|| CacheError::Corrupt("missing body".into()))?;
+        let value = parse(body).map_err(|e| CacheError::Corrupt(e.to_string()))?;
+        Ok(Some(Cached {
+            value,
+            fetched_at,
+            age_secs: now.saturating_sub(fetched_at),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Status;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("feeds-cache-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    const BODY: &str = r#"{"hosts":[{"hostId":"a","ok":true,"extra":1}]}"#;
+
+    #[test]
+    fn round_trip_with_age() {
+        let c = Cache::new(tmp("rt"));
+        assert!(c.read_at::<Status>("status", 0).unwrap().is_none());
+        c.write_at("status", BODY, 1000).unwrap();
+        let r = c.read_at::<Status>("status", 1090).unwrap().unwrap();
+        assert_eq!(r.value.hosts[0].host_id, "a");
+        assert_eq!((r.fetched_at, r.age_secs), (1000, 90));
+        assert!(!c.dir().join("status.json.tmp").exists());
+        // clock going backwards never underflows
+        assert_eq!(
+            c.read_at::<Status>("status", 5).unwrap().unwrap().age_secs,
+            0
+        );
+    }
+
+    #[test]
+    fn leftover_tmp_never_shadows() {
+        let c = Cache::new(tmp("tmp"));
+        c.write_at("status", BODY, 10).unwrap();
+        fs::write(c.dir().join("status.json.tmp"), b"{ half written").unwrap();
+        let r = c.read_at::<Status>("status", 11).unwrap().unwrap();
+        assert_eq!(r.fetched_at, 10);
+        // a tmp with no real file reads as absent
+        fs::write(c.dir().join("other.json.tmp"), b"{}").unwrap();
+        assert!(c.read_at::<Status>("other", 11).unwrap().is_none());
+        // and a later write replaces the stale tmp
+        c.write_at("status", BODY, 20).unwrap();
+        assert_eq!(
+            c.read_at::<Status>("status", 21)
+                .unwrap()
+                .unwrap()
+                .fetched_at,
+            20
+        );
+    }
+
+    #[test]
+    fn staleness_boundary() {
+        let c = Cache::new(tmp("stale"));
+        c.write_at("status", BODY, 100).unwrap();
+        let at = |now| c.read_at::<Status>("status", now).unwrap().unwrap();
+        assert!(!at(160).is_stale(60));
+        assert!(at(161).is_stale(60));
+    }
+
+    #[test]
+    fn rejects_bad_keys_and_bodies() {
+        let c = Cache::new(tmp("bad"));
+        for k in ["", "../x", "a/b", "a.b", "a b"] {
+            assert!(
+                matches!(c.write_at(k, "{}", 1), Err(CacheError::BadKey(_))),
+                "{k}"
+            );
+        }
+        assert!(matches!(
+            c.write_at("k", "not json", 1),
+            Err(CacheError::Corrupt(_))
+        ));
+        fs::create_dir_all(c.dir()).unwrap();
+        fs::write(c.dir().join("k.json"), b"garbage").unwrap();
+        assert!(matches!(
+            c.read_at::<Status>("k", 1),
+            Err(CacheError::Corrupt(_))
+        ));
+    }
+}

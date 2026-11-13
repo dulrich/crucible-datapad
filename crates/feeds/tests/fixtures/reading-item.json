@@ -1,0 +1,2 @@
+{"id":"a1","title":"An Article","publication":"The Journal","extra":0,"blocks":[
+ {"kind":"heading","text":"Intro","level":2},{"kind":"paragraph","text":"Body."},{"kind":"listItem","text":"one"},{"kind":"quote","text":"said"},{"kind":"image","src":"x"}]}

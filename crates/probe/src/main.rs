@@ -67,7 +67,7 @@ fn run(cmd: &str, rest: &[String]) -> Result<u8, String> {
     let o = parse_opts(rest, allowed)?;
     if name == "ota-check" {
         let root = o.get("root").map_or("/", String::as_str);
-        return Ok(match probes::ota_check(Path::new(root)) {
+        return Ok(match feeds::ota_check(Path::new(root)) {
             Ok(()) => {
                 println!("ota-check: OTA block verified under {root}");
                 0

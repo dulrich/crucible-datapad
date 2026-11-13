@@ -1,0 +1,6 @@
+{"location":{"name":"Testville","tz":"UTC"},"stale":false,"fetchedAt":"2026-11-12T14:00:00Z","extra":1,
+ "now":{"temp":12.5,"label":"Cloudy","icon":"cloud","wind":3},
+ "days":[{"date":"2026-11-12","hi":14,"lo":6.5,"precipChance":40,"precipMm":1.2,"sunrise":"07:01","sunset":"16:40","label":"Showers","icon":"rain","uv":2},
+         {"date":"2026-11-13","hi":10,"lo":3}],
+ "hours":[{"time":"2026-11-12T14:00","temp":12,"icon":"cloud","x":true}],
+ "moon":{"phase":"waxing-gibbous","illumination":73,"age":9.1}}

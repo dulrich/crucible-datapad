@@ -1,0 +1,269 @@
+//! Typed serde models for each consumed feed. Unknown fields are ignored (no `deny_unknown_fields`);
+//! anything not essential to rendering is optional.
+
+use serde::Deserialize;
+
+// ---- weather-tracker /api/forecast/summary ----
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Forecast {
+    pub location: Option<Location>,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(rename = "fetchedAt")]
+    pub fetched_at: Option<String>,
+    pub now: Option<Now>,
+    #[serde(default)]
+    pub days: Vec<Day>,
+    #[serde(default)]
+    pub hours: Vec<Hour>,
+    pub moon: Option<Moon>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Location {
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Now {
+    pub temp: Option<f64>,
+    pub label: Option<String>,
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Day {
+    pub date: String,
+    pub hi: Option<f64>,
+    pub lo: Option<f64>,
+    #[serde(rename = "precipChance")]
+    pub precip_chance: Option<f64>,
+    #[serde(rename = "precipMm")]
+    pub precip_mm: Option<f64>,
+    pub sunrise: Option<String>,
+    pub sunset: Option<String>,
+    pub label: Option<String>,
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Hour {
+    /// ISO local-time string, kept verbatim.
+    pub time: String,
+    pub temp: Option<f64>,
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Moon {
+    /// Kebab-case key, e.g. `waxing-gibbous`.
+    pub phase: Option<String>,
+    /// 0..=100.
+    pub illumination: Option<f64>,
+}
+
+// ---- token-burn ----
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RateLimits {
+    #[serde(default)]
+    pub sources: Vec<RateSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RateSource {
+    pub source: String,
+    #[serde(default)]
+    pub windows: Vec<RateWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RateWindow {
+    #[serde(rename = "windowKey")]
+    pub window_key: String,
+    pub label: Option<String>,
+    #[serde(rename = "usedPercent")]
+    pub used_percent: Option<f64>,
+    #[serde(rename = "resetsAt")]
+    pub resets_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Daily {
+    #[serde(rename = "totalTokens")]
+    pub total_tokens: Option<u64>,
+    #[serde(rename = "costUsd")]
+    pub cost_usd: Option<f64>,
+    pub calls: Option<u64>,
+}
+
+/// `/api/daily` shape is not pinned: accept a top-level object, or the first element of a top-level array.
+pub fn parse_daily(body: &str) -> Result<Daily, serde_json::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Shape {
+        One(Daily),
+        Many(Vec<Daily>),
+    }
+    match serde_json::from_str::<Shape>(body) {
+        Ok(Shape::One(d)) => Ok(d),
+        Ok(Shape::Many(v)) => v
+            .into_iter()
+            .next()
+            .ok_or_else(|| serde::de::Error::custom("empty /api/daily array")),
+        Err(_) => serde_json::from_str::<Daily>(body), // surface the object-shaped error
+    }
+}
+
+// ---- Command Center /api/status ----
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Status {
+    #[serde(default)]
+    pub hosts: Vec<Host>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Host {
+    #[serde(rename = "hostId")]
+    pub host_id: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub services: Vec<serde_json::Value>,
+}
+
+// ---- reading feed (WP-4 exporter contract) ----
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ReadingIndex {
+    #[serde(default)]
+    pub items: Vec<ReadingEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ReadingEntry {
+    pub id: String,
+    pub title: String,
+    pub publication: Option<String>,
+    pub minutes: Option<u32>,
+    #[serde(rename = "fetchedAt")]
+    pub fetched_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ReadingItem {
+    pub id: String,
+    pub title: String,
+    pub publication: Option<String>,
+    #[serde(default)]
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Block {
+    pub kind: BlockKind,
+    #[serde(default)]
+    pub text: String,
+    pub level: Option<u8>,
+}
+
+/// Unknown kinds land in `Other`; consumers skip them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum BlockKind {
+    #[serde(rename = "heading")]
+    Heading,
+    #[serde(rename = "paragraph")]
+    Paragraph,
+    #[serde(rename = "listItem")]
+    ListItem,
+    #[serde(rename = "quote")]
+    Quote,
+    #[serde(other)]
+    Other,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fx(name: &str) -> String {
+        let p = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn forecast_parses_with_unknown_fields() {
+        let f: Forecast = serde_json::from_str(&fx("forecast.json")).unwrap();
+        assert_eq!(f.location.unwrap().name.as_deref(), Some("Testville"));
+        assert!(!f.stale);
+        assert_eq!(f.now.unwrap().temp, Some(12.5));
+        assert_eq!(f.days.len(), 2);
+        assert_eq!(f.days[0].precip_chance, Some(40.0));
+        assert_eq!(f.days[1].sunrise, None);
+        assert_eq!(f.hours[0].time, "2026-11-12T14:00");
+        let m = f.moon.unwrap();
+        assert_eq!(m.phase.as_deref(), Some("waxing-gibbous"));
+        assert_eq!(m.illumination, Some(73.0));
+    }
+
+    #[test]
+    fn forecast_minimal() {
+        let f: Forecast = serde_json::from_str("{}").unwrap();
+        assert!(f.now.is_none() && f.days.is_empty());
+    }
+
+    #[test]
+    fn rate_limits_parse() {
+        let r: RateLimits = serde_json::from_str(&fx("rate-limits.json")).unwrap();
+        assert_eq!(r.sources.len(), 2);
+        let w = &r.sources[0].windows[0];
+        assert_eq!(w.window_key, "5h");
+        assert_eq!(w.used_percent, Some(41.5));
+        assert!(r.sources[1].windows[0].resets_at.is_none());
+    }
+
+    #[test]
+    fn daily_accepts_object_or_array() {
+        let a = parse_daily(&fx("daily-object.json")).unwrap();
+        assert_eq!(a.total_tokens, Some(1234567));
+        assert_eq!(a.cost_usd, Some(8.25));
+        assert_eq!(a.calls, Some(42));
+        let b = parse_daily(r#"[{"totalTokens":5,"costUsd":0.5,"calls":1,"day":"x"}]"#).unwrap();
+        assert_eq!(b.total_tokens, Some(5));
+        assert!(parse_daily("[]").is_err());
+        assert!(parse_daily("\"nope\"").is_err());
+    }
+
+    #[test]
+    fn status_parses() {
+        let s: Status = serde_json::from_str(&fx("status.json")).unwrap();
+        assert_eq!(s.hosts.len(), 2);
+        assert_eq!(s.hosts[0].host_id, "alpha");
+        assert!(s.hosts[0].ok && !s.hosts[1].ok);
+        assert_eq!(s.hosts[0].services.len(), 2);
+    }
+
+    #[test]
+    fn reading_index_and_item_parse() {
+        let i: ReadingIndex = serde_json::from_str(&fx("reading-index.json")).unwrap();
+        assert_eq!(i.items.len(), 2);
+        assert_eq!(i.items[0].minutes, Some(7));
+        assert_eq!(i.items[1].publication, None);
+        let it: ReadingItem = serde_json::from_str(&fx("reading-item.json")).unwrap();
+        let kinds: Vec<_> = it.blocks.iter().map(|b| b.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                BlockKind::Heading,
+                BlockKind::Paragraph,
+                BlockKind::ListItem,
+                BlockKind::Quote,
+                BlockKind::Other
+            ]
+        );
+        assert_eq!(it.blocks[0].level, Some(2));
+        assert_eq!(it.blocks[4].text, "");
+    }
+}
