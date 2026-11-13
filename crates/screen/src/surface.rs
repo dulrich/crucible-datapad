@@ -117,6 +117,31 @@ impl Surface {
         Ok(())
     }
 
+    /// Blend a tightly packed `w` x `h` coverage map (0..=255) of gray `gray` over the surface at
+    /// (`dst_x`, `dst_y`), clipped. A `cov` shorter than `w * h` is ignored (returns without drawing).
+    pub fn blend_coverage(&mut self, cov: &[u8], w: u32, h: u32, dst_x: i32, dst_y: i32, gray: u8) {
+        if cov.len() < w as usize * h as usize {
+            return;
+        }
+        let Some((x, y, cw, ch)) = Rect::new(dst_x, dst_y, w, h).clip(self.width, self.height)
+        else {
+            return;
+        };
+        let sx = (x as i64 - dst_x as i64) as usize;
+        let sy = (y as i64 - dst_y as i64) as usize;
+        let stride = self.stride as usize;
+        for r in 0..ch {
+            let s = (sy + r) * w as usize + sx;
+            let d = (y + r) * stride + x;
+            for (px, &a) in self.data[d..d + cw].iter_mut().zip(&cov[s..s + cw]) {
+                if a != 0 {
+                    let a = a as u32;
+                    *px = ((*px as u32 * (255 - a) + gray as u32 * a + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+
     /// Binary PGM (P5, maxval 255), rows without stride padding.
     pub fn to_pgm_bytes(&self) -> Vec<u8> {
         let mut out = format!("P5\n{} {}\n255\n", self.width, self.height).into_bytes();
@@ -136,6 +161,44 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn blend(bg: u8, a: u8, g: u8) -> u8 {
+        ((bg as u32 * (255 - a as u32) + g as u32 * a as u32 + 127) / 255) as u8
+    }
+
+    #[test]
+    fn blend_full_partial_and_zero_coverage() {
+        let mut s = Surface::new(3, 1, 200);
+        s.blend_coverage(&[255, 100, 0], 3, 1, 0, 0, 10);
+        assert_eq!(s.pixel(0, 0), Some(blend(200, 255, 10)));
+        assert_eq!(s.pixel(0, 0), Some(10));
+        assert_eq!(s.pixel(1, 0), Some(blend(200, 100, 10)));
+        assert_eq!(s.pixel(2, 0), Some(200));
+    }
+
+    #[test]
+    fn blend_clips_all_edges() {
+        let cov = [255u8; 9];
+        for (dx, dy) in [(-2, 0), (4, 0), (0, -2), (0, 4), (-1, -1), (3, 3)] {
+            let mut s = Surface::new(5, 5, 255);
+            s.blend_coverage(&cov, 3, 3, dx, dy, 0);
+            for y in 0..5i32 {
+                for x in 0..5i32 {
+                    let inside = x >= dx && x < dx + 3 && y >= dy && y < dy + 3;
+                    let want = if inside { 0 } else { 255 };
+                    assert_eq!(s.pixel(x as u32, y as u32), Some(want), "{dx},{dy} {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blend_short_source_is_ignored() {
+        let mut s = Surface::new(4, 4, 255);
+        let before = s.clone();
+        s.blend_coverage(&[255; 3], 2, 2, 0, 0, 0);
+        assert_eq!(s, before);
+    }
 
     #[test]
     fn fill_clips_partial_outside_and_empty() {

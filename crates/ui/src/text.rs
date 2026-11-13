@@ -1,20 +1,26 @@
 //! fontdue text: measure, draw (left/right aligned at a baseline), word-wrap, ellipsize.
 //! Coverage is blended onto the 8-bit `screen::Surface` (white=255, black=0).
 
-use fontdue::{Font, FontSettings};
-use screen::{Rect, Surface};
+use fontdue::{Font, FontSettings, Metrics};
+use screen::Surface;
+use std::cell::RefCell;
+use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Weight {
     Regular,
     Medium,
     Bold,
 }
 
+type GlyphCache = RefCell<HashMap<(Weight, u32, char), (Metrics, Vec<u8>)>>;
+
 pub struct Fonts {
     regular: Font,
     medium: Font,
     bold: Font,
+    /// Rasterized glyphs keyed by (weight, px bits, char). Single-threaded session use only.
+    cache: GlyphCache,
 }
 
 fn load(bytes: &'static [u8]) -> Font {
@@ -28,6 +34,7 @@ impl Fonts {
             regular: load(include_bytes!("../fonts/Inter-Regular.otf")),
             medium: load(include_bytes!("../fonts/Inter-Medium.otf")),
             bold: load(include_bytes!("../fonts/Inter-Bold.otf")),
+            cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -42,8 +49,12 @@ impl Fonts {
     /// Advance width of `s` in whole pixels.
     pub fn measure(&self, w: Weight, s: &str, px: f32) -> i32 {
         let f = self.font(w);
+        let cache = self.cache.borrow();
         s.chars()
-            .map(|c| f.metrics(c, px).advance_width)
+            .map(|c| match cache.get(&(w, px.to_bits(), c)) {
+                Some((m, _)) => m.advance_width,
+                None => f.metrics(c, px).advance_width,
+            })
             .sum::<f32>()
             .round() as i32
     }
@@ -63,27 +74,15 @@ impl Fonts {
         let f = self.font(w);
         let mut pen = x as f32;
         for ch in s.chars() {
-            let (m, bmp) = f.rasterize(ch, px);
+            let key = (w, px.to_bits(), ch);
+            let mut cache = self.cache.borrow_mut();
+            let (m, bmp) = cache.entry(key).or_insert_with(|| f.rasterize(ch, px));
             let ox = pen.round() as i32 + m.xmin;
             let oy = baseline - m.height as i32 - m.ymin;
-            for row in 0..m.height {
-                for col in 0..m.width {
-                    let a = bmp[row * m.width + col] as u32;
-                    if a == 0 {
-                        continue;
-                    }
-                    let (xx, yy) = (ox + col as i32, oy + row as i32);
-                    if xx < 0 || yy < 0 {
-                        continue;
-                    }
-                    let Some(bg) = surf.pixel(xx as u32, yy as u32) else {
-                        continue;
-                    };
-                    let v = (bg as u32 * (255 - a) + gray as u32 * a + 127) / 255;
-                    surf.fill_rect(Rect::new(xx, yy, 1, 1), v as u8);
-                }
-            }
-            pen += m.advance_width;
+            surf.blend_coverage(bmp, m.width as u32, m.height as u32, ox, oy, gray);
+            let adv = m.advance_width;
+            drop(cache);
+            pen += adv;
         }
         pen.round() as i32 - x
     }
@@ -196,6 +195,35 @@ mod tests {
         let mut s2 = Surface::new(400, 80, 255);
         let drawn = f.draw(&mut s2, Weight::Bold, "88", 40.0, right - w, 60, 0);
         assert!((right - w + drawn - right).abs() <= 1);
+    }
+
+    #[test]
+    fn outside_subset_char_draws_and_measures() {
+        let f = Fonts::embedded();
+        let mut s = Surface::new(200, 60, 255);
+        let d = f.draw(&mut s, Weight::Regular, "a中\u{1F600}b", 30.0, 5, 40, 0);
+        assert_eq!(d, f.measure(Weight::Regular, "a中\u{1F600}b", 30.0));
+    }
+
+    #[test]
+    fn cold_and_warm_cache_draw_identically() {
+        let f = Fonts::embedded();
+        let mut a = Surface::new(300, 60, 255);
+        let mut b = Surface::new(300, 60, 255);
+        f.draw(&mut a, Weight::Medium, "Hello, World 123", 28.0, 3, 40, 20);
+        f.draw(&mut b, Weight::Medium, "Hello, World 123", 28.0, 3, 40, 20);
+        assert_eq!(a.to_pgm_bytes(), b.to_pgm_bytes());
+    }
+
+    #[test]
+    fn measure_equals_drawn_width() {
+        let f = Fonts::embedded();
+        let t = "Mixed Case: 42 items – ok";
+        let m_cold = f.measure(Weight::Bold, t, 26.5);
+        let mut s = Surface::new(500, 60, 255);
+        let d = f.draw(&mut s, Weight::Bold, t, 26.5, 0, 40, 0);
+        assert_eq!(m_cold, d);
+        assert_eq!(f.measure(Weight::Bold, t, 26.5), d);
     }
 
     #[test]
