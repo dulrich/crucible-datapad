@@ -4,6 +4,7 @@ use std::path::Path;
 
 use screen::{Orientation, Waveform};
 use serde::Deserialize;
+use ui::UnsupportedGlyphs;
 
 pub const DEFAULT_PATH: &str = "/mnt/us/datapad/config.json";
 
@@ -36,6 +37,9 @@ pub struct Config {
     /// `flIntensity` of the Moon / Contrast / Sun segments, clamped to `0..=flMaxIntensity` at start.
     pub light_levels: [u8; 3],
     pub waveforms: Waveforms,
+    /// `"strip"` (default) or `"keep"` (case-insensitive): characters the font cannot draw are
+    /// removed from drawn text, or left to render as the missing-glyph box. See [`Config::unsupported_glyphs_policy`].
+    pub unsupported_glyphs: String,
     /// Index items prefetched after each refresh (clamped `0..=50`).
     pub prefetch_top: usize,
     /// Seconds a network window stays open waiting for more jobs (clamped `0..=120`).
@@ -56,6 +60,7 @@ impl Default for Config {
             tz: None,
             light_levels: [0, 4, 8],
             waveforms: Waveforms::default(),
+            unsupported_glyphs: "strip".into(),
             prefetch_top: 10,
             net_linger_secs: 20,
         }
@@ -84,6 +89,18 @@ impl Config {
             Ok(t) => Config::parse(&t),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
             Err(e) => (Config::default(), Some(format!("read {path}: {e}"))),
+        }
+    }
+
+    /// Resolved `unsupported_glyphs`; an unknown value falls back to `Strip` with a message to log.
+    pub fn unsupported_glyphs_policy(&self) -> (UnsupportedGlyphs, Option<String>) {
+        match self.unsupported_glyphs.trim().to_ascii_lowercase().as_str() {
+            "strip" => (UnsupportedGlyphs::Strip, None),
+            "keep" => (UnsupportedGlyphs::Keep, None),
+            v => (
+                UnsupportedGlyphs::Strip,
+                Some(format!("unsupported_glyphs: unknown {v:?}, using strip")),
+            ),
         }
     }
 
@@ -261,6 +278,23 @@ mod tests {
         assert_eq!(c.refresh_secs, 1800);
         assert_eq!(c.full_refresh_every, 10);
         assert_eq!(c.reading_base(), None);
+    }
+
+    #[test]
+    fn unsupported_glyphs_parses() {
+        let pol = |t: &str| Config::parse(t).0.unsupported_glyphs_policy();
+        assert_eq!(pol("{}"), (UnsupportedGlyphs::Strip, None));
+        assert_eq!(
+            pol(r#"{"unsupported_glyphs":"keep"}"#),
+            (UnsupportedGlyphs::Keep, None)
+        );
+        assert_eq!(
+            pol(r#"{"unsupported_glyphs":"KEEP"}"#),
+            (UnsupportedGlyphs::Keep, None)
+        );
+        let (p, m) = pol(r#"{"unsupported_glyphs":"maybe"}"#);
+        assert_eq!(p, UnsupportedGlyphs::Strip);
+        assert!(m.unwrap().contains("maybe"));
     }
 
     #[test]

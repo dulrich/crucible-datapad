@@ -14,6 +14,7 @@
   "light_levels": [0, 4, 8],
   "prefetch_top": 10,
   "net_linger_secs": 20,
+  "unsupported_glyphs": "strip",
   "waveforms": {
     "nav": "GC16",
     "page_turn": "GL16",

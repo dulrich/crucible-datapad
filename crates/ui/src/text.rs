@@ -3,6 +3,7 @@
 
 use fontdue::{Font, FontSettings, Metrics};
 use screen::Surface;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -13,6 +14,16 @@ pub enum Weight {
     Bold,
 }
 
+/// What to do with a character the face has no glyph for (it would draw as the missing-glyph box).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UnsupportedGlyphs {
+    /// Remove it before measuring, drawing, wrapping and ellipsizing (whitespace is never removed).
+    #[default]
+    Strip,
+    /// Pass it through to the face unchanged.
+    Keep,
+}
+
 type GlyphCache = RefCell<HashMap<(Weight, u32, char), (Metrics, Vec<u8>)>>;
 
 pub struct Fonts {
@@ -21,6 +32,7 @@ pub struct Fonts {
     bold: Font,
     /// Rasterized glyphs keyed by (weight, px bits, char). Single-threaded session use only.
     cache: GlyphCache,
+    unsupported: UnsupportedGlyphs,
 }
 
 fn load(bytes: &'static [u8]) -> Font {
@@ -35,7 +47,37 @@ impl Fonts {
             medium: load(include_bytes!("../fonts/Inter-Medium.otf")),
             bold: load(include_bytes!("../fonts/Inter-Bold.otf")),
             cache: RefCell::new(HashMap::new()),
+            unsupported: UnsupportedGlyphs::Strip,
         }
+    }
+
+    /// Set the unsupported-glyph policy (default `Strip`).
+    pub fn with_unsupported(mut self, u: UnsupportedGlyphs) -> Fonts {
+        self.unsupported = u;
+        self
+    }
+
+    fn supported(&self, w: Weight, c: char) -> bool {
+        c.is_whitespace()
+            || self.unsupported == UnsupportedGlyphs::Keep
+            || self.font(w).lookup_glyph_index(c) != 0
+    }
+
+    /// `s` without unsupported characters. Unchanged (borrowed) when nothing is removed; otherwise
+    /// the space runs a removal exposes are collapsed to one and the edges trimmed.
+    fn clean<'a>(&self, w: Weight, s: &'a str) -> Cow<'a, str> {
+        if s.chars().all(|c| self.supported(w, c)) {
+            return Cow::Borrowed(s);
+        }
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars().filter(|&c| self.supported(w, c)) {
+            if c == ' ' && (out.is_empty() || out.ends_with(' ')) {
+                continue;
+            }
+            out.push(c);
+        }
+        out.truncate(out.trim_end_matches(' ').len());
+        Cow::Owned(out)
     }
 
     fn font(&self, w: Weight) -> &Font {
@@ -49,6 +91,7 @@ impl Fonts {
     /// Advance width of `s` in whole pixels.
     pub fn measure(&self, w: Weight, s: &str, px: f32) -> i32 {
         let f = self.font(w);
+        let s = self.clean(w, s);
         let cache = self.cache.borrow();
         s.chars()
             .map(|c| match cache.get(&(w, px.to_bits(), c)) {
@@ -72,6 +115,7 @@ impl Fonts {
         gray: u8,
     ) -> i32 {
         let f = self.font(w);
+        let s = self.clean(w, s);
         let mut pen = x as f32;
         for ch in s.chars() {
             let key = (w, px.to_bits(), ch);
@@ -108,6 +152,10 @@ impl Fonts {
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
         for word in text.split_whitespace() {
+            let word = &*self.clean(w, word);
+            if word.is_empty() {
+                continue;
+            }
             let candidate = if cur.is_empty() {
                 word.to_string()
             } else {
@@ -157,7 +205,7 @@ impl Fonts {
                     if !word.is_empty() {
                         words.push(std::mem::take(&mut word));
                     }
-                } else {
+                } else if self.supported(*w, ch) {
                     word.push((ch, *w));
                 }
             }
@@ -215,6 +263,7 @@ impl Fonts {
 
     /// `s` unchanged if it fits in `max_w`, else truncated with a trailing ellipsis that fits.
     pub fn ellipsize(&self, w: Weight, s: &str, px: f32, max_w: i32) -> String {
+        let s = &*self.clean(w, s);
         if self.measure(w, s, px) <= max_w {
             return s.to_string();
         }
@@ -295,6 +344,75 @@ mod tests {
         assert!(bold_lines >= 2, "{lines:?}");
         let all: String = lines.iter().flatten().map(|(t, _)| t.as_str()).collect();
         assert!(all.contains("across") && all.ends_with("tail"));
+    }
+
+    fn px_of(f: &Fonts, s: &str) -> (i32, Vec<u8>) {
+        let mut surf = Surface::new(400, 60, 255);
+        let d = f.draw(&mut surf, Weight::Regular, s, 30.0, 5, 40, 0);
+        (d, surf.to_pgm_bytes())
+    }
+
+    #[test]
+    fn strip_removes_emoji_with_clean_spacing() {
+        let f = Fonts::embedded();
+        assert_eq!(px_of(&f, "Launch \u{1F389} day"), px_of(&f, "Launch day"));
+        assert_eq!(px_of(&f, "Launch \u{1F389}"), px_of(&f, "Launch"));
+        assert_eq!(px_of(&f, "\u{1F389} Launch"), px_of(&f, "Launch"));
+        assert_eq!(f.measure(Weight::Regular, "\u{4E2D}\u{6587}", 30.0), 0);
+        assert_eq!(
+            f.ellipsize(Weight::Regular, "a \u{1F389} b", 30.0, 400),
+            "a b"
+        );
+        assert_eq!(f.wrap(Weight::Regular, "a \u{1F389} b", 30.0, 400), ["a b"]);
+    }
+
+    #[test]
+    fn keep_preserves_emoji_behaviour() {
+        let f = Fonts::embedded().with_unsupported(UnsupportedGlyphs::Keep);
+        let strip = Fonts::embedded();
+        assert_ne!(
+            px_of(&f, "Launch \u{1F389} day"),
+            px_of(&strip, "Launch day")
+        );
+        let font = f.font(Weight::Regular);
+        let sum: f32 = "a\u{1F600}b"
+            .chars()
+            .map(|c| font.metrics(c, 30.0).advance_width)
+            .sum();
+        assert_eq!(
+            f.measure(Weight::Regular, "a\u{1F600}b", 30.0),
+            sum.round() as i32
+        );
+    }
+
+    #[test]
+    fn wrap_runs_strip_across_styled_runs() {
+        let f = Fonts::embedded();
+        let lines = f.wrap_runs(
+            &[
+                ("alpha ", Weight::Regular),
+                ("\u{1F389}", Weight::Bold),
+                (" beta", Weight::Regular),
+            ],
+            30.0,
+            600,
+        );
+        assert_eq!(
+            lines,
+            vec![vec![("alpha beta".to_string(), Weight::Regular)]]
+        );
+        let lines = f.wrap_runs(
+            &[("x ", Weight::Regular), ("bo\u{1F389}ld", Weight::Bold)],
+            30.0,
+            600,
+        );
+        assert_eq!(
+            lines,
+            vec![vec![
+                ("x ".to_string(), Weight::Regular),
+                ("bold".to_string(), Weight::Bold)
+            ]]
+        );
     }
 
     #[test]

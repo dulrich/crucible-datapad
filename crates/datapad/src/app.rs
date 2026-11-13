@@ -906,6 +906,11 @@ pub fn run() -> i32 {
         logf!("config: {e}");
     }
     logf!("waveforms: {wf:?}");
+    let (glyphs, gerr) = cfg.unsupported_glyphs_policy();
+    if let Some(e) = gerr {
+        logf!("config: {e}");
+    }
+    logf!("unsupported_glyphs: {glyphs:?}");
 
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -1083,7 +1088,7 @@ fn session(cfg: Config, mut disp: Display, wf: Wf, state: State, light_ok: bool)
     );
     let mut s = Session {
         cache: Cache::new(feeds::cache::DEFAULT_DIR),
-        fonts: Fonts::embedded(),
+        fonts: Fonts::embedded().with_unsupported(cfg.unsupported_glyphs_policy().0),
         cfg,
         view: View::Dashboard,
         images: HashMap::new(),

@@ -18,7 +18,7 @@ pub use feeds::models::{
     Daily, Forecast, Host, RateLimits, ReadingEntry, ReadingIndex, ReadingItem, Status,
 };
 pub use reader::{parse_pgm, reading_index, reading_item, reading_item_with, Gray};
-pub use text::{Fonts, Weight};
+pub use text::{Fonts, UnsupportedGlyphs, Weight};
 
 pub const WIDTH: u32 = 1072;
 pub const HEIGHT: u32 = 1448;
