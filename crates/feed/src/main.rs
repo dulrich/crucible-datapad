@@ -3,7 +3,8 @@
 use datapad_feed::bundle::NoteCache;
 use datapad_feed::cli::{decide, Action, Env, ServeOpts, USAGE};
 use datapad_feed::cv::{watch_forever, Changes};
-use datapad_feed::{auth, fetch_bundle, http, now_secs, probe_views};
+use datapad_feed::{auth, fetch_bundle, http, probe_views};
+use feeds::cache::now_secs;
 use std::net::TcpListener;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};

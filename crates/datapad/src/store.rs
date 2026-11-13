@@ -2,8 +2,6 @@
 //! and [`DeviceNet`] (the device side of [`Net`], run on the network worker).
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -241,12 +239,7 @@ fn fetch_image(url: &str, bearer: Option<&str>, path: &Path) -> bool {
             }
             let dir = path.parent().ok_or("no parent")?;
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            let tmp = path.with_extension("pgm.tmp");
-            let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
-            f.write_all(&resp.body)
-                .and_then(|()| f.sync_all())
-                .map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+            feeds::cache::write_atomic(path, &resp.body).map_err(|e| e.to_string())
         });
     let ok = r.is_ok();
     match r {

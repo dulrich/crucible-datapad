@@ -4,18 +4,13 @@ use ::evdev::RawEvent;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
+
+use feeds::cache::now_secs;
 
 pub struct Log {
     file: Option<File>,
     start: Instant,
-}
-
-pub fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// `"<elapsed ms, right-aligned> ms <msg>"`: monotonic time since the run started.
@@ -34,7 +29,7 @@ impl Log {
     /// Create `<dir>/<name>-<unix secs>.log`.
     pub fn create(dir: &str, name: &str) -> std::io::Result<Log> {
         std::fs::create_dir_all(dir)?;
-        let path = Path::new(dir).join(format!("{name}-{}.log", unix_secs()));
+        let path = Path::new(dir).join(format!("{name}-{}.log", now_secs()));
         let file = File::create(&path)?;
         let mut log = Log {
             file: Some(file),
@@ -43,7 +38,7 @@ impl Log {
         log.line(&format!(
             "log {} (wall unix {})",
             path.display(),
-            unix_secs()
+            now_secs()
         ));
         Ok(log)
     }

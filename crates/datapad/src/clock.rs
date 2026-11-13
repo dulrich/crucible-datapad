@@ -98,20 +98,6 @@ const DAYS: [&str; 7] = [
     "Friday",
     "Saturday",
 ];
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
 
 /// "14:05"
 pub fn hhmm(l: &Local) -> String {
@@ -124,7 +110,7 @@ pub fn long_date(l: &Local) -> String {
         "{} {} {}",
         DAYS[l.weekday as usize % 7],
         l.day,
-        MONTHS[(l.month as usize + 11) % 12]
+        ui::MONTHS[(l.month as usize + 11) % 12]
     )
 }
 

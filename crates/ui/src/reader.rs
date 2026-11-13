@@ -271,9 +271,6 @@ pub fn reading_index(
 
 /// `YYYY-MM-DD` as `Nov 11` (English 3-letter month, no leading zero, no year); `None` if malformed.
 pub(crate) fn short_date(d: &str) -> Option<String> {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let b = d.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
@@ -294,7 +291,7 @@ pub(crate) fn short_date(d: &str) -> Option<String> {
     };
     (1..=max)
         .contains(&day)
-        .then(|| format!("{} {day}", MONTHS[m as usize - 1]))
+        .then(|| format!("{} {day}", &crate::MONTHS[m as usize - 1][..3]))
 }
 
 /// Index row meta line: `publication · N min · Nov 11`, each part only when present.

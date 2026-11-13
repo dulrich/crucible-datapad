@@ -230,10 +230,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         Arc::clone(&outbox),
         linger,
         move |d| {
-            let _ = tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .send((Instant::now(), In::Net(d)));
+            let _ = net::lock(&tx).send((Instant::now(), In::Net(d)));
         },
     );
     let t0 = Instant::now();

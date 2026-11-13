@@ -2,8 +2,9 @@
 
 use crate::evdev::{self, Nodes};
 use crate::font::{draw_text, DEFAULT_SCALE};
-use crate::log::{fmt_event, unix_secs, Log};
+use crate::log::{fmt_event, Log};
 use ::evdev::{EV_ABS, EV_KEY};
+use feeds::cache::now_secs;
 use screen::{Rect, Screen, Surface, UpdateMode, Waveform, BLACK, WHITE};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -296,7 +297,7 @@ pub fn suspend_gap(prev: (u64, f64), now: (u64, f64)) -> f64 {
 pub fn sample(log: &mut Log, minutes: u64) {
     let mut prev: Option<(u64, f64)> = None;
     for i in 0..=minutes {
-        let wall = unix_secs();
+        let wall = now_secs();
         let up = std::fs::read_to_string("/proc/uptime")
             .ok()
             .and_then(|s| parse_uptime(&s));

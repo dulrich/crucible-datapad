@@ -329,7 +329,8 @@ impl State {
 
     /// Atomic save (tmp + fsync + rename).
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        crate::sysops::write_atomic(path, self.to_json().as_bytes())
+        feeds::cache::write_atomic(path, self.to_json().as_bytes())
+            .map_err(|e| format!("write {}: {e}", path.display()))
     }
 }
 

@@ -64,6 +64,29 @@ pub fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Write `bytes` to `path` atomically: tmp sibling, fsync, rename, best-effort parent-directory fsync.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    let tmp = path.with_file_name(name);
+    let mut f = File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
 /// Longest cache key (`[0-9A-Za-z_-]`, non-empty) accepted by [`Cache`].
 pub const MAX_KEY_LEN: usize = 64;
 
@@ -103,15 +126,7 @@ impl Cache {
             serde_json::from_str(raw_body).map_err(|e| CacheError::Corrupt(e.to_string()))?;
         let env = serde_json::json!({ "fetchedAt": fetched_at, "body": body });
         fs::create_dir_all(&self.dir)?;
-        let tmp = self.dir.join(format!("{key}.json.tmp"));
-        let mut f = File::create(&tmp)?;
-        f.write_all(env.to_string().as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, &real)?;
-        if let Ok(d) = File::open(&self.dir) {
-            let _ = d.sync_all();
-        }
+        write_atomic(&real, env.to_string().as_bytes())?;
         Ok(())
     }
 
@@ -124,16 +139,6 @@ impl Cache {
         &self,
         key: &str,
         now: u64,
-    ) -> Result<Option<Cached<T>>, CacheError> {
-        self.read_with(key, now, |b| serde_json::from_value(b))
-    }
-
-    /// Like `read_at` but with a custom body parser (e.g. `parse_daily` input is raw text).
-    pub fn read_with<T>(
-        &self,
-        key: &str,
-        now: u64,
-        parse: impl FnOnce(Value) -> Result<T, serde_json::Error>,
     ) -> Result<Option<Cached<T>>, CacheError> {
         let p = self.path(key)?;
         let text = match fs::read_to_string(&p) {
@@ -151,7 +156,7 @@ impl Cache {
             .get_mut("body")
             .map(Value::take)
             .ok_or_else(|| CacheError::Corrupt("missing body".into()))?;
-        let value = parse(body).map_err(|e| CacheError::Corrupt(e.to_string()))?;
+        let value = serde_json::from_value(body).map_err(|e| CacheError::Corrupt(e.to_string()))?;
         Ok(Some(Cached {
             value,
             fetched_at,

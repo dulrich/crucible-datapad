@@ -11,13 +11,6 @@ pub mod timeutil;
 use bundle::{Candidate, Source};
 use std::path::{Path, PathBuf};
 
-/// Current time as epoch seconds.
-pub fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// Aggregate counts for one source run (never titles or paths).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SourceStat {

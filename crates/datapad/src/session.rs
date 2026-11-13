@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use feeds::cache::{now_secs, Cache};
-use feeds::models::{item_key, parse_daily};
+use feeds::models::item_key;
 use screen::{Orientation, Rect};
 use ui::{
     CardId, Daily, DashboardInput, DeviceStatus, Feed, Fonts, Forecast, Frame, ItemLayout,
@@ -157,8 +157,7 @@ impl Session {
 
     fn daily_feed(&self, now: u64) -> Feed<Daily> {
         classify(
-            self.cache
-                .read_with(K_DAILY, now, |v| parse_daily(&v.to_string())),
+            self.cache.read_at::<Daily>(K_DAILY, now),
             self.cfg.stale_after(),
         )
     }
@@ -188,10 +187,7 @@ impl Session {
     }
 
     pub fn read_set(&self) -> HashSet<String> {
-        self.outbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .read_set()
+        net::lock(&self.outbox).read_set()
     }
 
     /// Page count of the frame on screen (1 before the first render).
@@ -231,11 +227,7 @@ impl Session {
                     };
                     self.layout = Some(ItemLayout::new(&self.fonts, item, self.orientation, &look));
                 }
-                let marked = self
-                    .outbox
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .marked(&item.id);
+                let marked = net::lock(&self.outbox).marked(&item.id);
                 match &self.layout {
                     Some(l) => l.page_frame(&self.fonts, *page, marked),
                     None => unreachable!("layout built above"),
@@ -275,10 +267,7 @@ impl Session {
             evict_images(self.cache.dir(), &ids);
             if r.is_ok() {
                 let listed: HashSet<String> = ids.iter().cloned().collect();
-                self.outbox
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .prune_confirmed(&listed);
+                net::lock(&self.outbox).prune_confirmed(&listed);
             }
         }
         self.last_refresh = Some(clock::hhmm(&clock::local(now_secs())));
@@ -446,7 +435,7 @@ impl Session {
             }
             Some(Target::MarkRead) => {
                 if let View::Item { item, .. } = &self.view {
-                    let mut o = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut o = net::lock(&self.outbox);
                     let m = o.toggle(&item.id);
                     if let Err(e) = o.save() {
                         logf!("outbox save: {e}");

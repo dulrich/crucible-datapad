@@ -24,7 +24,8 @@ use feeds::wifi::{with_wifi, RealLipc, WifiOpts};
 
 use crate::logf;
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+/// Poison-tolerant lock: a panicked holder never wedges the session.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -209,7 +210,8 @@ impl Outbox {
             .map(|(k, e)| (k.as_str(), e.value))
             .collect();
         let body = serde_json::to_string(&m).map_err(|e| e.to_string())? + "\n";
-        crate::sysops::write_atomic(&self.path, body.as_bytes())
+        feeds::cache::write_atomic(&self.path, body.as_bytes())
+            .map_err(|e| format!("write {}: {e}", self.path.display()))
     }
 
     /// The device's view of the mark: the queued value, else the confirmed state.
@@ -517,7 +519,10 @@ fn worker_loop<N: Net, W: Wifi>(
         {
             let mut g = lock(&sh.inner);
             while g.queue.is_empty() && !stop.load(Ordering::SeqCst) {
-                g = sh.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                g = sh
+                    .cv
+                    .wait(g)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             if stop.load(Ordering::SeqCst) {
                 return;

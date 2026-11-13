@@ -1,7 +1,7 @@
 //! Takeover and restore of the stock UI (measured coexist recipe), behind [`SystemOps`] for host tests.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -225,17 +225,6 @@ fn copy(from: &str, to: &str) -> Result<(), String> {
 /// Pre-session `flIntensity` snapshot, shared with the watchdog through the file only.
 pub const LIGHT_FILE: &str = "/tmp/datapad.light";
 
-/// Atomic write: `<path>.tmp` + fsync + rename.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp);
-    let r = File::create(&tmp)
-        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    r.map_err(|e| format!("write {}: {e}", path.display()))
-}
-
 pub fn read_light_file(path: &Path) -> Option<u8> {
     parse_level(&std::fs::read_to_string(path).ok()?)
 }
@@ -316,7 +305,9 @@ impl SystemOps for RealOps {
     }
 
     fn light_snapshot_write(&mut self, level: u8) -> Result<(), String> {
-        write_atomic(Path::new(LIGHT_FILE), format!("{level}\n").as_bytes())
+        let p = Path::new(LIGHT_FILE);
+        feeds::cache::write_atomic(p, format!("{level}\n").as_bytes())
+            .map_err(|e| format!("write {}: {e}", p.display()))
     }
 
     fn light_snapshot_read(&mut self) -> Option<u8> {
@@ -604,7 +595,7 @@ pub(crate) mod tests {
         let p = d.join("datapad.light");
         assert_eq!(read_light_file(&p), None);
         assert_eq!(remove_light_file(&p), Ok(()), "absent is fine");
-        write_atomic(&p, b"9\n").unwrap();
+        feeds::cache::write_atomic(&p, b"9\n").unwrap();
         assert_eq!(read_light_file(&p), Some(9));
         std::fs::write(&p, b"99").unwrap();
         assert_eq!(read_light_file(&p), None, "out of range is no snapshot");

@@ -146,3 +146,19 @@ pub(crate) fn frame_rect(s: &mut Surface, r: Rect, t: u32, gray: u8) {
     s.fill_rect(Rect::new(x, y, t, h), gray);
     s.fill_rect(Rect::new(x + w as i32 - t as i32, y, t, h), gray);
 }
+
+/// English month names, January first (the short form is the first three letters).
+pub const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
