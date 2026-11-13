@@ -2,7 +2,7 @@
 
 use crate::text::{Fonts, Weight};
 use crate::{frame_rect, size, Feed, Frame, Orientation, Target};
-use feeds::models::{BlockKind, ReadingIndex, ReadingItem};
+use feeds::models::{Block, BlockKind, ReadingIndex, ReadingItem};
 use screen::{Rect, Surface};
 
 const M: i32 = 40;
@@ -176,6 +176,61 @@ pub fn reading_index(
     )
 }
 
+/// A borrowed 8-bit gray bitmap (tightly packed rows) the caller supplies for an image block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gray<'a> {
+    pub w: u32,
+    pub h: u32,
+    pub data: &'a [u8],
+}
+
+/// Decode a binary PGM (`P5`, maxval 255, one whitespace byte before the pixels): `(w, h, pixels)`.
+/// Anything else (other magic, 16-bit maxval, zero size, a short body) is `None`.
+pub fn parse_pgm(b: &[u8]) -> Option<(u32, u32, &[u8])> {
+    fn ws(c: u8) -> bool {
+        matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+    }
+    fn num(b: &[u8], i: &mut usize) -> Option<u32> {
+        while *i < b.len() && ws(b[*i]) {
+            *i += 1;
+        }
+        let st = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        if *i == st || *i - st > 9 {
+            return None;
+        }
+        std::str::from_utf8(&b[st..*i]).ok()?.parse().ok()
+    }
+    if b.get(..2)? != b"P5" {
+        return None;
+    }
+    let mut i = 2;
+    let w = num(b, &mut i)?;
+    let h = num(b, &mut i)?;
+    let max = num(b, &mut i)?;
+    if max != 255 || w == 0 || h == 0 || !ws(*b.get(i)?) {
+        return None;
+    }
+    i += 1;
+    let n = (w as usize).checked_mul(h as usize)?;
+    let body = b.get(i..)?;
+    (body.len() >= n).then(|| (w, h, &body[..n]))
+}
+
+/// Height of the framed placeholder drawn for an unavailable image.
+const PLACEHOLDER_H: i32 = 120;
+/// Left indent of quoted blocks (callout bodies, quotes) and per list level.
+const QUOTE_INDENT: i32 = 36;
+const LEVEL_INDENT: i32 = 36;
+
+struct Img {
+    /// Pixel source when the buffer is present and matches `w`x`h`.
+    pixels: Option<(u32, u32, Vec<u8>)>,
+    alt: String,
+}
+
 struct Line {
     text: String,
     weight: Weight,
@@ -184,34 +239,73 @@ struct Line {
     indent: i32,
     gap: i32,
     h: i32,
-    bullet: bool,
+    /// List nesting level (0..=3) when this line carries the bullet.
+    bullet: Option<u8>,
     bar: bool,
+    img: Option<Img>,
 }
 
-fn build_lines(f: &Fonts, item: &ReadingItem) -> Vec<Line> {
+/// Bullet for a list `level`: level 0 is the Inter bullet; deeper levels are an en dash and
+/// two procedural squares (the trimmed font lacks the white/small bullets).
+fn draw_bullet(s: &mut Surface, f: &Fonts, level: u8, x: i32, y: i32, l: &Line, baseline: i32) {
+    match level {
+        0 => {
+            f.draw(s, l.weight, "•", l.px, x, baseline, l.gray);
+        }
+        1 => {
+            f.draw(s, l.weight, "–", l.px, x, baseline, l.gray);
+        }
+        n => {
+            let c = y + l.h / 2;
+            let r = Rect::new(x + 2, c - 5, 10, 10);
+            if n == 2 {
+                s.fill_rect(r, l.gray);
+            } else {
+                frame_rect(s, r, 2, l.gray);
+            }
+        }
+    }
+}
+
+fn build_lines<'a>(
+    f: &Fonts,
+    item: &ReadingItem,
+    images: &dyn Fn(&str) -> Option<Gray<'a>>,
+) -> Vec<Line> {
     let mut out = Vec::new();
     let full = MEASURE;
-    let mut push =
-        |f: &Fonts, text: &str, weight, px: f32, gray, indent: i32, gap: i32, h, bullet, bar| {
-            for (i, l) in f
-                .wrap(weight, text, px, full - indent)
-                .into_iter()
-                .enumerate()
-            {
-                out.push(Line {
-                    text: l,
-                    weight,
-                    px,
-                    gray,
-                    indent,
-                    gap: if i == 0 { gap } else { 0 },
-                    h,
-                    bullet: bullet && i == 0,
-                    bar,
-                });
-            }
-        };
+    let push = |out: &mut Vec<Line>,
+                f: &Fonts,
+                text: &str,
+                weight,
+                px: f32,
+                gray,
+                indent: i32,
+                gap: i32,
+                h,
+                bullet,
+                bar| {
+        for (i, l) in f
+            .wrap(weight, text, px, full - indent)
+            .into_iter()
+            .enumerate()
+        {
+            out.push(Line {
+                text: l,
+                weight,
+                px,
+                gray,
+                indent,
+                gap: if i == 0 { gap } else { 0 },
+                h,
+                bullet: if i == 0 { bullet } else { None },
+                bar,
+                img: None,
+            });
+        }
+    };
     push(
+        &mut out,
         f,
         &item.title,
         Weight::Bold,
@@ -220,17 +314,34 @@ fn build_lines(f: &Fonts, item: &ReadingItem) -> Vec<Line> {
         0,
         0,
         58,
-        false,
+        None,
         false,
     );
     if let Some(p) = &item.publication {
-        push(f, p, Weight::Medium, 26.0, 0x60, 0, 6, 40, false, false);
+        push(
+            &mut out,
+            f,
+            p,
+            Weight::Medium,
+            26.0,
+            0x60,
+            0,
+            6,
+            40,
+            None,
+            false,
+        );
     }
     for b in &item.blocks {
+        if b.kind == BlockKind::Image {
+            out.push(image_line(b, images));
+            continue;
+        }
         let t = b.text.trim();
         if b.kind == BlockKind::Other || t.is_empty() {
             continue;
         }
+        let q = if b.quoted { QUOTE_INDENT } else { 0 };
         match b.kind {
             BlockKind::Heading => {
                 let px = match b.level {
@@ -239,6 +350,7 @@ fn build_lines(f: &Fonts, item: &ReadingItem) -> Vec<Line> {
                     _ => 30.0,
                 };
                 push(
+                    &mut out,
                     f,
                     t,
                     Weight::Bold,
@@ -247,20 +359,111 @@ fn build_lines(f: &Fonts, item: &ReadingItem) -> Vec<Line> {
                     0,
                     30,
                     (px * 1.35) as i32,
-                    false,
+                    None,
                     false,
                 );
             }
-            BlockKind::Paragraph => push(f, t, Weight::Regular, 30.0, 0, 0, 18, 44, false, false),
-            BlockKind::ListItem => push(f, t, Weight::Regular, 30.0, 0, 40, 8, 44, true, false),
-            BlockKind::Quote => push(f, t, Weight::Medium, 30.0, 0x30, 36, 18, 44, false, true),
-            BlockKind::Other => {}
+            BlockKind::Paragraph => push(
+                &mut out,
+                f,
+                t,
+                Weight::Regular,
+                30.0,
+                0,
+                q,
+                18,
+                44,
+                None,
+                b.quoted,
+            ),
+            BlockKind::ListItem => {
+                let lvl = b.level.unwrap_or(0).min(3);
+                let indent = q + 40 + LEVEL_INDENT * lvl as i32;
+                push(
+                    &mut out,
+                    f,
+                    t,
+                    Weight::Regular,
+                    30.0,
+                    0,
+                    indent,
+                    8,
+                    44,
+                    Some(lvl),
+                    b.quoted,
+                );
+            }
+            BlockKind::Quote => push(
+                &mut out,
+                f,
+                t,
+                Weight::Medium,
+                30.0,
+                0x30,
+                QUOTE_INDENT,
+                18,
+                44,
+                None,
+                true,
+            ),
+            BlockKind::Callout => push(
+                &mut out,
+                f,
+                t,
+                Weight::Medium,
+                30.0,
+                0x30,
+                QUOTE_INDENT,
+                18,
+                44,
+                None,
+                true,
+            ),
+            BlockKind::Image | BlockKind::Other => {}
         }
     }
     out
 }
 
-/// Greedy page breaks: per page, the (line index, top y) pairs.
+/// One atomic image line: the supplied buffer when it matches the declared size, else a placeholder.
+fn image_line<'a>(b: &Block, images: &dyn Fn(&str) -> Option<Gray<'a>>) -> Line {
+    let alt = b
+        .alt
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .unwrap_or("image")
+        .to_string();
+    let found = b.src.as_deref().and_then(images).filter(|g| {
+        Some(g.w) == b.w
+            && Some(g.h) == b.h
+            && g.w > 0
+            && g.h > 0
+            && g.data.len() >= g.w as usize * g.h as usize
+    });
+    let (h, pixels) = match found {
+        Some(g) => (
+            g.h as i32,
+            Some((g.w, g.h, g.data[..g.w as usize * g.h as usize].to_vec())),
+        ),
+        None => (PLACEHOLDER_H, None),
+    };
+    Line {
+        text: String::new(),
+        weight: Weight::Medium,
+        px: 26.0,
+        gray: 0x60,
+        indent: 0,
+        gap: 18,
+        h,
+        bullet: None,
+        bar: false,
+        img: Some(Img { pixels, alt }),
+    }
+}
+
+/// Greedy page breaks: per page, the (line index, top y) pairs. A line taller than the page body
+/// gets a page of its own (drawing clips it).
 fn paginate(g: Geo, lines: &[Line]) -> Vec<Vec<(usize, i32)>> {
     let mut pages: Vec<Vec<(usize, i32)>> = vec![Vec::new()];
     let mut y = BODY_TOP;
@@ -284,15 +487,27 @@ fn paginate(g: Geo, lines: &[Line]) -> Vec<Vec<(usize, i32)>> {
     pages
 }
 
-/// One page of an item (title first on page 1); returns the frame and the page count.
+/// [`reading_item_with`] for items without image buffers (every image draws its placeholder).
 pub fn reading_item(
     fonts: &Fonts,
     item: &ReadingItem,
     page: usize,
     orientation: Orientation,
 ) -> (Frame, usize) {
+    reading_item_with(fonts, item, page, orientation, &|_| None)
+}
+
+/// One page of an item (title first on page 1); returns the frame and the page count.
+/// `images` maps an image block's `src` to its pixels.
+pub fn reading_item_with<'a>(
+    fonts: &Fonts,
+    item: &ReadingItem,
+    page: usize,
+    orientation: Orientation,
+    images: &dyn Fn(&str) -> Option<Gray<'a>>,
+) -> (Frame, usize) {
     let g = Geo::new(orientation);
-    let lines = build_lines(fonts, item);
+    let lines = build_lines(fonts, item, images);
     let pages = paginate(g, &lines);
     let count = pages.len();
     let page = page.min(count - 1);
@@ -300,10 +515,14 @@ pub fn reading_item(
     let targets = chrome(g, fonts, &mut s, &item.title, page, count);
     for &(i, y) in &pages[page] {
         let l = &lines[i];
+        if let Some(img) = &l.img {
+            draw_image(g, fonts, &mut s, img, y, l.h);
+            continue;
+        }
         let x = g.tx + l.indent;
         let baseline = y + ((l.h as f32 - l.px) / 2.0 + l.px * 0.8).round() as i32;
-        if l.bullet {
-            fonts.draw(&mut s, l.weight, "•", l.px, g.tx + 8, baseline, l.gray);
+        if let Some(lvl) = l.bullet {
+            draw_bullet(&mut s, fonts, lvl, g.tx + l.indent - 32, y, l, baseline);
         }
         if l.bar {
             s.fill_rect(Rect::new(g.tx + 6, y, 5, l.h as u32), 0x70);
@@ -319,4 +538,31 @@ pub fn reading_item(
         },
         count,
     )
+}
+
+fn draw_image(g: Geo, f: &Fonts, s: &mut Surface, img: &Img, y: i32, h: i32) {
+    match &img.pixels {
+        Some((w, ph, data)) => {
+            // Clip to the page body (an image taller than it cannot be split).
+            let rows = (*ph).min((g.body_bottom() - y).max(0) as u32);
+            let x = g.tx + (MEASURE - *w as i32) / 2;
+            let n = *w as usize * rows as usize;
+            let _ = s.blit(&data[..n], *w, rows, x, y);
+        }
+        None => {
+            let r = Rect::new(g.tx, y, MEASURE as u32, h as u32);
+            frame_rect(s, r, 3, 0xA0);
+            let t = f.ellipsize(Weight::Medium, &img.alt, 26.0, MEASURE - 40);
+            let tw = f.measure(Weight::Medium, &t, 26.0);
+            f.draw(
+                s,
+                Weight::Medium,
+                &t,
+                26.0,
+                g.tx + (MEASURE - tw) / 2,
+                y + h / 2 + 9,
+                0x60,
+            );
+        }
+    }
 }

@@ -127,6 +127,7 @@ pub fn item(title: &str, paras: usize) -> ReadingItem {
         kind,
         text: text.to_string(),
         level,
+        ..Block::default()
     };
     let mut blocks = vec![blk(BlockKind::Heading, "A synthetic heading", Some(2))];
     for i in 0..paras {
@@ -181,4 +182,94 @@ pub fn dashboard_input(age: Option<u64>) -> DashboardInput {
         reading: feed(entries(5), age),
         light: 0,
     }
+}
+
+fn blk(kind: BlockKind, text: &str, level: Option<u8>, quoted: bool) -> Block {
+    Block {
+        kind,
+        text: text.to_string(),
+        level,
+        quoted,
+        ..Block::default()
+    }
+}
+
+fn wrap_item(title: &str, blocks: Vec<Block>) -> ReadingItem {
+    ReadingItem {
+        id: "item-0".into(),
+        title: title.into(),
+        publication: Some("Synthetic Press".into()),
+        blocks,
+    }
+}
+
+/// A callout (title + quoted paragraph, list and nested list) between plain paragraphs.
+pub fn callout_item() -> ReadingItem {
+    let mut c = blk(BlockKind::Callout, "Heads up: a callout title", None, false);
+    c.callout_type = Some("warning".into());
+    wrap_item(
+        "Callout fixture",
+        vec![
+            blk(BlockKind::Paragraph, "Before the callout, an ordinary paragraph.", None, false),
+            c,
+            blk(BlockKind::Paragraph, "The quoted body of the callout, long enough that it has to wrap onto a second line inside the bar.", None, true),
+            blk(BlockKind::ListItem, "A quoted list item", None, true),
+            blk(BlockKind::ListItem, "A nested quoted list item that is long enough to wrap onto a second line", Some(1), true),
+            blk(BlockKind::Quote, "An ordinary quote after the callout.", None, false),
+            blk(BlockKind::Paragraph, "After the callout, an ordinary paragraph.", None, false),
+        ],
+    )
+}
+
+/// List items at levels 0..=3 (a `null` level is level 0).
+pub fn nested_list_item() -> ReadingItem {
+    wrap_item(
+        "Nested list fixture",
+        vec![
+            blk(BlockKind::ListItem, "Level zero (null level)", None, false),
+            blk(BlockKind::ListItem, "Level zero explicit", Some(0), false),
+            blk(BlockKind::ListItem, "Level one item, long enough to wrap onto a second line so the hanging indent is visible", Some(1), false),
+            blk(BlockKind::ListItem, "Level two item", Some(2), false),
+            blk(BlockKind::ListItem, "Level three item", Some(3), false),
+            blk(BlockKind::ListItem, "Level one again", Some(1), false),
+            blk(BlockKind::ListItem, "Level zero again", None, false),
+        ],
+    )
+}
+
+/// An item with one image block (`src`, declared `w`x`h`) between two paragraphs.
+pub fn image_item(src: Option<&str>, w: u32, h: u32, alt: &str) -> ReadingItem {
+    let img = Block {
+        kind: BlockKind::Image,
+        src: src.map(str::to_string),
+        w: Some(w),
+        h: Some(h),
+        alt: Some(alt.to_string()),
+        ..Block::default()
+    };
+    wrap_item(
+        "Image fixture",
+        vec![
+            blk(
+                BlockKind::Paragraph,
+                "A paragraph above the image.",
+                None,
+                false,
+            ),
+            img,
+            blk(
+                BlockKind::Paragraph,
+                "A paragraph below the image.",
+                None,
+                false,
+            ),
+        ],
+    )
+}
+
+/// A tightly packed horizontal-gradient buffer in 16 gray levels (multiples of 17).
+pub fn gradient(w: u32, h: u32) -> Vec<u8> {
+    (0..h)
+        .flat_map(|y| (0..w).map(move |x| ((((x * 15 / w.max(1)) + y / 40) % 16) * 17) as u8))
+        .collect()
 }

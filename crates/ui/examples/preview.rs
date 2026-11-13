@@ -19,6 +19,38 @@ fn main() {
         age_secs: 10,
     });
     let it = common::item("A synthetic article with a title", 14);
+    write(
+        "reading-item-callout",
+        &reading_item(&f, &common::callout_item(), 0, Orientation::Portrait)
+            .0
+            .surface,
+    );
+    write(
+        "reading-item-nested-list",
+        &reading_item(&f, &common::nested_list_item(), 0, Orientation::Portrait)
+            .0
+            .surface,
+    );
+    let buf = common::gradient(600, 300);
+    let look = |_: &str| {
+        Some(ui::Gray {
+            w: 600,
+            h: 300,
+            data: &buf[..],
+        })
+    };
+    let im = common::image_item(Some("item-0/img/0.pgm"), 600, 300, "gradient");
+    write(
+        "reading-item-image",
+        &ui::reading_item_with(&f, &im, 0, Orientation::Portrait, &look)
+            .0
+            .surface,
+    );
+    let ph = common::image_item(None, 600, 300, "A missing picture");
+    write(
+        "reading-item-image-placeholder",
+        &reading_item(&f, &ph, 0, Orientation::Portrait).0.surface,
+    );
     for (o, sfx) in [
         (Orientation::Portrait, ""),
         (Orientation::Landscape, "-landscape"),

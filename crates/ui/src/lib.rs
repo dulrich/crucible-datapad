@@ -17,7 +17,7 @@ pub use dashboard::{dashboard, DashboardInput, DeviceStatus};
 pub use feeds::models::{
     Daily, Forecast, Host, RateLimits, ReadingEntry, ReadingIndex, ReadingItem, Status,
 };
-pub use reader::{reading_index, reading_item};
+pub use reader::{parse_pgm, reading_index, reading_item, reading_item_with, Gray};
 pub use text::{Fonts, Weight};
 
 pub const WIDTH: u32 = 1072;

@@ -161,16 +161,31 @@ pub struct ReadingItem {
     pub blocks: Vec<Block>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 pub struct Block {
     pub kind: BlockKind,
     #[serde(default)]
     pub text: String,
+    /// Heading size, or list nesting depth (`null` = top level = 0).
     pub level: Option<u8>,
+    /// Inside a callout or blockquote: draw the quote bar.
+    #[serde(default)]
+    pub quoted: bool,
+    #[serde(default, rename = "calloutType")]
+    pub callout_type: Option<String>,
+    /// Image route id `<item id>/img/<n>.pgm`; `null` for an unrenderable image.
+    #[serde(default)]
+    pub src: Option<String>,
+    #[serde(default)]
+    pub w: Option<u32>,
+    #[serde(default)]
+    pub h: Option<u32>,
+    #[serde(default)]
+    pub alt: Option<String>,
 }
 
 /// Unknown kinds land in `Other`; consumers skip them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 pub enum BlockKind {
     #[serde(rename = "heading")]
     Heading,
@@ -180,7 +195,12 @@ pub enum BlockKind {
     ListItem,
     #[serde(rename = "quote")]
     Quote,
+    #[serde(rename = "callout")]
+    Callout,
+    #[serde(rename = "image")]
+    Image,
     #[serde(other)]
+    #[default]
     Other,
 }
 
@@ -260,10 +280,37 @@ mod tests {
                 BlockKind::Paragraph,
                 BlockKind::ListItem,
                 BlockKind::Quote,
-                BlockKind::Other
+                // The fixture's `{"kind":"image","src":"x"}` is a (sparse) image block now.
+                BlockKind::Image
             ]
         );
         assert_eq!(it.blocks[0].level, Some(2));
         assert_eq!(it.blocks[4].text, "");
+    }
+
+    #[test]
+    fn callout_image_and_nested_list_parse() {
+        let it: ReadingItem = serde_json::from_str(
+            r#"{"id":"x","title":"t","blocks":[
+            {"kind":"callout","text":"Note","level":null,"calloutType":"warning"},
+            {"kind":"paragraph","text":"body","level":null,"quoted":true},
+            {"kind":"listItem","text":"deep","level":2},
+            {"kind":"image","level":null,"src":"x/img/0.pgm","w":600,"h":300,"alt":"a"},
+            {"kind":"image","level":null,"src":null,"w":10,"h":10,"alt":"b"},
+            {"kind":"future","text":"?"}]}"#,
+        )
+        .unwrap();
+        let b = &it.blocks;
+        assert_eq!(b[0].kind, BlockKind::Callout);
+        assert_eq!(b[0].callout_type.as_deref(), Some("warning"));
+        assert!(b[1].quoted && !b[0].quoted);
+        assert_eq!((b[2].kind, b[2].level), (BlockKind::ListItem, Some(2)));
+        assert_eq!(b[3].kind, BlockKind::Image);
+        assert_eq!(b[3].text, "", "text omitted on images");
+        assert_eq!(b[3].src.as_deref(), Some("x/img/0.pgm"));
+        assert_eq!((b[3].w, b[3].h), (Some(600), Some(300)));
+        assert_eq!(b[4].src, None);
+        assert_eq!(b[4].alt.as_deref(), Some("b"));
+        assert_eq!(b[5].kind, BlockKind::Other);
     }
 }

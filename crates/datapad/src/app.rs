@@ -1,8 +1,9 @@
 //! `datapad run`: the device session (takeover, input, scheduler, feeds, screens, restore).
 
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use feeds::cache::{now_secs, Cache, CacheError, Cached};
 use feeds::http::get_with;
-use feeds::models::parse_daily;
+use feeds::models::{parse_daily, BlockKind};
 use feeds::wifi::{with_wifi, RealLipc, WifiOpts};
 use screen::{Framebuffer, Orientation, Oriented, Rect, Screen, UpdateMode, Waveform};
 use ui::{
@@ -183,6 +184,136 @@ fn fetch_into(cache: &Cache, key: &str, url: &str, bearer: Option<&str>) {
     beat();
 }
 
+/// Image cache subdirectory of the feed cache: `img/<item id>/<n>.pgm`.
+const IMG_DIR: &str = "img";
+
+fn id_ok(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The image index `n` of a wire `src`, only if it is exactly `<item_id>/img/<digits>.pgm` for the
+/// item being opened and `item_id` is `[0-9a-zA-Z_-]{1,64}`. Anything else is `None`.
+pub fn image_index(item_id: &str, src: &str) -> Option<u32> {
+    if !id_ok(item_id) {
+        return None;
+    }
+    let mut it = src.split('/');
+    let (id, img, file) = (it.next()?, it.next()?, it.next()?);
+    if it.next().is_some() || id != item_id || img != "img" {
+        return None;
+    }
+    let n = file.strip_suffix(".pgm")?;
+    if n.is_empty() || n.len() > 6 || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok()
+}
+
+/// `<cache>/img/<item id>/<n>.pgm`.
+fn image_path(cache_dir: &Path, item_id: &str, n: u32) -> PathBuf {
+    cache_dir
+        .join(IMG_DIR)
+        .join(item_id)
+        .join(format!("{n}.pgm"))
+}
+
+/// Valid `(src, n)` pairs of an item's image blocks (invalid srcs are logged and skipped).
+fn item_images(item: &ReadingItem) -> Vec<(String, u32)> {
+    let mut v = Vec::new();
+    for b in &item.blocks {
+        if b.kind != BlockKind::Image {
+            continue;
+        }
+        let Some(src) = b.src.as_deref() else {
+            continue;
+        };
+        match image_index(&item.id, src) {
+            Some(n) => v.push((src.to_string(), n)),
+            None => logf!("item {}: refusing image src {src:?}", item.id),
+        }
+    }
+    v
+}
+
+/// Fetch one image to `path` (tmp + rename); a failed or non-PGM response is logged and skipped.
+fn fetch_image(url: &str, bearer: Option<&str>, path: &Path) {
+    let r = get_with(url, FETCH_TIMEOUT, bearer)
+        .map_err(|e| e.to_string())
+        .and_then(|resp| {
+            if ui::parse_pgm(&resp.body).is_none() {
+                return Err("not a PGM".to_string());
+            }
+            let dir = path.parent().ok_or("no parent")?;
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let tmp = path.with_extension("pgm.tmp");
+            let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(&resp.body)
+                .and_then(|()| f.sync_all())
+                .map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        });
+    match r {
+        Ok(()) => logf!("image {url}: ok"),
+        Err(e) => logf!("image {url}: {e}"),
+    }
+    beat();
+}
+
+/// Fetch the item's images that are not on disk yet (call inside the item's Wi-Fi window).
+fn fetch_item_images(cache: &Cache, base: &str, bearer: Option<&str>, item: &ReadingItem) {
+    for (src, n) in item_images(item) {
+        let path = image_path(cache.dir(), &item.id, n);
+        if path.exists() {
+            continue;
+        }
+        fetch_image(&format!("{base}/reading/{src}"), bearer, &path);
+    }
+}
+
+/// The item's on-disk images keyed by `src` (raw PGM bytes; the reader validates sizes).
+fn load_images(cache_dir: &Path, item: &ReadingItem) -> HashMap<String, Vec<u8>> {
+    item_images(item)
+        .into_iter()
+        .filter_map(|(src, n)| {
+            let bytes = std::fs::read(image_path(cache_dir, &item.id, n)).ok()?;
+            ui::parse_pgm(&bytes)?;
+            Some((src, bytes))
+        })
+        .collect()
+}
+
+/// Eviction selection: the image directories (names) whose item id is not in `keep`.
+pub fn stale_image_dirs(present: &[String], keep: &[String]) -> Vec<String> {
+    present
+        .iter()
+        .filter(|d| !keep.contains(d))
+        .cloned()
+        .collect()
+}
+
+/// Policy: after a successful reading-index refresh, remove `cache/img/<id>/` for every id not in
+/// the new index. Only real (non-symlink) directories directly under `cache/img/` are removed.
+fn evict_images(cache_dir: &Path, keep: &[String]) {
+    let root = cache_dir.join(IMG_DIR);
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let present: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    for d in stale_image_dirs(&present, keep) {
+        match std::fs::remove_dir_all(root.join(&d)) {
+            Ok(()) => logf!("evicted images of {d}"),
+            Err(e) => logf!("evict images of {d}: {e}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
     Dashboard,
@@ -195,6 +326,8 @@ struct Session {
     cache: Cache,
     fonts: Fonts,
     view: View,
+    /// Raw PGM bytes of the open item's images, keyed by wire `src` (loaded when it is opened).
+    images: HashMap<String, Vec<u8>>,
     pages: usize,
     frame: Option<Frame>,
     wifi_note: String,
@@ -243,7 +376,14 @@ impl Session {
             View::Index { page } => {
                 ui::reading_index(&self.fonts, &self.reading_feed(now), *page, ORIENTATION)
             }
-            View::Item { item, page } => ui::reading_item(&self.fonts, item, *page, ORIENTATION),
+            View::Item { item, page } => {
+                let images = &self.images;
+                let look = |src: &str| {
+                    let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
+                    Some(ui::Gray { w, h, data })
+                };
+                ui::reading_item_with(&self.fonts, item, *page, ORIENTATION, &look)
+            }
         };
         self.pages = pages.max(1);
         self.frame = Some(frame);
@@ -276,10 +416,28 @@ impl Session {
                 self.wifi_note = "refused".into();
             }
         }
+        if let Ok(Some(c)) = self.cache.read_at::<ReadingIndex>(K_READING, now) {
+            let keep: Vec<String> = c.value.items.into_iter().map(|e| e.id).collect();
+            evict_images(self.cache.dir(), &keep);
+        }
         self.last_refresh = Some(clock::hhmm(&clock::local(now_secs())));
     }
 
     fn open_item(&mut self, id: &str) -> Option<ReadingItem> {
+        let item = self.fetch_item(id)?;
+        // Images are keyed to the id that was opened, never to an id the payload claims.
+        self.images = if item.id == id {
+            load_images(self.cache.dir(), &item)
+        } else {
+            logf!("item {id}: payload id {:?} differs; no images", item.id);
+            HashMap::new()
+        };
+        Some(item)
+    }
+
+    /// The cached item, or one Wi-Fi window that fetches its JSON and then its images. A cache hit
+    /// never brings Wi-Fi up (images already on disk are shown, the rest are placeholders).
+    fn fetch_item(&mut self, id: &str) -> Option<ReadingItem> {
         let key = item_key(id);
         match self.cache.read::<ReadingItem>(&key) {
             Ok(Some(c)) => return Some(c.value),
@@ -291,7 +449,13 @@ impl Session {
         let token = self.cfg.reading.token.clone();
         let cache = &self.cache;
         if let Err(e) = with_wifi(&RealLipc, Path::new("/"), WifiOpts::default(), || {
-            fetch_into(cache, &key, &url, token.as_deref())
+            fetch_into(cache, &key, &url, token.as_deref());
+            if let Ok(Some(c)) = cache
+                .read::<ReadingItem>(&key)
+                .map(|c| c.filter(|c| c.value.id == id))
+            {
+                fetch_item_images(cache, &base, token.as_deref(), &c.value);
+            }
         }) {
             logf!("item {id}: wi-fi: {e}");
         }
@@ -473,6 +637,7 @@ fn session(cfg: Config, mut disp: Display) -> i32 {
         fonts: Fonts::embedded(),
         cfg,
         view: View::Dashboard,
+        images: HashMap::new(),
         pages: 1,
         frame: None,
         wifi_note: "off".into(),
@@ -592,6 +757,91 @@ mod tests {
             serde_json::from_value(serde_json::json!({"id":"a","title":"t","blocks":[]}))
                 .expect("ReadingItem shape"),
         )
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("datapad-img-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn image_src_validation() {
+        assert_eq!(image_index("abc-1_X", "abc-1_X/img/0.pgm"), Some(0));
+        assert_eq!(image_index("abc", "abc/img/12.pgm"), Some(12));
+        assert_eq!(image_index("abc", "other/img/0.pgm"), None, "other item");
+        assert_eq!(image_index("abc", "abc/img/../../x.pgm"), None, "traversal");
+        assert_eq!(image_index("..", "../img/0.pgm"), None, "traversal id");
+        assert_eq!(image_index("abc", "../abc/img/0.pgm"), None);
+        assert_eq!(image_index("abc", "abc/img/x.pgm"), None, "non-digit");
+        assert_eq!(image_index("abc", "abc/img/-1.pgm"), None);
+        assert_eq!(image_index("abc", "abc/img/.pgm"), None);
+        assert_eq!(image_index("abc", "abc/img/0.png"), None, "extension");
+        assert_eq!(image_index("abc", "abc/img/0.pgm/"), None, "trailing");
+        assert_eq!(image_index("abc", "/abc/img/0.pgm"), None, "absolute");
+        assert_eq!(image_index("abc", "abc/pics/0.pgm"), None);
+        let long = "a".repeat(65);
+        assert_eq!(image_index(&long, &format!("{long}/img/0.pgm")), None);
+        assert_eq!(image_index("a b", "a b/img/0.pgm"), None);
+    }
+
+    #[test]
+    fn image_path_layout() {
+        assert_eq!(
+            image_path(Path::new("/mnt/us/datapad/cache"), "abc", 3),
+            PathBuf::from("/mnt/us/datapad/cache/img/abc/3.pgm")
+        );
+    }
+
+    #[test]
+    fn eviction_selection_and_removal() {
+        let present = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let keep = vec!["b".to_string(), "zzz".to_string()];
+        assert_eq!(stale_image_dirs(&present, &keep), ["a", "c"]);
+        assert!(stale_image_dirs(&present, &present).is_empty());
+
+        let d = tmp("evict");
+        for id in ["a", "b"] {
+            std::fs::create_dir_all(d.join("img").join(id)).unwrap();
+            std::fs::write(d.join("img").join(id).join("0.pgm"), b"x").unwrap();
+        }
+        std::fs::write(d.join("reading-item-a.json"), b"{}").unwrap();
+        std::fs::write(d.join("img").join("stray-file"), b"x").unwrap();
+        evict_images(&d, &["b".to_string()]);
+        assert!(!d.join("img/a").exists());
+        assert!(d.join("img/b/0.pgm").exists());
+        assert!(
+            d.join("reading-item-a.json").exists(),
+            "outside img/ untouched"
+        );
+        assert!(
+            d.join("img/stray-file").exists(),
+            "plain files are not dirs"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn load_images_reads_valid_pgm_only() {
+        let d = tmp("load");
+        let it: ReadingItem = serde_json::from_value(serde_json::json!({
+            "id":"abc","title":"t","blocks":[
+              {"kind":"image","level":null,"src":"abc/img/0.pgm","w":2,"h":1,"alt":"a"},
+              {"kind":"image","level":null,"src":"abc/img/1.pgm","w":2,"h":1,"alt":"b"},
+              {"kind":"image","level":null,"src":"abc/img/2.pgm","w":2,"h":1,"alt":"c"},
+              {"kind":"image","level":null,"src":"zzz/img/0.pgm","w":2,"h":1,"alt":"d"},
+              {"kind":"image","level":null,"src":null,"w":2,"h":1,"alt":"e"}]
+        }))
+        .unwrap();
+        let dir = d.join("img/abc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0.pgm"), b"P5\n2 1\n255\n\x11\x22").unwrap();
+        std::fs::write(dir.join("1.pgm"), b"garbage").unwrap();
+        let m = load_images(&d, &it);
+        assert_eq!(m.len(), 1, "only the good, on-disk, valid image");
+        assert!(m.contains_key("abc/img/0.pgm"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

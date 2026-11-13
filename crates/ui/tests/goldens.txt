@@ -9,7 +9,11 @@ dashboard-stale 0f4bbf2d6d32db60
 reading-index 8f545243128ccf73
 reading-index-landscape 86bffb663a26960f
 reading-index-missing b3caa471150d1727
+reading-item-callout 930947d6fcb3b001
+reading-item-image 6e03e11bdcd4ded4
+reading-item-image-placeholder 0cd7a7d1435c073b
 reading-item-last 54d39da1da8d1fd6
 reading-item-long-title bab7e7573257c07e
+reading-item-nested-list be08fc3ea37c7466
 reading-item-p1 c51d35127ae2befb
 reading-item-p1-landscape 0ec556eb0face395

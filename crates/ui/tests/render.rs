@@ -3,8 +3,8 @@ mod common;
 use screen::Rect;
 use std::collections::BTreeMap;
 use ui::{
-    away, dashboard, hit_test, reading_index, reading_item, CardId, Feed, Fonts, Frame,
-    Orientation, Target, HEIGHT, WIDTH,
+    away, dashboard, hit_test, reading_index, reading_item, reading_item_with, CardId, Feed, Fonts,
+    Frame, Orientation, Target, HEIGHT, WIDTH,
 };
 
 const P: Orientation = Orientation::Portrait;
@@ -89,6 +89,49 @@ fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ("reading-item-p1-landscape", reading_item(f, &item, 0, L).0),
         ("away-portrait", away(f, P, "14:05")),
         ("away-landscape", away(f, L, "14:05")),
+        (
+            "reading-item-callout",
+            reading_item(f, &common::callout_item(), 0, P).0,
+        ),
+        (
+            "reading-item-nested-list",
+            reading_item(f, &common::nested_list_item(), 0, P).0,
+        ),
+        ("reading-item-image", {
+            let buf = common::gradient(600, 300);
+            let it = common::image_item(Some("item-0/img/0.pgm"), 600, 300, "gradient");
+            let look = |_: &str| {
+                Some(ui::Gray {
+                    w: 600,
+                    h: 300,
+                    data: &buf[..],
+                })
+            };
+            reading_item_with(f, &it, 0, P, &look).0
+        }),
+        ("reading-item-image-placeholder", {
+            let buf = common::gradient(100, 50);
+            let mut it = common::image_item(None, 600, 300, "A missing picture");
+            it.blocks.insert(
+                2,
+                feeds::models::Block {
+                    kind: feeds::models::BlockKind::Image,
+                    src: Some("item-0/img/1.pgm".into()),
+                    w: Some(600),
+                    h: Some(300),
+                    alt: Some("wrong-size buffer".into()),
+                    ..Default::default()
+                },
+            );
+            let look = |_: &str| {
+                Some(ui::Gray {
+                    w: 100,
+                    h: 50,
+                    data: &buf[..],
+                })
+            };
+            reading_item_with(f, &it, 0, P, &look).0
+        }),
     ]
 }
 
