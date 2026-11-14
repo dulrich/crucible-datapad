@@ -372,7 +372,7 @@ pub fn load_content(
     };
     let weights: Vec<u32> = pool
         .iter()
-        .map(|c| quotiness_weight(c.g.quotiness, eff == AwayMode::GalleryQuote))
+        .map(|c| quotiness_weight(c.g.quotiness(wo), eff == AwayMode::GalleryQuote))
         .collect();
     let order = weighted_order(&weights);
     let slot = next as usize;
@@ -538,6 +538,10 @@ mod tests {
             let mut b = pgm(Wire::Portrait);
             *b.last_mut().unwrap() = 10 + i as u8;
             std::fs::write(dir.join(format!("{}-portrait.pgm", g.id)), b).unwrap();
+            let mut bl = pgm(Wire::Landscape);
+            *bl.last_mut().unwrap() = 10 + i as u8;
+            std::fs::write(dir.join(format!("{}-landscape.pgm", g.id)), bl).unwrap();
+            revs.insert(format!("{}-landscape", g.id), "bbbb".to_string());
             let rev = if stale.contains(&g.id.as_str()) {
                 "old"
             } else {
@@ -556,6 +560,7 @@ mod tests {
     }
 
     const P: screen::Orientation = screen::Orientation::Portrait;
+    const L: screen::Orientation = screen::Orientation::Landscape;
 
     #[test]
     fn weighted_order_is_the_old_rotation_for_equal_weights() {
@@ -682,9 +687,9 @@ mod tests {
     #[test]
     fn quotiness_favours_high_under_a_quote_and_low_solo() {
         let mut lo = entry("lo", true, true);
-        lo.quotiness = Some(Quotiness::Low);
+        lo.portrait_quotiness = Some(Quotiness::Low);
         let mut hi = entry("hi", true, true);
-        hi.quotiness = Some(Quotiness::High);
+        hi.portrait_quotiness = Some(Quotiness::High);
         let idx = AwayIndex {
             gallery: vec![lo, hi],
             quotes: vec![quote("q")],
@@ -701,6 +706,43 @@ mod tests {
         assert_eq!(count(AwayMode::GalleryQuote), [100, 300], "high favoured");
         assert_eq!(count(AwayMode::Gallery), [300, 100], "low favoured solo");
         assert_eq!(quotiness_weight(None, true), quotiness_weight(None, false));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn quotiness_is_per_orientation() {
+        // `a`: portrait high / landscape low; `b`: the reverse.
+        let mut a = entry("a", true, true);
+        a.portrait_quotiness = Some(Quotiness::High);
+        a.landscape_quotiness = Some(Quotiness::Low);
+        let mut b = entry("b", true, true);
+        b.portrait_quotiness = Some(Quotiness::Low);
+        b.landscape_quotiness = Some(Quotiness::High);
+        let idx = AwayIndex {
+            gallery: vec![a, b],
+            quotes: vec![quote("q")],
+        };
+        let (d, cache) = seed("quotiness-orient", &idx, &[]);
+        let f = Fonts::embedded();
+        let count = |m: AwayMode, o: screen::Orientation| {
+            let mut c = [0usize; 2];
+            for n in 0..400 {
+                c[which(&load_content(m, &cache, o, n, &f)).unwrap() as usize] += 1;
+            }
+            c
+        };
+        assert_eq!(
+            count(AwayMode::GalleryQuote, P),
+            [300, 100],
+            "a under a quote, portrait"
+        );
+        assert_eq!(count(AwayMode::Gallery, L), [300, 100], "a solo, landscape");
+        assert_eq!(
+            count(AwayMode::GalleryQuote, L),
+            [100, 300],
+            "b under a quote, landscape"
+        );
+        assert_eq!(count(AwayMode::Gallery, P), [100, 300], "b solo, portrait");
         let _ = std::fs::remove_dir_all(&d);
     }
 

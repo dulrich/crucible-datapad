@@ -3,6 +3,7 @@
 //! Built off the request path by [`run_builder`]; served by `http` from an [`AwaySlot`].
 
 use crate::bundle::{encode_pgm_with, item_id, item_rev, EncodeOpts, Fit};
+use crate::manifest::DEFAULT_CROP;
 pub use crate::manifest::{read_manifest, GALLERY_MANIFEST};
 use feeds::models::{AwayIndex, GalleryEntry, Orientation, Quote};
 use std::collections::{HashMap, HashSet};
@@ -124,10 +125,49 @@ pub fn encode_for(bytes: &[u8], o: Orientation, crop: u16) -> Option<Vec<u8>> {
     encode_pgm_with(bytes, &opts).map(|(_, _, pgm)| pgm)
 }
 
+/// Rotates a P5 PGM by 90 degrees (`clockwise`) or 270, re-writing the header for the swapped
+/// size. `None` for anything that is not a well-formed 8-bit P5 of the exact raster length.
+pub fn rotate_pgm(pgm: &[u8], clockwise: bool) -> Option<Vec<u8>> {
+    let (w, h, off) = pgm_header(pgm)?;
+    let (w, h) = (w as usize, h as usize);
+    let raster = pgm.get(off..)?;
+    if raster.len() != w * h {
+        return None;
+    }
+    let mut out = format!("P5\n{h} {w}\n255\n").into_bytes();
+    out.reserve(w * h);
+    // Output is h wide, w tall: out(x, y) reads src column/row per direction.
+    for y in 0..w {
+        for x in 0..h {
+            let (sx, sy) = if clockwise {
+                (y, h - 1 - x)
+            } else {
+                (w - 1 - y, x)
+            };
+            out.push(raster[sy * w + sx]);
+        }
+    }
+    Some(out)
+}
+
+/// The landscape PGM: the cover crop at `crop`, or, when `rotate` is `Some(90)` (clockwise) /
+/// `Some(270)`, the portrait encoding turned into the landscape box (`crop` ignored). Any other
+/// `rotate` value is `None`.
+pub fn encode_landscape(bytes: &[u8], crop: u16, rotate: Option<u16>) -> Option<Vec<u8>> {
+    match rotate {
+        None => encode_for(bytes, Orientation::Landscape, crop),
+        Some(d @ (90 | 270)) => {
+            let p = encode_for(bytes, Orientation::Portrait, DEFAULT_CROP)?;
+            rotate_pgm(&p, d == 90)
+        }
+        Some(_) => None,
+    }
+}
+
 type Encoded = [Option<Arc<Vec<u8>>>; 2];
 
-/// What a cached encode depends on: the file stamp, the landscape crop and landscape `ok`.
-type EncodeKey = (Stamp, u16, bool);
+/// What a cached encode depends on: the file stamp, the landscape crop, landscape `ok` and rotate.
+type EncodeKey = (Stamp, u16, bool, Option<u16>);
 
 /// Encoded gallery images kept across rebuilds, keyed by source path, invalidated when the
 /// file stamp or its landscape crop / suitability changes.
@@ -168,7 +208,7 @@ pub fn build_gallery(dir: &Path, cache: &mut GalleryCache) -> (Vec<GalleryEntry>
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let meta = manifest.images.get(&name).cloned().unwrap_or_default();
-        let key: EncodeKey = (st, meta.crop(), meta.landscape_ok());
+        let key: EncodeKey = (st, meta.crop(), meta.landscape_ok(), meta.rotate());
         let enc = match cache.entries.get(&path) {
             Some((k, e)) if *k == key => {
                 cache.reused += 1;
@@ -177,11 +217,11 @@ pub fn build_gallery(dir: &Path, cache: &mut GalleryCache) -> (Vec<GalleryEntry>
             _ => {
                 cache.encoded += 1;
                 let bytes = std::fs::read(&path).unwrap_or_default();
-                let (crop, landscape_ok) = (key.1, key.2);
+                let (crop, landscape_ok, rotate) = (key.1, key.2, key.3);
                 let e: Encoded = Orientation::ALL.map(|o| match o {
                     Orientation::Portrait => encode_for(&bytes, o, 500).map(Arc::new),
                     Orientation::Landscape if !landscape_ok => None,
-                    Orientation::Landscape => encode_for(&bytes, o, crop).map(Arc::new),
+                    Orientation::Landscape => encode_landscape(&bytes, crop, rotate).map(Arc::new),
                 });
                 for (o, img) in Orientation::ALL.iter().zip(&e) {
                     let unsuitable = *o == Orientation::Landscape && !landscape_ok;
@@ -211,7 +251,8 @@ pub fn build_gallery(dir: &Path, cache: &mut GalleryCache) -> (Vec<GalleryEntry>
             portrait: rev(0),
             landscape: rev(1),
             quote: meta.compat_anchor(),
-            quotiness: meta.quotiness,
+            portrait_quotiness: meta.quotiness(Orientation::Portrait),
+            landscape_quotiness: meta.quotiness(Orientation::Landscape),
             portrait_regions: meta.regions(Orientation::Portrait).map(<[_]>::to_vec),
             landscape_regions: meta.regions(Orientation::Landscape).map(<[_]>::to_vec),
         });
@@ -794,7 +835,7 @@ mod tests {
             format!(
                 r#"{{"version":2,"images":{{
                 "a.png":{{"portrait":{{"regions":[]}},"landscape":{{"crop":{crop},"regions":[]}}}},
-                "b.png":{{"quotiness":"high","portrait":{{"regions":[]}},"landscape":{{"ok":false}}}}}}}}"#
+                "b.png":{{"portrait":{{"quotiness":"high","regions":[]}},"landscape":{{"ok":false,"quotiness":"low"}}}}}}}}"#
             )
         };
         fs::write(d.join(GALLERY_MANIFEST), manifest(500)).unwrap();
@@ -808,7 +849,8 @@ mod tests {
             "both orientations no-quote"
         );
         assert_eq!(b.quote, None, "landscape unassessed");
-        assert_eq!(b.quotiness, Some(feeds::models::Quotiness::High));
+        assert_eq!(b.portrait_quotiness, Some(feeds::models::Quotiness::High));
+        assert_eq!(b.landscape_quotiness, Some(feeds::models::Quotiness::Low));
         assert!(b.landscape.is_none() && b.portrait.is_some());
         assert!(!imgs.contains_key(&(b.id.clone(), Orientation::Landscape)));
         assert_eq!(
@@ -867,5 +909,77 @@ mod tests {
         assert_eq!(r.index.quotes[0].who, "Z");
         // never any quotes: stays empty
         assert!(AwayBuilder::new(g).step(None).index.quotes.is_empty());
+    }
+
+    fn pgm_of(w: usize, h: usize, px: &[u8]) -> Vec<u8> {
+        let mut v = format!("P5\n{w} {h}\n255\n").into_bytes();
+        v.extend_from_slice(px);
+        v
+    }
+
+    #[test]
+    fn rotate_pgm_turns_both_ways_and_round_trips() {
+        // 2 wide x 3 tall:  1 2 / 3 4 / 5 6
+        let src = pgm_of(2, 3, &[1, 2, 3, 4, 5, 6]);
+        let cw = rotate_pgm(&src, true).unwrap();
+        assert_eq!(cw, pgm_of(3, 2, &[5, 3, 1, 6, 4, 2]));
+        let ccw = rotate_pgm(&src, false).unwrap();
+        assert_eq!(ccw, pgm_of(3, 2, &[2, 4, 6, 1, 3, 5]));
+        assert_eq!(rotate_pgm(&cw, false).unwrap(), src);
+        assert_eq!(rotate_pgm(&ccw, true).unwrap(), src);
+        assert!(rotate_pgm(b"P5\n2 3\n255\n\x01", true).is_none());
+        assert!(rotate_pgm(b"junk", true).is_none());
+    }
+
+    #[test]
+    fn landscape_rotate_is_the_portrait_frame_turned_and_changes_the_rev() {
+        let src = gradient_png(60, 120);
+        let portrait = encode_for(&src, Orientation::Portrait, 500).unwrap();
+        let cw = encode_landscape(&src, 0, Some(90)).unwrap();
+        let ccw = encode_landscape(&src, 1000, Some(270)).unwrap();
+        assert_eq!(cw, rotate_pgm(&portrait, true).unwrap());
+        assert_eq!(ccw, rotate_pgm(&portrait, false).unwrap());
+        assert_eq!(pgm_header(&cw).map(|(w, h, _)| (w, h)), Some((1448, 1072)));
+        assert_eq!(
+            encode_landscape(&src, 0, None),
+            encode_for(&src, Orientation::Landscape, 0),
+            "absent rotate is the crop"
+        );
+        assert!(encode_landscape(&src, 0, Some(45)).is_none());
+
+        let d = tmp("rotate");
+        fs::write(d.join("a.png"), &src).unwrap();
+        let rev_with = |rot: &str| {
+            let m = format!(
+                r#"{{"version":2,"images":{{"a.png":{{"landscape":{{"crop":0{rot}}}}}}}}}"#
+            );
+            fs::write(d.join(GALLERY_MANIFEST), m).unwrap();
+            let (e, imgs) = build_gallery(&d, &mut GalleryCache::default());
+            let img = imgs[&(item_id("a.png"), Orientation::Landscape)].clone();
+            (e[0].landscape.clone().unwrap(), img)
+        };
+        let (r0, i0) = rev_with("");
+        let (r90, i90) = rev_with(r#","rotate":90"#);
+        let (r270, i270) = rev_with(r#","rotate":270"#);
+        assert!(
+            r0 != r90 && r0 != r270 && r90 != r270,
+            "three distinct revs"
+        );
+        assert_eq!(*i90, cw, "crop ignored when rotated");
+        assert_eq!(*i270, rotate_pgm(&portrait, false).unwrap());
+        assert_eq!(*i0, encode_for(&src, Orientation::Landscape, 0).unwrap());
+        // changing only rotate re-encodes through the cache
+        let mut cache = GalleryCache::default();
+        build_gallery(&d, &mut cache);
+        fs::write(
+            d.join(GALLERY_MANIFEST),
+            r#"{"version":2,"images":{"a.png":{"landscape":{"crop":0}}}}"#,
+        )
+        .unwrap();
+        build_gallery(&d, &mut cache);
+        assert_eq!(cache.encoded, 1, "rotate change re-encodes");
+        build_gallery(&d, &mut cache);
+        assert_eq!((cache.encoded, cache.reused), (0, 1));
+        let _ = fs::remove_dir_all(&d);
     }
 }

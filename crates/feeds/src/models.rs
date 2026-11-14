@@ -506,9 +506,12 @@ pub struct GalleryEntry {
     /// A 0.4 exporter sends `Some(Off)` only when both orientations are no-quote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<QuoteAnchor>,
-    /// How strongly this image is preferred under a quote; `None` = unassessed (normal).
+    /// How strongly this image is preferred under a quote in portrait; `None` = unassessed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quotiness: Option<Quotiness>,
+    pub portrait_quotiness: Option<Quotiness>,
+    /// As [`GalleryEntry::portrait_quotiness`], for landscape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landscape_quotiness: Option<Quotiness>,
     /// Quote regions in portrait frame coordinates. `None` = unassessed (the device uses the
     /// implicit centre region), `Some(empty)` = no-quote, otherwise those regions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -566,6 +569,14 @@ pub enum Quotiness {
 }
 
 impl GalleryEntry {
+    /// Quotiness for orientation `o`; `None` = unassessed (normal).
+    pub fn quotiness(&self, o: Orientation) -> Option<Quotiness> {
+        match o {
+            Orientation::Portrait => self.portrait_quotiness,
+            Orientation::Landscape => self.landscape_quotiness,
+        }
+    }
+
     /// The rev for `o`, if that orientation exists.
     pub fn rev(&self, o: Orientation) -> Option<&str> {
         match o {
@@ -674,15 +685,17 @@ mod tests {
             serde_json::from_str(r#"{"id":"ab12","portrait":"01","quote":"off"}"#).unwrap();
         assert_eq!(
             (
-                old.quotiness,
+                old.quotiness(Orientation::Portrait),
+                old.quotiness(Orientation::Landscape),
                 old.regions(Orientation::Portrait),
                 old.regions(Orientation::Landscape)
             ),
-            (None, None, None)
+            (None, None, None, None)
         );
         let e = GalleryEntry {
             id: "ab12".into(),
-            quotiness: Some(Quotiness::High),
+            portrait_quotiness: Some(Quotiness::High),
+            landscape_quotiness: Some(Quotiness::Low),
             portrait_regions: Some(vec![Region {
                 x0: 0,
                 y0: 750,
@@ -696,10 +709,11 @@ mod tests {
         let j = serde_json::to_string(&e).unwrap();
         assert_eq!(
             j,
-            r#"{"id":"ab12","quotiness":"high","portrait_regions":[{"x0":0,"y0":750,"x1":1000,"y1":1000,"weight":2}],"landscape_regions":[]}"#
+            r#"{"id":"ab12","portrait_quotiness":"high","landscape_quotiness":"low","portrait_regions":[{"x0":0,"y0":750,"x1":1000,"y1":1000,"weight":2}],"landscape_regions":[]}"#
         );
         assert_eq!(serde_json::from_str::<GalleryEntry>(&j).unwrap(), e);
         assert_eq!(e.regions(Orientation::Landscape), Some(&[][..]));
+        assert_eq!(e.quotiness(Orientation::Landscape), Some(Quotiness::Low));
         let r: Region = serde_json::from_str(r#"{"x0":1,"y0":2,"x1":3,"y1":4}"#).unwrap();
         assert_eq!(r.weight, 1);
         assert!(r.valid());

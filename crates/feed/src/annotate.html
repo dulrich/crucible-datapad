@@ -31,6 +31,7 @@
     <span class="grp">Box weight <button class="w" data-w="1">1</button><button class="w" data-w="2">2</button><button class="w" data-w="3">3</button><button id="del">Delete box</button></span>
     <span class="grp" id="land">Landscape
       <select id="lok"><option value="">unset</option><option value="1">ok</option><option value="0">not ok</option></select>
+      fit <select id="fit"><option value="0">crop</option><option value="90">rotate &#8635;</option><option value="270">rotate &#8634;</option></select>
       crop <input type="range" id="crop" min="0" max="1000" step="1" value="500"> <span id="cropv">500</span></span>
     <span class="grp"><button id="pre">Pre-label</button><button id="save">Save</button></span>
   </div>
@@ -48,7 +49,10 @@ let drag = null;
 function msg(t, isErr) { const m = $("msg"); m.textContent = t || ""; m.className = isErr ? "err" : ""; }
 function meta(name) { return images[name] || (images[name] = {}); }
 function cur() { return meta(sel); }
-function sub() { const m = cur(); return m[orient] || (m[orient] = {}); }
+function migrate(m) { if (!m.quotiness) return; for (const o of ["portrait", "landscape"]) { const s = m[o] || (m[o] = {}); if (!s.quotiness) s.quotiness = m.quotiness; } delete m.quotiness; }
+function subo(o) { const m = cur(); migrate(m); return m[o] || (m[o] = {}); }
+function sub() { return subo(orient); }
+function qOf(m, o) { return (m[o] && m[o].quotiness) || m.quotiness || ""; }
 function regions() { const m = cur()[orient]; return m ? m.regions : undefined; }
 function setRegions(r) { const s = sub(); if (r === undefined) delete s.regions; else s.regions = r; dirty = true; }
 function clamp(v) { return Math.max(0, Math.min(1000, Math.round(v))); }
@@ -69,7 +73,9 @@ async function api(method, url, body) {
 function tagFor(n) {
   const m = images[n] || {};
   const a = (o) => !m[o] || m[o].regions === undefined ? "?" : (m[o].regions.length ? m[o].regions.length : "no");
-  return "P:" + a("portrait") + " L:" + a("landscape") + (m.quotiness ? " " + m.quotiness : "");
+  const q = (o) => qOf(m, o) || "-";
+  const fit = m.landscape && m.landscape.rotate ? "rot" + m.landscape.rotate : "crop";
+  return "P:" + a("portrait") + " " + q("portrait") + " L:" + a("landscape") + " " + fit + " " + q("landscape");
 }
 function drawList() {
   const l = $("list"); l.textContent = "";
@@ -86,7 +92,7 @@ function drawList() {
 
 function frameUrl() {
   let u = "/api/frame/" + encodeURIComponent(sel) + "/" + orient + ".png";
-  if (orient === "landscape") u += "?crop=" + $("crop").value;
+  if (orient === "landscape") u += "?rotate=" + $("fit").value + "&crop=" + $("crop").value;
   return u;
 }
 function loadFrame() {
@@ -102,11 +108,13 @@ function syncControls() {
   const m = cur();
   $("oP").className = orient === "portrait" ? "on" : "";
   $("oL").className = orient === "landscape" ? "on" : "";
-  $("quot").value = m.quotiness || "";
+  $("quot").value = qOf(m, orient);
   $("land").style.display = orient === "landscape" ? "" : "none";
   const l = m.landscape || {};
   $("lok").value = l.ok === undefined ? "" : (l.ok ? "1" : "0");
   $("crop").value = l.crop === undefined ? 500 : l.crop;
+  $("fit").value = l.rotate ? String(l.rotate) : "0";
+  $("crop").disabled = !!l.rotate;
   $("cropv").textContent = $("crop").value;
   $("noq").className = regions() && regions().length === 0 ? "on" : "";
   $("unas").className = regions() === undefined ? "on" : "";
@@ -200,15 +208,21 @@ cv.addEventListener("pointerup", () => {
 
 $("oP").onclick = () => setOrient("portrait");
 $("oL").onclick = () => setOrient("landscape");
-$("quot").onchange = () => { if (!sel) return; const v = $("quot").value; if (v) cur().quotiness = v; else delete cur().quotiness; dirty = true; drawList(); };
+$("quot").onchange = () => { if (!sel) return; const v = $("quot").value, s = sub(); if (v) s.quotiness = v; else delete s.quotiness; dirty = true; drawList(); };
 $("noq").onclick = () => { if (!sel) return; setRegions([]); box = -1; drawList(); syncControls(); draw(); };
 $("unas").onclick = () => { if (!sel) return; setRegions(undefined); box = -1; drawList(); syncControls(); draw(); };
 $("del").onclick = () => { const r = regions(); if (!r || !r[box]) return; const n = r.slice(); n.splice(box, 1); setRegions(n); box = -1; drawList(); syncControls(); draw(); };
 document.addEventListener("keydown", (e) => { if ((e.key === "Delete" || e.key === "Backspace") && document.activeElement === document.body) { e.preventDefault(); $("del").onclick(); } });
 document.querySelectorAll(".w").forEach((b) => b.onclick = () => { const r = regions(); if (!r || !r[box]) return; r[box].weight = +b.dataset.w; dirty = true; syncControls(); draw(); });
-$("lok").onchange = () => { if (!sel) return; const v = $("lok").value, l = cur().landscape || (cur().landscape = {}); if (v === "") delete l.ok; else l.ok = v === "1"; dirty = true; };
+$("lok").onchange = () => { if (!sel) return; const v = $("lok").value, l = subo("landscape"); if (v === "") delete l.ok; else l.ok = v === "1"; dirty = true; };
 $("crop").oninput = () => { $("cropv").textContent = $("crop").value; };
-$("crop").onchange = () => { if (!sel) return; (cur().landscape || (cur().landscape = {})).crop = +$("crop").value; dirty = true; loadFrame(); };
+$("crop").onchange = () => { if (!sel) return; subo("landscape").crop = +$("crop").value; dirty = true; loadFrame(); };
+$("fit").onchange = () => {
+  if (!sel) return;
+  const l = subo("landscape"), v = +$("fit").value;
+  if (v) l.rotate = v; else delete l.rotate;
+  dirty = true; drawList(); syncControls(); loadFrame();
+};
 
 function gridPng() {
   const [nc, nr] = orient === "portrait" ? [6, 8] : [8, 6];
@@ -235,7 +249,7 @@ $("pre").onclick = async () => {
   try {
     const p = await api("POST", "/api/prelabel/" + encodeURIComponent(sel) + "/" + orient, { png_b64: gridPng() });
     setRegions((p.regions || []).map((g) => ({ x0: clamp(g.x0), y0: clamp(g.y0), x1: clamp(g.x1), y1: clamp(g.y1), weight: g.weight || 1 })));
-    if (p.quotiness) cur().quotiness = p.quotiness;
+    if (p.quotiness) sub().quotiness = p.quotiness;
     box = -1; drawList(); syncControls(); draw();
     msg("Proposal: " + (p.subject || "?") + " (" + (p.regions || []).length + " regions). Edit, then Save.");
   } catch (e) { msg("Pre-label failed: " + e.message, true); }
@@ -247,15 +261,18 @@ $("save").onclick = async () => {
   for (const n of files) {
     const m = images[n]; if (!m) continue;
     const e = {};
-    if (m.quotiness) e.quotiness = m.quotiness;
-    if (m.portrait && m.portrait.regions !== undefined) e.portrait = { regions: m.portrait.regions };
-    if (m.landscape) {
-      const l = {};
-      if (m.landscape.ok !== undefined) l.ok = m.landscape.ok;
-      if (m.landscape.crop !== undefined) l.crop = m.landscape.crop;
-      if (m.landscape.regions !== undefined) l.regions = m.landscape.regions;
-      if (Object.keys(l).length) e.landscape = l;
-    }
+    // per-orientation only: a top-level quotiness (older saves) folds into each orientation
+    const p = {};
+    if (qOf(m, "portrait")) p.quotiness = qOf(m, "portrait");
+    if (m.portrait && m.portrait.regions !== undefined) p.regions = m.portrait.regions;
+    if (Object.keys(p).length) e.portrait = p;
+    const ml = m.landscape || {}, l = {};
+    if (qOf(m, "landscape")) l.quotiness = qOf(m, "landscape");
+    if (ml.rotate) l.rotate = ml.rotate;
+    if (ml.ok !== undefined) l.ok = ml.ok;
+    if (ml.crop !== undefined) l.crop = ml.crop;
+    if (ml.regions !== undefined) l.regions = ml.regions;
+    if (Object.keys(l).length) e.landscape = l;
     if (Object.keys(e).length) out[n] = e;
   }
   try { await api("POST", "/api/save", { version: 2, images: out }); dirty = false; msg("Saved."); }

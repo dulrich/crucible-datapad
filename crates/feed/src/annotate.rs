@@ -7,7 +7,7 @@
 //! also needs the per-process page token (header `X-Annotate-Token`) and, when an `Origin` is
 //! sent, the same origin. Anything else is a 403.
 
-use crate::away::{encode_for, gallery_files, pgm_header};
+use crate::away::{encode_for, encode_landscape, gallery_files, pgm_header};
 use crate::manifest::{
     parse_manifest, read_manifest, to_json, DEFAULT_CROP, GALLERY_MANIFEST, MAX_MANIFEST_BYTES,
 };
@@ -567,25 +567,39 @@ fn frame(ctx: &Ctx, rest: &str, query: Option<&str>) -> Resp {
     let Some((name, path)) = lookup(ctx, seg) else {
         return err(404, "no such image");
     };
-    let crop = match query
-        .into_iter()
-        .flat_map(|q| q.split('&'))
-        .find_map(|kv| kv.strip_prefix("crop="))
-    {
+    let param = |key: &str| {
+        query
+            .into_iter()
+            .flat_map(|q| q.split('&'))
+            .find_map(|kv| kv.strip_prefix(key))
+    };
+    let meta = (o == Orientation::Landscape).then(|| {
+        let (m, _) = read_manifest(&ctx.gallery, &names(&ctx.gallery));
+        m.images.get(&name).cloned().unwrap_or_default()
+    });
+    let crop = match param("crop=") {
         Some(v) => match v.parse::<u16>() {
             Ok(c) if c <= 1000 => c,
             _ => return err(400, "crop must be 0..1000"),
         },
-        None if o == Orientation::Landscape => {
-            let (m, _) = read_manifest(&ctx.gallery, &names(&ctx.gallery));
-            m.images.get(&name).map_or(DEFAULT_CROP, |i| i.crop())
-        }
-        None => DEFAULT_CROP,
+        None => meta.as_ref().map_or(DEFAULT_CROP, |i| i.crop()),
+    };
+    // `?rotate=0|90|270` (0 = crop); absent = the manifest's rotate. Portrait ignores it.
+    let rotate = match param("rotate=") {
+        Some("0") => None,
+        Some("90") => Some(90),
+        Some("270") => Some(270),
+        Some(_) => return err(400, "rotate must be 0, 90 or 270"),
+        None => meta.as_ref().and_then(|i| i.rotate()),
     };
     let Ok(bytes) = std::fs::read(&path) else {
         return err(404, "unreadable image");
     };
-    match encode_for(&bytes, o, crop).and_then(|p| pgm_to_png(&p)) {
+    let pgm = match o {
+        Orientation::Portrait => encode_for(&bytes, o, DEFAULT_CROP),
+        Orientation::Landscape => encode_landscape(&bytes, crop, rotate),
+    };
+    match pgm.and_then(|p| pgm_to_png(&p)) {
         Some(png) => Resp {
             status: 200,
             ctype: "image/png",
@@ -970,7 +984,19 @@ mod tests {
         let files = names(&d);
         let (m, w) = parse_manifest(&saved, Some(&files));
         assert!(w.is_empty());
-        assert_eq!(m, parse_manifest(V2.as_bytes(), Some(&files)).0);
+        // a top-level quotiness is migrated into both orientations on save
+        let orig = parse_manifest(V2.as_bytes(), Some(&files)).0;
+        assert_eq!(m.images["a.png"].quotiness, None);
+        for o in Orientation::ALL {
+            assert_eq!(
+                m.images["a.png"].quotiness(o),
+                orig.images["a.png"].quotiness(o)
+            );
+            assert_eq!(
+                m.images["a.png"].regions(o),
+                orig.images["a.png"].regions(o)
+            );
+        }
         assert_eq!(handle(&c, &post("/api/save", V2.as_bytes())).status, 200);
         assert_eq!(
             fs::read_to_string(&bak).unwrap(),
@@ -986,7 +1012,9 @@ mod tests {
         // the listing returns what was saved
         let l: Value =
             serde_json::from_slice(&handle(&c, &req("GET", "/api/images", &[], b"")).body).unwrap();
-        assert_eq!(l["manifest"]["images"]["a.png"]["quotiness"], "high");
+        let a = &l["manifest"]["images"]["a.png"];
+        assert_eq!(a["portrait"]["quotiness"], "high");
+        assert_eq!(a["landscape"]["quotiness"], "high");
     }
 
     #[test]
@@ -1037,6 +1065,29 @@ mod tests {
             assert_eq!(handle(&c, &req("GET", p, &[], b"")).status, 404, "{p}");
         }
         let bad = req("GET", "/api/frame/b.png/landscape.png?crop=2000", &[], b"");
+        assert_eq!(handle(&c, &bad).status, 400);
+        let dims = |p: &str| {
+            let r = handle(&c, &req("GET", p, &[], b""));
+            assert_eq!(r.status, 200, "{p}");
+            let im = image::load_from_memory(&r.body).unwrap();
+            (
+                image::GenericImageView::width(&im),
+                image::GenericImageView::height(&im),
+            )
+        };
+        assert_eq!(
+            dims("/api/frame/b.png/landscape.png?rotate=90"),
+            (1448, 1072)
+        );
+        assert_eq!(
+            dims("/api/frame/b.png/landscape.png?rotate=270&crop=0"),
+            (1448, 1072)
+        );
+        assert_eq!(
+            dims("/api/frame/b.png/landscape.png?rotate=0"),
+            (1448, 1072)
+        );
+        let bad = req("GET", "/api/frame/b.png/landscape.png?rotate=45", &[], b"");
         assert_eq!(handle(&c, &bad).status, 400);
     }
 
