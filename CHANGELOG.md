@@ -4,6 +4,15 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.3.0 — 2026-11-14
+
+- datapad: the away screen skips quotes too long to fit the current orientation (portrait 10 lines, landscape 7) and logs how many it skipped, instead of overflowing the box.
+- datapad: each gallery image can place its quote at the top, centre or bottom of the screen, or show no quote (`off`); the bottom anchor sits just above the "Left at" chip.
+- datapad-feed: per-image quote anchors come from an optional `<gallery>/gallery.json` manifest (`{"<file name>": {"quote": "top|centre|bottom|off"}}`); bad entries are logged once and ignored. 0.2.0 devices ignore the new field.
+- datapad-feed: the away builder logs only when something changes, keeps the last good quote list when the vault is unavailable, and drops editorial (prose) quote sources.
+- datapad-feed: `/fleet.json` is served from a background producer thread, so requests stay prompt when Command Center is slow or down.
+- deploy.sh builds the device binaries before copying, prints the deployed build id, and warns on a dirty build.
+
 ## 0.2.0 — 2026-11-13
 
 - datapad: the away screen gains modes set in `config.json` `away.mode`: `gallery` (full-screen images from the exporter with a "Left at" chip), `quote` (a 3-2-1 quote with attribution), and `gallery+quote` (the quote in a faded box over the image). The default stays `none`, so the away screen is unchanged until you opt in.
