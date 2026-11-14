@@ -79,6 +79,9 @@ fn main() -> ExitCode {
         Ok(Action::Probe { socket, sources }) => {
             probe_views(&socket, &sources, now_secs()).map(|s| print!("{s}"))
         }
+        Ok(Action::ImageTrial { sources, out }) => {
+            datapad_feed::bundle::run_trial(&sources, &out).map(|s| print!("{s}"))
+        }
         Err(e) => Err(e),
     };
     match result {

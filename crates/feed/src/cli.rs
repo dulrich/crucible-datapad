@@ -4,6 +4,7 @@ use crate::bundle::{default_sources, parse_source, Source};
 use std::path::PathBuf;
 
 pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL] [--source SPEC]...\n\
+\x20      datapad-feed image-trial SRC... --out DIR\n\
 \x20      datapad-feed [--help | --build | --version]\n\
 \n\
 Serves the unread reading lists from the crucible-vault daemon as bearer-authenticated JSON for\n\
@@ -23,6 +24,9 @@ and GET /fleet.json (a short Command Center fleet summary, cached 30 s).\n\
   --socket PATH    cv daemon socket (default $CV_SOCKET, else $XDG_RUNTIME_DIR/crucible-vault/daemon.sock)\n\
   --fleet-url URL  Command Center fleet endpoint (default http://127.0.0.1:4730/api/fleet)\n\
   probe-views      print per-view row counts from the cv daemon (aggregate counts only)\n\
+  image-trial      write DIR/<name>-trial.pgm per SRC: a 1072x1448 sheet tiling 6 e-ink encoder variants\n\
+                   (r1c1 = current default) and print a legend of tile position -> options\n\
+  --out DIR        image-trial output directory (required)\n\
   --help           print this usage and exit\n\
   --build          print the tool-scoped build id and exit\n\
   --version        print the name, semver and build id and exit\n";
@@ -38,6 +42,10 @@ pub enum Action {
     Probe {
         socket: PathBuf,
         sources: Vec<Source>,
+    },
+    ImageTrial {
+        sources: Vec<PathBuf>,
+        out: PathBuf,
     },
 }
 
@@ -96,6 +104,30 @@ impl Env {
     }
 }
 
+/// `image-trial SRC... --out DIR`: positional sources, required `--out`, nothing else.
+fn parse_trial(rest: &[String]) -> Result<Action, String> {
+    let mut sources = Vec::new();
+    let mut out = None;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        if a == "--out" {
+            let v = it.next().ok_or("--out needs a value")?;
+            out = Some(PathBuf::from(v));
+        } else if a.starts_with('-') {
+            return Err(format!(
+                "image-trial accepts only SRC... and --out (got {a:?})"
+            ));
+        } else {
+            sources.push(PathBuf::from(a));
+        }
+    }
+    if sources.is_empty() {
+        return Err("image-trial needs at least one source image".into());
+    }
+    let out = out.ok_or("image-trial needs --out DIR")?;
+    Ok(Action::ImageTrial { sources, out })
+}
+
 /// `--help` wins over `--build`, which wins over `--version`, which win over any subcommand.
 pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
     let has = |f: &str| args.iter().any(|a| a == f);
@@ -111,6 +143,9 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
     let (cmd, rest) = args
         .split_first()
         .ok_or_else(|| "missing subcommand (try --help)".to_string())?;
+    if cmd == "image-trial" {
+        return parse_trial(rest);
+    }
     let mut bind = None;
     let mut vault = None;
     let mut token_file = None;
@@ -238,5 +273,27 @@ mod tests {
         assert!(decide(&v(&["serve", "--bind"]), &env()).is_err());
         assert!(decide(&v(&["serve", "--nope", "x"]), &env()).is_err());
         assert!(decide(&v(&["probe-views", "--bind", "x"]), &env()).is_err());
+    }
+
+    #[test]
+    fn image_trial_args() {
+        assert_eq!(
+            decide(
+                &v(&["image-trial", "a.png", "--out", "/o", "b.jpg"]),
+                &env()
+            ),
+            Ok(Action::ImageTrial {
+                sources: vec!["a.png".into(), "b.jpg".into()],
+                out: "/o".into()
+            })
+        );
+        assert!(decide(&v(&["image-trial", "a.png"]), &env()).is_err());
+        assert!(decide(&v(&["image-trial", "--out", "/o"]), &env()).is_err());
+        assert!(decide(&v(&["image-trial", "a.png", "--out"]), &env()).is_err());
+        assert!(decide(
+            &v(&["image-trial", "a.png", "--out", "/o", "--bind", "x"]),
+            &env()
+        )
+        .is_err());
     }
 }

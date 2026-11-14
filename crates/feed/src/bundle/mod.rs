@@ -5,13 +5,18 @@
 mod build;
 mod image;
 mod select;
+mod trial;
 
 pub use build::{build_with, item_id, item_rev, NoteCache, NOTE_CACHE_MAX_AGE};
-pub use image::{dither16, encode_pgm, MAX_IMAGES_PER_ITEM, MAX_IMG_H, MAX_IMG_W};
+pub use image::{
+    dither, dither16, encode_pgm, encode_pgm_with, render_gray, Dither, EncodeOpts, Fit, Tone,
+    MAX_IMAGES_PER_ITEM, MAX_IMG_H, MAX_IMG_W,
+};
 pub use select::{
     candidates, day_note_paths, default_sources, merge, parse_source, row_counts, row_is_open,
     sort_created_desc, Source,
 };
+pub use trial::{run_trial, trial_layout, trial_sheet, variants, SHEET_H, SHEET_W};
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};

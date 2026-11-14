@@ -18,34 +18,207 @@ const ATTACH_SCAN_DEPTH: usize = 4;
 
 /// Floyd-Steinberg dither of 8-bit luma to 16 levels (multiples of 17), in place.
 pub fn dither16(px: &mut [u8], w: usize, h: usize) {
-    let mut err = vec![0i32; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            let want = (i32::from(px[i]) + err[i]).clamp(0, 255);
-            let q = ((want + 8) / 17) * 17;
-            px[i] = q as u8;
-            let e = want - q;
-            if x + 1 < w {
-                err[i + 1] += e * 7 / 16;
-            }
-            if y + 1 < h {
-                if x > 0 {
-                    err[i + w - 1] += e * 3 / 16;
+    dither(px, w, h, Dither::FloydSteinberg);
+}
+
+/// Dither algorithm for the 16-level quantiser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dither {
+    /// Nearest of the 16 levels, no diffusion.
+    None,
+    FloydSteinberg,
+    /// 4x4 ordered (Bayer) matrix.
+    Bayer,
+    /// Atkinson: diffuses only 6/8 of the error, so extremes are crisper.
+    Atkinson,
+}
+
+impl Dither {
+    pub fn name(self) -> &'static str {
+        match self {
+            Dither::None => "none",
+            Dither::FloydSteinberg => "floyd-steinberg",
+            Dither::Bayer => "bayer4",
+            Dither::Atkinson => "atkinson",
+        }
+    }
+}
+
+/// How the decoded image meets the box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// Scale down to fit inside the box, keep aspect, never upscale.
+    Fit,
+    /// Scale (up or down) to cover the box, then centre-crop: output is exactly the box.
+    Cover,
+}
+
+/// Tone curve applied to luma before sharpening and quantising. `gamma > 1` lightens
+/// midtones (`v^(1/gamma)`); `contrast` scales around mid-grey. 1.0/1.0 is an exact no-op.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tone {
+    pub gamma: f32,
+    pub contrast: f32,
+}
+
+impl Tone {
+    pub const IDENTITY: Tone = Tone {
+        gamma: 1.0,
+        contrast: 1.0,
+    };
+
+    fn is_identity(&self) -> bool {
+        self.gamma == 1.0 && self.contrast == 1.0
+    }
+
+    fn lut(&self) -> [u8; 256] {
+        let mut lut = [0u8; 256];
+        for (i, o) in lut.iter_mut().enumerate() {
+            let v = (i as f32 / 255.0).powf(1.0 / self.gamma);
+            let v = (v - 0.5) * self.contrast + 0.5;
+            *o = (v * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        lut
+    }
+}
+
+/// Encoder options. `Default` is exactly the shipped behaviour (992x800 fit box, Triangle
+/// filter, identity tone, Floyd-Steinberg, no sharpen).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EncodeOpts {
+    pub box_w: u32,
+    pub box_h: u32,
+    pub fit: Fit,
+    pub tone: Tone,
+    /// Unsharp-mask amount (0.5 = light) applied after tone, before dithering.
+    pub sharpen: Option<f32>,
+    pub dither: Dither,
+}
+
+impl Default for EncodeOpts {
+    fn default() -> Self {
+        EncodeOpts {
+            box_w: MAX_IMG_W,
+            box_h: MAX_IMG_H,
+            fit: Fit::Fit,
+            tone: Tone::IDENTITY,
+            sharpen: None,
+            dither: Dither::FloydSteinberg,
+        }
+    }
+}
+
+impl EncodeOpts {
+    /// One-line description for the trial legend.
+    pub fn describe(&self) -> String {
+        let mut s = format!(
+            "dither={} gamma={} contrast={}",
+            self.dither.name(),
+            self.tone.gamma,
+            self.tone.contrast
+        );
+        match self.sharpen {
+            Some(a) => s.push_str(&format!(" sharpen={a}")),
+            None => s.push_str(" sharpen=off"),
+        }
+        s
+    }
+}
+
+const BAYER4: [[i32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+fn quant(v: i32) -> i32 {
+    ((v.clamp(0, 255) + 8) / 17) * 17
+}
+
+/// Quantises 8-bit luma to 16 levels (multiples of 17), in place.
+pub fn dither(px: &mut [u8], w: usize, h: usize, algo: Dither) {
+    match algo {
+        Dither::None => px.iter_mut().for_each(|p| *p = quant(i32::from(*p)) as u8),
+        Dither::Bayer => {
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (BAYER4[y % 4][x % 4] * 17 + 8) / 16 - 8;
+                    let p = &mut px[y * w + x];
+                    *p = quant(i32::from(*p) + off) as u8;
                 }
-                err[i + w] += e * 5 / 16;
-                if x + 1 < w {
-                    err[i + w + 1] += e / 16;
+            }
+        }
+        Dither::FloydSteinberg => {
+            let mut err = vec![0i32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = y * w + x;
+                    let want = (i32::from(px[i]) + err[i]).clamp(0, 255);
+                    let q = ((want + 8) / 17) * 17;
+                    px[i] = q as u8;
+                    let e = want - q;
+                    if x + 1 < w {
+                        err[i + 1] += e * 7 / 16;
+                    }
+                    if y + 1 < h {
+                        if x > 0 {
+                            err[i + w - 1] += e * 3 / 16;
+                        }
+                        err[i + w] += e * 5 / 16;
+                        if x + 1 < w {
+                            err[i + w + 1] += e / 16;
+                        }
+                    }
+                }
+            }
+        }
+        Dither::Atkinson => {
+            let mut err = vec![0i32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = y * w + x;
+                    let want = (i32::from(px[i]) + err[i]).clamp(0, 255);
+                    let q = ((want + 8) / 17) * 17;
+                    px[i] = q as u8;
+                    let e = (want - q) / 8;
+                    for (dx, dy) in [(1i64, 0i64), (2, 0), (-1, 1), (0, 1), (1, 1), (0, 2)] {
+                        let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                        if nx >= 0 && (nx as usize) < w && (ny as usize) < h {
+                            err[ny as usize * w + nx as usize] += e;
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-/// Decodes `bytes`, scales to fit 992x800 (no upscale), composites alpha over white,
-/// dithers to 16 grays and returns `(w, h, PGM P5 bytes)`.
-pub fn encode_pgm(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+/// Unsharp mask with a 3x3 box blur: `p + amount * (p - blur)`, edges clamped.
+fn sharpen(px: &mut [u8], w: usize, h: usize, amount: f32) {
+    let src = px.to_vec();
+    let at = |x: i64, y: i64| -> i32 {
+        let xx = x.clamp(0, w as i64 - 1) as usize;
+        let yy = y.clamp(0, h as i64 - 1) as usize;
+        i32::from(src[yy * w + xx])
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = 0;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    sum += at(x as i64 + dx, y as i64 + dy);
+                }
+            }
+            let c = i32::from(src[y * w + x]) as f32;
+            let blur = sum as f32 / 9.0;
+            px[y * w + x] = (c + amount * (c - blur)).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Decodes `bytes` and runs the pipeline decode -> resize -> alpha-over-white composite ->
+/// tone -> sharpen -> dither. Returns `(w, h, 16-level luma pixels)`.
+pub fn render_gray(bytes: &[u8], o: &EncodeOpts) -> Option<(u32, u32, Vec<u8>)> {
     use image::ImageReader;
+    if o.box_w == 0 || o.box_h == 0 {
+        return None;
+    }
     let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -55,8 +228,14 @@ pub fn encode_pgm(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
     let mut img = reader.decode().ok()?;
-    if img.width() > MAX_IMG_W || img.height() > MAX_IMG_H {
-        img = img.resize(MAX_IMG_W, MAX_IMG_H, image::imageops::FilterType::Triangle);
+    let filter = image::imageops::FilterType::Triangle;
+    match o.fit {
+        Fit::Fit => {
+            if img.width() > o.box_w || img.height() > o.box_h {
+                img = img.resize(o.box_w, o.box_h, filter);
+            }
+        }
+        Fit::Cover => img = img.resize_to_fill(o.box_w, o.box_h, filter),
     }
     let la = img.to_luma_alpha8();
     let (w, h) = (la.width(), la.height());
@@ -70,10 +249,29 @@ pub fn encode_pgm(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             ((l * a + 255 * (255 - a) + 127) / 255) as u8
         })
         .collect();
-    dither16(&mut px, w as usize, h as usize);
+    if !o.tone.is_identity() {
+        let lut = o.tone.lut();
+        px.iter_mut().for_each(|p| *p = lut[usize::from(*p)]);
+    }
+    if let Some(a) = o.sharpen {
+        sharpen(&mut px, w as usize, h as usize, a);
+    }
+    dither(&mut px, w as usize, h as usize, o.dither);
+    Some((w, h, px))
+}
+
+/// [`render_gray`] wrapped as a PGM P5 file: `(w, h, PGM bytes)`.
+pub fn encode_pgm_with(bytes: &[u8], o: &EncodeOpts) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h, px) = render_gray(bytes, o)?;
     let mut out = format!("P5\n{w} {h}\n255\n").into_bytes();
     out.extend_from_slice(&px);
     Some((w, h, out))
+}
+
+/// Decodes `bytes`, scales to fit 992x800 (no upscale), composites alpha over white,
+/// dithers to 16 grays and returns `(w, h, PGM P5 bytes)`.
+pub fn encode_pgm(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    encode_pgm_with(bytes, &EncodeOpts::default())
 }
 
 fn join_rel(dir: &str, p: &str) -> String {
@@ -272,5 +470,75 @@ mod tests {
         dither16(&mut px, 16, 16);
         assert!(px.iter().all(|v| v % 17 == 0));
         assert_eq!((px[0], px[255]), (0, 255));
+    }
+
+    fn fnv1a(b: &[u8]) -> u64 {
+        b.iter().fold(0xcbf29ce484222325u64, |h, &x| {
+            (h ^ u64::from(x)).wrapping_mul(0x100000001b3)
+        })
+    }
+
+    /// Deterministic 1200x900 RGBA source with a partially transparent region (resize + alpha).
+    fn synth_png() -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(1200, 900, |x, y| {
+            let a = if (300..700).contains(&x) && (200..500).contains(&y) {
+                ((x + y) % 200) as u8
+            } else {
+                255
+            };
+            image::Rgba([
+                (x * 255 / 1199) as u8,
+                (y * 255 / 899) as u8,
+                ((x * y) % 251) as u8,
+                a,
+            ])
+        });
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn default_encode_is_byte_identical_to_pinned_hash() {
+        // Hash captured on the pre-refactor encode_pgm (commit 7a457f0).
+        let src = synth_png();
+        let (w, h, pgm) = encode_pgm(&src).unwrap();
+        assert_eq!((w, h), (992, 744));
+        assert_eq!(fnv1a(&pgm), 0x53eddccce90952c8);
+        let (w2, h2, pgm2) = encode_pgm_with(&src, &EncodeOpts::default()).unwrap();
+        assert_eq!((w2, h2, pgm2), (w, h, pgm));
+    }
+
+    #[test]
+    fn every_dither_emits_sixteen_levels() {
+        for d in [
+            Dither::None,
+            Dither::FloydSteinberg,
+            Dither::Bayer,
+            Dither::Atkinson,
+        ] {
+            let mut px: Vec<u8> = (0..64 * 64)
+                .map(|i| (i * 255 / (64 * 64 - 1)) as u8)
+                .collect();
+            dither(&mut px, 64, 64, d);
+            assert!(px.iter().all(|v| v % 17 == 0), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn cover_crops_to_exact_box() {
+        let src = synth_png();
+        for (bw, bh) in [(500, 300), (300, 500), (2000, 1500)] {
+            let o = EncodeOpts {
+                box_w: bw,
+                box_h: bh,
+                fit: Fit::Cover,
+                ..EncodeOpts::default()
+            };
+            let (w, h, px) = render_gray(&src, &o).unwrap();
+            assert_eq!((w, h), (bw, bh));
+            assert_eq!(px.len(), (bw * bh) as usize);
+        }
     }
 }
