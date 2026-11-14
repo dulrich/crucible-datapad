@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use feeds::cache::{write_atomic, Cache};
 use feeds::http::get_with;
-use feeds::models::{away_image_src, valid_item_id, AwayIndex, Orientation as Wire};
+use feeds::models::{away_image_src, valid_item_id, AwayIndex, Orientation as Wire, QuoteAnchor};
 use ui::AwayContent;
 
 use crate::config::AwayMode;
@@ -251,6 +251,7 @@ pub fn load_content(
     cache: &Cache,
     o: screen::Orientation,
     next: u32,
+    fonts: &ui::Fonts,
 ) -> AwayContent {
     if mode == AwayMode::None {
         return AwayContent::default();
@@ -270,26 +271,47 @@ pub fn load_content(
         .gallery
         .iter()
         .filter(|g| valid_item_id(&g.id) && g.rev(wo).is_some())
-        .map(|g| dir.join(file_name(&g.id, wo)))
-        .filter(|p| regular_file(p))
+        .map(|g| (g, dir.join(file_name(&g.id, wo))))
+        .filter(|(_, p)| regular_file(p))
         .collect();
-    let quotes: Vec<_> = index
+    let all_quotes = index
         .quotes
         .iter()
         .filter(|q| !q.text.trim().is_empty())
+        .count();
+    let quotes: Vec<_> = index
+        .quotes
+        .iter()
+        .filter(|q| ui::quote_fits(fonts, o, q))
         .collect();
+    let too_long = all_quotes - quotes.len();
+    if too_long > 0 {
+        logf!(
+            "away: skipped {too_long} of {all_quotes} quotes as too long for {}",
+            wo.name()
+        );
+    }
     let sel = select(mode, next, paths.len(), quotes.len());
-    let image = sel.image.and_then(|i| {
-        let bytes = std::fs::read(&paths[i]).ok()?;
+    let picked = sel.image.map(|i| &paths[i]);
+    let image = picked.and_then(|(_, path)| {
+        let bytes = std::fs::read(path).ok()?;
         match ui::parse_pgm(&bytes) {
             Some((w, h, _)) if (w, h) == wo.size() => Some(bytes),
             _ => {
-                logf!("away: {} is not a {:?} P5", paths[i].display(), wo.size());
+                logf!("away: {} is not a {:?} P5", path.display(), wo.size());
                 None
             }
         }
     });
-    let quote = sel.quote.map(|i| quotes[i].clone());
+    let anchor = match (&image, picked) {
+        (Some(_), Some((g, _))) => g.quote.unwrap_or(QuoteAnchor::Centre),
+        _ => QuoteAnchor::Centre,
+    };
+    let mut quote = sel.quote.map(|i| quotes[i].clone());
+    if anchor == QuoteAnchor::Off && quote.is_some() {
+        logf!("away: image is marked quote off; showing the image only");
+        quote = None;
+    }
     if mode.wants_image() && image.is_none() {
         logf!(
             "away: {mode:?} mode, no cached image for {}; showing {}",
@@ -311,7 +333,11 @@ pub fn load_content(
             }
         );
     }
-    AwayContent { image, quote }
+    AwayContent {
+        image,
+        quote,
+        anchor,
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +345,7 @@ mod tests {
     use super::*;
     use feeds::models::{GalleryEntry, Quote};
     use std::path::PathBuf;
+    use ui::Fonts;
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("datapad-away-{tag}-{}", std::process::id()));
@@ -423,10 +450,10 @@ mod tests {
         let p = screen::Orientation::Portrait;
         // Nothing cached: gallery falls back to none, gallery+quote to the quote.
         assert_eq!(
-            load_content(AwayMode::Gallery, &cache, p, 0),
+            load_content(AwayMode::Gallery, &cache, p, 0, &Fonts::embedded()),
             AwayContent::default()
         );
-        let c = load_content(AwayMode::GalleryQuote, &cache, p, 1);
+        let c = load_content(AwayMode::GalleryQuote, &cache, p, 1, &Fonts::embedded());
         assert!(c.image.is_none());
         assert_eq!(c.quote.unwrap().text, "q1", "blank quotes are skipped");
         // Cached: b and c have portrait files, a does not -> [b, c]; next=1 -> c.
@@ -435,20 +462,118 @@ mod tests {
         std::fs::write(dir.join("b-portrait.pgm"), pgm(Wire::Portrait)).unwrap();
         std::fs::write(dir.join("c-portrait.pgm"), b"P5\n1 1\n255\n\x00").unwrap();
         std::fs::write(dir.join("a-landscape.pgm"), pgm(Wire::Landscape)).unwrap();
-        let c = load_content(AwayMode::Gallery, &cache, p, 0);
+        let c = load_content(AwayMode::Gallery, &cache, p, 0, &Fonts::embedded());
         assert_eq!(c.image.unwrap(), pgm(Wire::Portrait));
-        let c = load_content(AwayMode::Gallery, &cache, p, 1);
+        let c = load_content(AwayMode::Gallery, &cache, p, 1, &Fonts::embedded());
         assert!(c.image.is_none(), "wrong-size file is refused");
         assert_eq!(
-            load_content(AwayMode::None, &cache, p, 0),
+            load_content(AwayMode::None, &cache, p, 0, &Fonts::embedded()),
             AwayContent::default()
         );
         // No index at all.
         let empty = Cache::new(tmp("load-empty"));
         assert_eq!(
-            load_content(AwayMode::Quote, &empty, p, 0),
+            load_content(AwayMode::Quote, &empty, p, 0, &Fonts::embedded()),
             AwayContent::default()
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn long_quote() -> Quote {
+        quote(&"word ".repeat(300))
+    }
+
+    #[test]
+    fn load_never_returns_a_non_fitting_quote() {
+        let d = tmp("fit");
+        let cache = Cache::new(&d);
+        let idx = AwayIndex {
+            gallery: vec![],
+            quotes: vec![
+                long_quote(),
+                quote("short one"),
+                long_quote(),
+                quote("short two"),
+            ],
+        };
+        cache
+            .write(K_AWAY, &serde_json::to_string(&idx).unwrap())
+            .unwrap();
+        let f = Fonts::embedded();
+        for o in [
+            screen::Orientation::Portrait,
+            screen::Orientation::Landscape,
+        ] {
+            let seen: Vec<String> = (0..4)
+                .map(|n| {
+                    let c = load_content(AwayMode::Quote, &cache, o, n, &f);
+                    let q = c.quote.expect("a fitting quote exists");
+                    assert!(ui::quote_fits(&f, o, &q));
+                    q.text
+                })
+                .collect();
+            assert_eq!(seen, ["short one", "short two", "short one", "short two"]);
+        }
+        // Only non-fitting quotes: none is shown.
+        let only = AwayIndex {
+            gallery: vec![],
+            quotes: vec![long_quote()],
+        };
+        cache
+            .write(K_AWAY, &serde_json::to_string(&only).unwrap())
+            .unwrap();
+        let c = load_content(
+            AwayMode::Quote,
+            &cache,
+            screen::Orientation::Portrait,
+            0,
+            &f,
+        );
+        assert!(c.quote.is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn load_carries_the_anchor_and_off_drops_the_quote() {
+        let d = tmp("anchor");
+        let cache = Cache::new(&d);
+        let mut a = entry("a", true, true);
+        a.quote = Some(QuoteAnchor::Bottom);
+        let mut b = entry("b", true, true);
+        b.quote = Some(QuoteAnchor::Off);
+        let idx = AwayIndex {
+            gallery: vec![a, b, entry("c", true, true)],
+            quotes: vec![quote("q")],
+        };
+        cache
+            .write(K_AWAY, &serde_json::to_string(&idx).unwrap())
+            .unwrap();
+        let dir = d.join("away");
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in ["a", "b", "c"] {
+            std::fs::write(dir.join(format!("{id}-portrait.pgm")), pgm(Wire::Portrait)).unwrap();
+        }
+        let p = screen::Orientation::Portrait;
+        let f = Fonts::embedded();
+        let c = load_content(AwayMode::GalleryQuote, &cache, p, 0, &f);
+        assert_eq!(c.anchor, QuoteAnchor::Bottom);
+        assert_eq!(c.quote.unwrap().text, "q");
+        let c = load_content(AwayMode::GalleryQuote, &cache, p, 1, &f);
+        assert_eq!(c.anchor, QuoteAnchor::Off);
+        assert!(
+            c.image.is_some() && c.quote.is_none(),
+            "off shows the image bare"
+        );
+        let c = load_content(AwayMode::GalleryQuote, &cache, p, 2, &f);
+        assert_eq!(
+            c.anchor,
+            QuoteAnchor::Centre,
+            "no entry anchor means centre"
+        );
+        assert!(c.quote.is_some());
+        let c = load_content(AwayMode::Quote, &cache, p, 0, &f);
+        assert!(c.image.is_none());
+        assert_eq!(c.anchor, QuoteAnchor::Centre, "no image, centre");
         let _ = std::fs::remove_dir_all(&d);
     }
 

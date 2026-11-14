@@ -453,6 +453,22 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
             away_with(f, L, "14:05", &away_content(L, true)),
         ),
         (
+            "away-gallery-quote-top",
+            away_with(f, P, "14:05", &anchored(P, QuoteAnchor::Top)),
+        ),
+        (
+            "away-gallery-quote-bottom",
+            away_with(f, P, "14:05", &anchored(P, QuoteAnchor::Bottom)),
+        ),
+        (
+            "away-gallery-quote-top-landscape",
+            away_with(f, L, "14:05", &anchored(L, QuoteAnchor::Top)),
+        ),
+        (
+            "away-gallery-quote-bottom-landscape",
+            away_with(f, L, "14:05", &anchored(L, QuoteAnchor::Bottom)),
+        ),
+        (
             "reading-item-callout",
             reading_item(f, &callout_item(), 0, P),
         ),
@@ -519,6 +535,14 @@ pub fn away_content(o: Orientation, quote: bool) -> AwayContent {
                     .into(),
             ),
         }),
+        ..AwayContent::default()
+    }
+}
+
+pub fn anchored(o: Orientation, a: QuoteAnchor) -> AwayContent {
+    AwayContent {
+        anchor: a,
+        ..away_content(o, true)
     }
 }
 

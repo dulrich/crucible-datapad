@@ -362,7 +362,13 @@ impl Session {
         }
         if step.draw_away {
             let mode = self.cfg.away.mode;
-            let content = away::load_content(mode, &self.cache, self.orientation, self.away_next);
+            let content = away::load_content(
+                mode,
+                &self.cache,
+                self.orientation,
+                self.away_next,
+                &self.fonts,
+            );
             if mode != AwayMode::None {
                 self.away_next = self.away_next.wrapping_add(1);
                 self.persist();

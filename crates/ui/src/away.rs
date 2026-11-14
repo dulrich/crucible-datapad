@@ -2,7 +2,7 @@
 
 use crate::text::{Fonts, Weight};
 use crate::{size, Frame, Orientation};
-use feeds::models::Quote;
+use feeds::models::{Quote, QuoteAnchor};
 use screen::{Rect, Surface};
 
 use crate::reader::parse_pgm;
@@ -47,11 +47,23 @@ pub fn away(fonts: &Fonts, orientation: Orientation, left_at: &str) -> Frame {
 
 /// What the away frame draws besides the "Left at" line. Both `None` is the plain `none` frame
 /// ([`away`]); an image alone is `gallery`, a quote alone `quote`, both `gallery+quote`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AwayContent {
     /// Raw P5 bytes of an image exactly the panel size for the orientation (anything else is ignored).
     pub image: Option<Vec<u8>>,
     pub quote: Option<Quote>,
+    /// Where the quote block sits over the image (`Centre` by default); `Off` draws no quote.
+    pub anchor: QuoteAnchor,
+}
+
+impl Default for AwayContent {
+    fn default() -> Self {
+        AwayContent {
+            image: None,
+            quote: None,
+            anchor: QuoteAnchor::Centre,
+        }
+    }
 }
 
 const QUOTE_PX: f32 = 54.0;
@@ -61,6 +73,24 @@ const SRC_PX: f32 = 28.0;
 /// Padding between the quote block and its box, and the width of the fading edge band.
 const BOX_PAD: i32 = 40;
 const FADE: i32 = 48;
+/// Gap kept between the quote box and the "Left at" chip.
+const CHIP_GAP: i32 = 8;
+
+/// Quote wrap width and line limit for an orientation: the one place `away_with` and
+/// [`quote_fits`] take them from, so they cannot drift.
+fn quote_limits(orientation: Orientation) -> (i32, usize) {
+    let (w, h) = size(orientation);
+    let (wi, hi) = (w as i32, h as i32);
+    ((wi - 220).min(1000), if hi > wi { 10 } else { 7 })
+}
+
+/// Whether the quote's text wraps within the orientation's line limit (and is not blank), i.e.
+/// whether [`away_with`] shows it whole. Callers skip quotes that do not fit.
+pub fn quote_fits(fonts: &Fonts, orientation: Orientation, q: &Quote) -> bool {
+    let (tw, max_lines) = quote_limits(orientation);
+    let text = q.text.trim();
+    !text.is_empty() && fonts.wrap(Weight::Medium, text, QUOTE_PX, tw).len() <= max_lines
+}
 
 /// [`away`] with a gallery image and/or a quote (see [`AwayContent`]); no content gives exactly
 /// [`away`]'s frame. Static like it: no targets, no dynamic rects.
@@ -76,7 +106,10 @@ pub fn away_with(
         .as_deref()
         .and_then(parse_pgm)
         .filter(|&(iw, ih, _)| (iw, ih) == (w, h));
-    let quote = content.quote.as_ref();
+    let quote = content
+        .quote
+        .as_ref()
+        .filter(|_| content.anchor != QuoteAnchor::Off);
     if image.is_none() && quote.is_none() {
         return away(fonts, orientation, left_at);
     }
@@ -102,8 +135,7 @@ pub fn away_with(
         centre(&mut s, Weight::Regular, &left, 32.0, hi - 60, 0x50);
     }
     if let Some(q) = quote {
-        let tw = (wi - 220).min(1000);
-        let max_lines = if hi > wi { 10 } else { 7 };
+        let (tw, max_lines) = quote_limits(orientation);
         let mut lines = fonts.wrap(Weight::Medium, q.text.trim(), QUOTE_PX, tw);
         if lines.len() > max_lines {
             lines.truncate(max_lines);
@@ -114,7 +146,20 @@ pub fn away_with(
         let source = q.source.as_deref().map(str::trim).filter(|t| !t.is_empty());
         let block_h =
             lines.len() as i32 * QUOTE_LH + 24 + 44 + if source.is_some() { 40 } else { 0 };
-        let top = ((hi - block_h) / 2).max(0);
+        let want = match content.anchor {
+            QuoteAnchor::Top => hi / 8 - block_h / 2,
+            QuoteAnchor::Bottom => hi * 7 / 8 - block_h / 2,
+            _ => (hi - block_h) / 2,
+        };
+        // Keep the whole box (with the fade when there is an image) on screen and clear of the
+        // "Left at" chip (image) or line (no image).
+        let pad = if image.is_some() { BOX_PAD + FADE } else { 0 };
+        let floor = if image.is_some() {
+            hi - 40 - 56 - CHIP_GAP
+        } else {
+            hi - 60
+        };
+        let top = want.min(floor - pad - block_h).max(pad).max(0);
         if image.is_some() {
             let (iw, ih) = (tw + 2 * BOX_PAD, block_h + 2 * BOX_PAD);
             let (ow, oh) = (iw + 2 * FADE, ih + 2 * FADE);
@@ -171,6 +216,103 @@ fn fade_box(w: i32, h: i32, band: i32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn q(t: &str) -> Quote {
+        Quote {
+            text: t.into(),
+            who: "w".into(),
+            source: None,
+        }
+    }
+
+    #[test]
+    fn quote_fits_rejects_long_and_accepts_short_in_both_orientations() {
+        let f = Fonts::embedded();
+        let long = q(&"lorem ipsum dolor ".repeat(84));
+        let short = q("Two short lines of a quote that wraps once or twice at most here.");
+        for o in [Orientation::Portrait, Orientation::Landscape] {
+            assert!(!quote_fits(&f, o, &long), "{o:?}");
+            assert!(quote_fits(&f, o, &short), "{o:?}");
+            assert!(!quote_fits(&f, o, &q("  ")), "blank never fits");
+        }
+    }
+
+    #[test]
+    fn quote_fits_is_per_orientation() {
+        let f = Fonts::embedded();
+        let (ltw, _) = quote_limits(Orientation::Landscape);
+        let (ptw, _) = quote_limits(Orientation::Portrait);
+        // Grow a quote word by word until it wraps to exactly 8 lines at the landscape width.
+        let mut text = String::new();
+        let mut n = 0;
+        while n < 8 {
+            text.push_str("measure ");
+            n = f.wrap(Weight::Medium, text.trim(), QUOTE_PX, ltw).len();
+        }
+        assert_eq!(n, 8, "word steps are small enough to land on 8 lines");
+        let quote = q(&text);
+        assert!(!quote_fits(&f, Orientation::Landscape, &quote));
+        let p_lines = f.wrap(Weight::Medium, text.trim(), QUOTE_PX, ptw).len();
+        assert_eq!(quote_fits(&f, Orientation::Portrait, &quote), p_lines <= 10);
+        assert!(p_lines >= 8, "narrower portrait wraps at least as much");
+    }
+
+    #[test]
+    fn anchored_block_stays_on_screen_above_the_chip() {
+        let f = Fonts::embedded();
+        for o in [Orientation::Portrait, Orientation::Landscape] {
+            let (w, h) = size(o);
+            let mut img = format!("P5\n{w} {h}\n255\n").into_bytes();
+            img.resize(img.len() + (w * h) as usize, 0x80);
+            let base = AwayContent {
+                image: Some(img),
+                quote: Some(q("A quote.")),
+                anchor: QuoteAnchor::Centre,
+            };
+            let ink_rows = |a: QuoteAnchor| {
+                let c = AwayContent {
+                    anchor: a,
+                    ..base.clone()
+                };
+                let fr = away_with(&f, o, "14:05", &c);
+                // rows (in the middle column band) that differ from the flat image
+                let chip_top = h - 40 - 56 - CHIP_GAP as u32;
+                (0..chip_top)
+                    .filter(|&y| {
+                        (w / 2 - 100..w / 2 + 100).any(|x| fr.surface.pixel(x, y) != Some(0x80))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (top, bottom) = (ink_rows(QuoteAnchor::Top), ink_rows(QuoteAnchor::Bottom));
+            assert!(top[0] < bottom[0], "top sits above bottom");
+            assert!(*top.last().unwrap() < h / 2);
+            assert!(
+                bottom[0] > h / 2 - 1,
+                "bottom block starts in the lower half"
+            );
+            assert!(
+                *bottom.last().unwrap() as i32 <= h as i32 - 40 - 56 - CHIP_GAP,
+                "box ends above the chip"
+            );
+            let off = AwayContent {
+                anchor: QuoteAnchor::Off,
+                ..base.clone()
+            };
+            let plain = away_with(
+                &f,
+                o,
+                "14:05",
+                &AwayContent {
+                    quote: None,
+                    ..off.clone()
+                },
+            );
+            assert_eq!(
+                away_with(&f, o, "14:05", &off).surface.data(),
+                plain.surface.data()
+            );
+        }
+    }
 
     #[test]
     fn fade_ramps_from_edge_to_opaque() {

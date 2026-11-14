@@ -15,26 +15,37 @@ case "${1:-}" in
 usage: scripts/deploy.sh
        scripts/deploy.sh --build | --version
 
-Copies target/armv7-unknown-linux-musleabi/release/{datapad,datapad-probe} to <vol>/datapad/bin/,
+Builds first (cargo build --release --target armv7-unknown-linux-musleabi -p datapad -p datapad-probe;
+aborts on failure), then copies target/armv7-unknown-linux-musleabi/release/{datapad,datapad-probe} to <vol>/datapad/bin/,
 device/config.example.json to <vol>/datapad/, and
-the product launcher device/launchers/datapad.sh to <vol>/documents/, runs sync, and prints the eject command.
+the product launcher device/launchers/datapad.sh to <vol>/documents/, runs sync, prints the build id it
+deployed (with a warning when the tree is dirty) and the eject command.
 The frozen probe launchers (device/launchers/datapad-*.sh, device/sh/) are not deployed; copy one by hand for a spike.
 The volume is $DATAPAD_KINDLE_MOUNT, else the mounted filesystem labelled "Kindle".
 Refuses (non-zero) when none is mounted. Never unmounts or powers off anything.
 USAGE
     exit 0 ;;
 esac
+# tool-scoped build id: last commit touching the repo root, plus -dirty if modified
+build_id() {
+  root=$(dirname "$0")/..
+  id=$(git -C "$root" --no-optional-locks log -1 --format=%H -- . 2>/dev/null) || id=
+  [ -n "$id" ] || id=unknown
+  if [ "$id" != unknown ] && [ -n "$(git -C "$root" --no-optional-locks status --porcelain --untracked-files=no -- . 2>/dev/null)" ]; then id=$id-dirty; fi
+  echo "$id"
+}
 case "${1:-}" in
   --build|--version)
-    # tool-scoped build id: last commit touching the repo root, plus -dirty if modified
-    root=$(dirname "$0")/..
-    id=$(git -C "$root" --no-optional-locks log -1 --format=%H -- . 2>/dev/null) || id=
-    [ -n "$id" ] || id=unknown
-    if [ "$id" != unknown ] && [ -n "$(git -C "$root" --no-optional-locks status --porcelain --untracked-files=no -- . 2>/dev/null)" ]; then id=$id-dirty; fi
-    echo "$id"
+    build_id
     exit 0 ;;
 esac
 cd "$(dirname "$0")/.."
+
+# build first so the copied binaries are never stale (set -eu aborts on failure)
+if ! cargo build --release --target armv7-unknown-linux-musleabi -p datapad -p datapad-probe; then
+  echo "deploy: build failed" >&2
+  exit 1
+fi
 
 vol=${DATAPAD_KINDLE_MOUNT:-}
 if [ -z "$vol" ]; then
@@ -69,4 +80,9 @@ mkdir -p "$vol/documents"
 cp device/launchers/datapad.sh "$vol/documents/datapad.sh"
 sync
 echo "deployed to $vol"
+bid=$(build_id)
+echo "deployed build $bid"
+case "$bid" in
+  *-dirty) echo "deploy: warning: $bid: the working tree has uncommitted changes, so this build id does not identify the deployed code" >&2 ;;
+esac
 echo "eject (run it yourself): util eject-kindle"
