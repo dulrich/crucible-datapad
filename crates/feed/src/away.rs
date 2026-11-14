@@ -3,8 +3,9 @@
 //! Built off the request path by [`run_builder`]; served by `http` from an [`AwaySlot`].
 
 use crate::bundle::{encode_pgm_with, item_id, item_rev, EncodeOpts, Fit};
-use feeds::models::{AwayIndex, GalleryEntry, Orientation, Quote};
+use feeds::models::{AwayIndex, GalleryEntry, Orientation, Quote, QuoteAnchor};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -13,6 +14,10 @@ use std::time::{Duration, SystemTime};
 pub const MAX_GALLERY: usize = 24;
 /// Gallery source files larger than this are skipped (mirrors the reading images' limit).
 pub const MAX_GALLERY_BYTES: u64 = 25 * 1024 * 1024;
+/// Optional per-image quote anchors, `<gallery_dir>/gallery.json` (not a gallery image).
+pub const GALLERY_MANIFEST: &str = "gallery.json";
+/// The manifest is ignored (with a log line) when larger than this.
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const GALLERY_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "pgm"];
 /// Bounds on the quote walk over `<vault>/daily/day/<date>/`.
 const MAX_DAY_DIRS: usize = 10_000;
@@ -130,6 +135,65 @@ pub struct GalleryCache {
     /// Files reused / encoded by the last build.
     pub reused: usize,
     pub encoded: usize,
+    /// Manifest problems logged by the last build, so an unchanged bad manifest logs once.
+    manifest_warned: HashSet<String>,
+}
+
+/// `{"<file name>": {"quote": "top|centre|bottom|off"}}` from `<dir>/gallery.json`: the anchors
+/// per file name, plus one message per problem. A missing manifest is silent and empty; an
+/// unparsable or oversized one is empty with a message; a bad entry is skipped alone.
+pub fn read_manifest(dir: &Path, files: &[String]) -> (HashMap<String, QuoteAnchor>, Vec<String>) {
+    let mut anchors = HashMap::new();
+    let Ok(f) = std::fs::File::open(dir.join(GALLERY_MANIFEST)) else {
+        return (anchors, Vec::new());
+    };
+    let mut raw = Vec::new();
+    if let Err(e) = f.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut raw) {
+        return (
+            anchors,
+            vec![format!("{GALLERY_MANIFEST}: unreadable: {e}")],
+        );
+    }
+    if raw.len() as u64 > MAX_MANIFEST_BYTES {
+        let m = format!("{GALLERY_MANIFEST}: over {MAX_MANIFEST_BYTES} bytes, ignored");
+        return (anchors, vec![m]);
+    }
+    let doc: serde_json::Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                anchors,
+                vec![format!("{GALLERY_MANIFEST}: unparsable: {e}")],
+            )
+        }
+    };
+    let Some(map) = doc.as_object() else {
+        return (
+            anchors,
+            vec![format!("{GALLERY_MANIFEST}: not a JSON object")],
+        );
+    };
+    let mut warns = Vec::new();
+    for (name, v) in map {
+        if !files.contains(name) {
+            warns.push(format!(
+                "{GALLERY_MANIFEST}: {name:?} is not a gallery file"
+            ));
+            continue;
+        }
+        match v.get("quote") {
+            None => {}
+            Some(q) => match serde_json::from_value::<QuoteAnchor>(q.clone()) {
+                Ok(a) => {
+                    anchors.insert(name.clone(), a);
+                }
+                Err(_) => warns.push(format!(
+                    "{GALLERY_MANIFEST}: {name:?}: invalid quote anchor {q} (top|centre|bottom|off)"
+                )),
+            },
+        }
+    }
+    (anchors, warns)
 }
 
 /// The gallery entries and images for `dir`, reusing `cache` for unchanged files (the cache is
@@ -139,7 +203,20 @@ pub fn build_gallery(dir: &Path, cache: &mut GalleryCache) -> (Vec<GalleryEntry>
     cache.encoded = 0;
     let mut keep = HashSet::new();
     let (mut entries, mut images) = (Vec::new(), HashMap::new());
-    for path in gallery_files(dir) {
+    let paths = gallery_files(dir);
+    let names: Vec<String> = paths
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    let (anchors, warns) = read_manifest(dir, &names);
+    let now_warned: HashSet<String> = warns.into_iter().collect();
+    let mut fresh: Vec<&String> = now_warned.difference(&cache.manifest_warned).collect();
+    fresh.sort();
+    for w in fresh {
+        eprintln!("datapad-feed: gallery {w}");
+    }
+    cache.manifest_warned = now_warned;
+    for path in paths {
         let Some(st) = stamp(&path) else { continue };
         let name = path
             .file_name()
@@ -180,6 +257,7 @@ pub fn build_gallery(dir: &Path, cache: &mut GalleryCache) -> (Vec<GalleryEntry>
             id: id.clone(),
             portrait: rev(0),
             landscape: rev(1),
+            quote: anchors.get(&name).copied(),
         });
         for (o, img) in Orientation::ALL.into_iter().zip(enc) {
             if let Some(img) = img {
@@ -221,6 +299,24 @@ fn strip_links(s: &str) -> String {
     out
 }
 
+/// True when a `*Source:*` line is editorial prose rather than a citation: it runs on past a
+/// sentence end (a period after a word of 3+ characters or a `)`, then a space and a capital).
+/// Initials ("J. Paul"), a trailing period and a title's `?` are not sentence ends.
+fn editorial(source: &str) -> bool {
+    let chars: Vec<char> = source.chars().collect();
+    (0..chars.len().saturating_sub(2)).any(|i| {
+        if chars[i] != '.' || chars[i + 1] != ' ' || !chars[i + 2].is_uppercase() {
+            return false;
+        }
+        let word = chars[..i]
+            .iter()
+            .rev()
+            .take_while(|c| !c.is_whitespace())
+            .count();
+        word >= 3 || (i > 0 && chars[i - 1] == ')')
+    })
+}
+
 fn parse_quote(lines: &[&str]) -> Option<Quote> {
     let who_line = lines.iter().find(|l| l.contains("**"))?;
     let after = who_line.split_once("**")?.1;
@@ -251,7 +347,7 @@ fn parse_quote(lines: &[&str]) -> Option<Quote> {
             let l = strip_links(l.strip_prefix("*Source:").unwrap_or(l));
             l.replace('*', "").trim().to_string()
         })
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && !editorial(s));
     Some(Quote {
         text,
         who: who.to_string(),
@@ -345,21 +441,12 @@ pub fn vault_quotes(vault: &Path) -> QuoteScan {
     scan
 }
 
-/// One full away build: gallery from `gallery_dir`, quotes from `vault` (none without one).
-pub fn build(gallery_dir: &Path, vault: Option<&Path>, cache: &mut GalleryCache) -> Away {
-    let (gallery, images) = build_gallery(gallery_dir, cache);
-    let scan = vault.map(vault_quotes).unwrap_or_default();
-    eprintln!(
-        "datapad-feed: quotes: {} extracted, {} skipped from {} notes",
-        scan.quotes.len(),
-        scan.skipped,
-        scan.notes
-    );
-    let index = AwayIndex {
-        gallery,
-        quotes: scan.quotes,
-    };
-    let index_json = serde_json::to_string(&index).unwrap_or_else(|_| "{}".into());
+fn assemble(gallery: Vec<GalleryEntry>, quotes: Vec<Quote>, images: AwayImages) -> Away {
+    let index = AwayIndex { gallery, quotes };
+    let index_json = serde_json::to_string(&index).unwrap_or_else(|e| {
+        eprintln!("datapad-feed: away index encode: {e}");
+        "{}".into()
+    });
     Away {
         index,
         index_json,
@@ -367,28 +454,101 @@ pub fn build(gallery_dir: &Path, vault: Option<&Path>, cache: &mut GalleryCache)
     }
 }
 
+/// One full away build: gallery from `gallery_dir`, quotes from `vault` (none without one).
+/// Silent; [`AwayBuilder`] owns the logging and the keep-last-good-quotes policy.
+pub fn build(gallery_dir: &Path, vault: Option<&Path>, cache: &mut GalleryCache) -> Away {
+    let (gallery, images) = build_gallery(gallery_dir, cache);
+    let scan = vault.map(vault_quotes).unwrap_or_default();
+    assemble(gallery, scan.quotes, images)
+}
+
+/// The away build rounds: the gallery is rebuilt every round; the quotes are the vault's, except
+/// that a round with no vault, or a scan with zero quotes, keeps the previously published quotes
+/// (logged once on the transition). Logs a line on the first round and whenever the published
+/// index changes, not every round.
+pub struct AwayBuilder {
+    gallery_dir: PathBuf,
+    cache: GalleryCache,
+    prev: Option<Arc<Away>>,
+    stale: bool,
+}
+
+impl AwayBuilder {
+    pub fn new(gallery_dir: PathBuf) -> AwayBuilder {
+        AwayBuilder {
+            gallery_dir,
+            cache: GalleryCache::default(),
+            prev: None,
+            stale: false,
+        }
+    }
+
+    /// One round; returns the snapshot to publish.
+    pub fn step(&mut self, vault: Option<&Path>) -> Arc<Away> {
+        let (gallery, images) = build_gallery(&self.gallery_dir, &mut self.cache);
+        let scan = vault.map(vault_quotes);
+        let prev_quotes = self.prev.as_ref().map_or(0, |p| p.index.quotes.len());
+        let scan_empty = scan.as_ref().is_none_or(|s| s.quotes.is_empty());
+        let keep = scan_empty && prev_quotes > 0;
+        if keep && !self.stale {
+            eprintln!(
+                "datapad-feed: quotes: {} this round; keeping the previous {prev_quotes}",
+                if vault.is_none() {
+                    "no vault"
+                } else {
+                    "0 found"
+                }
+            );
+        }
+        self.stale = keep;
+        let quotes = match (&scan, keep, &self.prev) {
+            (_, true, Some(p)) => p.index.quotes.clone(),
+            (Some(s), ..) => s.quotes.clone(),
+            _ => Vec::new(),
+        };
+        let a = assemble(gallery, quotes, images);
+        let changed = self
+            .prev
+            .as_ref()
+            .is_none_or(|p| p.index_json != a.index_json);
+        if changed {
+            if let Some(s) = scan.as_ref().filter(|_| !keep) {
+                eprintln!(
+                    "datapad-feed: quotes: {} extracted, {} skipped from {} notes",
+                    s.quotes.len(),
+                    s.skipped,
+                    s.notes
+                );
+            }
+            eprintln!(
+                "datapad-feed: away rebuilt: {} gallery ({} reused, {} encoded), {} quotes",
+                a.index.gallery.len(),
+                self.cache.reused,
+                self.cache.encoded,
+                a.index.quotes.len()
+            );
+        }
+        let a = Arc::new(a);
+        self.prev = Some(a.clone());
+        a
+    }
+}
+
 /// The away builder loop (its own thread; never returns): rebuilds every `every`, resolving
 /// the vault with `vault` (e.g. `--vault`, else the cv daemon's root; `None` = no quotes this
-/// round). The gallery half never depends on the daemon.
+/// round, the previous ones are kept). The gallery half never depends on the daemon.
 pub fn run_builder(
     gallery_dir: PathBuf,
     mut vault: impl FnMut() -> Option<PathBuf>,
     slot: AwaySlot,
     every: Duration,
 ) {
-    let mut cache = GalleryCache::default();
+    let mut builder = AwayBuilder::new(gallery_dir);
     loop {
         let v = vault();
-        let a = build(&gallery_dir, v.as_deref(), &mut cache);
-        eprintln!(
-            "datapad-feed: away rebuilt: {} gallery ({} reused, {} encoded), {} quotes",
-            a.index.gallery.len(),
-            cache.reused,
-            cache.encoded,
-            a.index.quotes.len()
-        );
+        let a = builder.step(v.as_deref());
         if let Ok(mut s) = slot.lock() {
-            *s = Some(Arc::new(a));
+            *s = Some(a);
         }
         std::thread::sleep(every);
     }
@@ -429,6 +589,35 @@ mod tests {
         assert_eq!(qs[2].who, "Roger Ebert");
         assert_eq!(qs[2].source, None);
         assert_eq!(extract_quotes("# x\n\n## 3 IDEAS FROM ME\n\nI.\n"), None);
+    }
+
+    #[test]
+    fn editorial_source_table() {
+        let dropped = [
+            "This quote is unconfirmed and has probably been modified over the years. Engels wrote in German and the more common phrasing translates to something like, “Every step of real movement is more important than a dozen programs.”",
+            "The first quote is unsourced. The second is from the USC Gould School of Law Commencement Address (May 13, 2007)",
+            "“The Center of Why?” (November 11, 2004). Later in the talk, Kay says, “You can't learn to see until you realize you are blind.”",
+        ];
+        let kept = [
+            "The Alchemist",
+            "WIRED Interview (March 2009)",
+            "The Testament of a Furniture Dealer (1976).",
+            "The Denisonian (April 22, 2026), paraphrased",
+            "Who Am I? And If So, How Many?",
+        ];
+        for s in dropped {
+            let note = format!(
+                "## 2 QUOTES FROM OTHERS\n\nI.\n\n**A** on b:\n\n“Text.”\n\n*Source: {s}*\n"
+            );
+            assert_eq!(extract_quotes(&note).unwrap().0[0].source, None, "{s}");
+        }
+        for s in kept {
+            let note = format!(
+                "## 2 QUOTES FROM OTHERS\n\nI.\n\n**A** on b:\n\n“Text.”\n\n*Source: {s}*\n"
+            );
+            let got = extract_quotes(&note).unwrap().0[0].source.clone();
+            assert_eq!(got.as_deref(), Some(s.trim_end_matches('-')), "{s}");
+        }
     }
 
     #[test]
@@ -544,5 +733,81 @@ mod tests {
             (3, 0),
             "unchanged files not re-encoded"
         );
+    }
+
+    #[test]
+    fn manifest_sets_anchors_and_bad_parts_are_ignored() {
+        let d = tmp("manifest");
+        fs::write(d.join("a.pgm"), pgm(1072, 1448)).unwrap();
+        fs::write(d.join("b.pgm"), pgm(1072, 1448)).unwrap();
+        // missing manifest: silent, no anchors
+        let (e, _) = build_gallery(&d, &mut GalleryCache::default());
+        assert!(e.iter().all(|e| e.quote.is_none()));
+        let files = ["a.pgm".to_string(), "b.pgm".to_string()];
+        assert_eq!(read_manifest(&d, &files), (HashMap::new(), Vec::new()));
+        fs::write(
+            d.join(GALLERY_MANIFEST),
+            r#"{"a.pgm":{"quote":"bottom"},"b.pgm":{"quote":"sideways"},"gone.png":{"quote":"top"}}"#,
+        )
+        .unwrap();
+        let (anchors, warns) = read_manifest(&d, &files);
+        assert_eq!(anchors.len(), 1);
+        assert_eq!(anchors["a.pgm"], QuoteAnchor::Bottom);
+        assert_eq!(warns.len(), 2, "{warns:?}");
+        let mut cache = GalleryCache::default();
+        let (e, _) = build_gallery(&d, &mut cache);
+        let by = |n: &str| e.iter().find(|e| e.id == item_id(n)).unwrap().quote;
+        assert_eq!(
+            (by("a.pgm"), by("b.pgm")),
+            (Some(QuoteAnchor::Bottom), None)
+        );
+        assert_eq!(cache.manifest_warned.len(), 2);
+        // unparsable and oversized manifests are ignored whole
+        fs::write(d.join(GALLERY_MANIFEST), "{nope").unwrap();
+        let (anchors, warns) = read_manifest(&d, &files);
+        assert!(anchors.is_empty() && warns.len() == 1);
+        fs::write(
+            d.join(GALLERY_MANIFEST),
+            vec![b' '; MAX_MANIFEST_BYTES as usize + 1],
+        )
+        .unwrap();
+        let (anchors, warns) = read_manifest(&d, &files);
+        assert!(anchors.is_empty() && warns.len() == 1);
+        // .json is not a gallery image
+        assert!(gallery_files(&d)
+            .iter()
+            .all(|p| p.extension().unwrap() == "pgm"));
+    }
+
+    #[test]
+    fn builder_keeps_last_good_quotes_but_rebuilds_the_gallery() {
+        let d = tmp("keep");
+        let (g, v) = (d.join("g"), d.join("v"));
+        fs::create_dir_all(&g).unwrap();
+        fs::create_dir_all(v.join("daily/day/2026-01-01")).unwrap();
+        fs::write(v.join("daily/day/2026-01-01/3-2-1 N.md"), NOTE).unwrap();
+        let empty = d.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let mut b = AwayBuilder::new(g.clone());
+        let first = b.step(Some(&v));
+        assert_eq!(first.index.quotes.len(), 3);
+        fs::write(g.join("a.pgm"), pgm(1072, 1448)).unwrap();
+        // vault unresolved: quotes kept, gallery rebuilt
+        let r = b.step(None);
+        assert_eq!(r.index.quotes, first.index.quotes);
+        assert_eq!(r.index.gallery.len(), 1);
+        // scan yields zero quotes: kept again
+        assert_eq!(b.step(Some(&empty)).index.quotes, first.index.quotes);
+        // a vault with quotes again replaces them
+        fs::write(
+            v.join("daily/day/2026-01-01/3-2-1 N.md"),
+            "## 2 QUOTES FROM OTHERS\n\nI.\n\n**Z** on z:\n\n“Fresh.”\n",
+        )
+        .unwrap();
+        let r = b.step(Some(&v));
+        assert_eq!(r.index.quotes.len(), 1);
+        assert_eq!(r.index.quotes[0].who, "Z");
+        // never any quotes: stays empty
+        assert!(AwayBuilder::new(g).step(None).index.quotes.is_empty());
     }
 }

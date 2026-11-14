@@ -502,6 +502,20 @@ pub struct GalleryEntry {
     pub portrait: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landscape: Option<String>,
+    /// Where the quote sits on this image; `None` (and an old exporter) means [`QuoteAnchor::Centre`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<QuoteAnchor>,
+}
+
+/// Where the away screen places its quote over a gallery image. `None` on the entry = `Centre`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuoteAnchor {
+    Top,
+    Centre,
+    Bottom,
+    /// No quote on this image.
+    Off,
 }
 
 impl GalleryEntry {
@@ -561,6 +575,7 @@ mod tests {
                 id: "ab12".into(),
                 portrait: Some("01".into()),
                 landscape: None,
+                quote: None,
             }],
             quotes: vec![Quote {
                 text: "t".into(),
@@ -575,6 +590,27 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<AwayIndex>(&j).unwrap(), idx);
         assert_eq!(idx.gallery[0].rev(Orientation::Landscape), None);
+    }
+
+    #[test]
+    fn gallery_quote_anchor_round_trip_and_old_entry() {
+        for (a, w) in [
+            (QuoteAnchor::Top, "top"),
+            (QuoteAnchor::Centre, "centre"),
+            (QuoteAnchor::Bottom, "bottom"),
+            (QuoteAnchor::Off, "off"),
+        ] {
+            let e = GalleryEntry {
+                id: "ab12".into(),
+                quote: Some(a),
+                ..GalleryEntry::default()
+            };
+            let j = serde_json::to_string(&e).unwrap();
+            assert_eq!(j, format!(r#"{{"id":"ab12","quote":"{w}"}}"#));
+            assert_eq!(serde_json::from_str::<GalleryEntry>(&j).unwrap(), e);
+        }
+        let old: GalleryEntry = serde_json::from_str(r#"{"id":"ab12","portrait":"01"}"#).unwrap();
+        assert_eq!(old.quote, None, "an entry without the field means centre");
     }
 
     fn fx(name: &str) -> String {

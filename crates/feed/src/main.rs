@@ -9,17 +9,24 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 fn serve(o: ServeOpts) -> Result<(), String> {
     let token = auth::load_token(&o.token_file)?;
     let listener = TcpListener::bind(&o.bind).map_err(|e| format!("bind {}: {e}", o.bind))?;
     eprintln!("datapad-feed: listening on {}", o.bind);
     let (socket, vault, sources) = (o.socket, o.vault, o.sources);
+    let fleet_slot: http::FleetSlot = Arc::new(Mutex::new(None));
     let fleet = http::Fleet::new(
         http::Fleet::upstream(o.fleet_url),
         Box::new(now_secs),
         http::FLEET_TTL_SECS,
+        fleet_slot.clone(),
     );
+    std::thread::Builder::new()
+        .name("fleet-producer".into())
+        .spawn(move || fleet.run(Duration::from_secs(http::FLEET_TTL_SECS)))
+        .map_err(|e| format!("spawn fleet producer: {e}"))?;
     let slot: http::Slot = Arc::new(Mutex::new(None));
     let changes = Arc::new(Changes::default());
     let (watch_socket, watch) = (socket.clone(), changes.clone());
@@ -65,7 +72,7 @@ fn serve(o: ServeOpts) -> Result<(), String> {
         .spawn(move || builder.run(http::POLL))
         .map_err(|e| format!("spawn builder: {e}"))?;
     http::Server::new(token, slot)
-        .with_fleet(fleet)
+        .with_fleet(fleet_slot)
         .with_away(away_slot)
         .serve(&listener);
     Ok(())

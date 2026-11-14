@@ -638,13 +638,17 @@ fn fleet_json_round_trip_through_a_fake_command_center() {
         )
         .unwrap();
     });
-    let fleet = http::Fleet::new(
+    let fslot: http::FleetSlot = Arc::new(Mutex::new(None));
+    let mut fleet = http::Fleet::new(
         http::Fleet::upstream(up_url),
         Box::new(|| 1),
         http::FLEET_TTL_SECS,
+        fslot.clone(),
     );
+    // the producer (not the request) fetches: one deterministic step before serving
+    assert!(fleet.step());
     let slot: http::Slot = Arc::new(Mutex::new(None));
-    let mut server = http::Server::new("t".into(), slot).with_fleet(fleet);
+    let mut server = http::Server::new("t".into(), slot).with_fleet(fslot);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {

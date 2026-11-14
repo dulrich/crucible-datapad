@@ -233,24 +233,29 @@ pub const FLEET_TIMEOUT: Duration = Duration::from_secs(3);
 
 type FleetFetch = Box<dyn FnMut() -> Result<FleetSummary, String> + Send>;
 
-/// The `/fleet.json` producer: fetched on request, at most once per `ttl` (successes and
-/// failures alike, so device refreshes never fan out upstream). On upstream failure the last
-/// good projection keeps being served (its `checkedAt` shows its age); with none, 503.
+/// The serialized `/fleet.json` body requests are answered from (`None` until the first
+/// successful fetch: 503).
+pub type FleetSlot = Arc<Mutex<Option<String>>>;
+
+/// The `/fleet.json` producer, run on its own thread ([`Fleet::run`]): fetches at most once per
+/// `ttl` (successes and failures alike, so device refreshes never fan out upstream) into a
+/// [`FleetSlot`]. Requests only read the slot and never do upstream I/O. On upstream failure the
+/// last good projection stays in the slot (its `checkedAt` shows its age); with none, 503.
 pub struct Fleet {
     fetch: FleetFetch,
     clock: Clock,
     ttl: u64,
-    body: Option<String>,
+    slot: FleetSlot,
     tried_at: Option<u64>,
 }
 
 impl Fleet {
-    pub fn new(fetch: FleetFetch, clock: Clock, ttl: u64) -> Fleet {
+    pub fn new(fetch: FleetFetch, clock: Clock, ttl: u64, slot: FleetSlot) -> Fleet {
         Fleet {
             fetch,
             clock,
             ttl,
-            body: None,
+            slot,
             tried_at: None,
         }
     }
@@ -265,30 +270,50 @@ impl Fleet {
         })
     }
 
-    /// The JSON body to serve, refetching first if the last attempt is `ttl` old.
-    fn get(&mut self) -> Option<&str> {
+    /// One poll: fetches if the last attempt is `ttl` old (or none yet); returns whether a new
+    /// projection was installed.
+    pub fn step(&mut self) -> bool {
         let now = (self.clock)();
         if self
             .tried_at
-            .is_none_or(|t| now.saturating_sub(t) >= self.ttl)
+            .is_some_and(|t| now.saturating_sub(t) < self.ttl)
         {
-            self.tried_at = Some(now);
-            match (self.fetch)() {
-                Ok(s) => match serde_json::to_string(&s) {
-                    Ok(b) => self.body = Some(b),
-                    Err(e) => eprintln!("datapad-feed: fleet encode: {e}"),
-                },
-                Err(e) => eprintln!("datapad-feed: fleet upstream: {e}"),
+            return false;
+        }
+        self.tried_at = Some(now);
+        match (self.fetch)() {
+            Ok(s) => match serde_json::to_string(&s) {
+                Ok(b) => {
+                    if let Ok(mut slot) = self.slot.lock() {
+                        *slot = Some(b);
+                    }
+                    true
+                }
+                Err(e) => {
+                    eprintln!("datapad-feed: fleet encode: {e}");
+                    false
+                }
+            },
+            Err(e) => {
+                eprintln!("datapad-feed: fleet upstream: {e}");
+                false
             }
         }
-        self.body.as_deref()
+    }
+
+    /// Producer loop; never returns.
+    pub fn run(mut self, every: Duration) {
+        loop {
+            self.step();
+            std::thread::sleep(every);
+        }
     }
 }
 
 pub struct Server {
     token: String,
     slot: Slot,
-    fleet: Option<Fleet>,
+    fleet: Option<FleetSlot>,
     away: Option<AwaySlot>,
 }
 
@@ -304,8 +329,9 @@ impl Server {
         }
     }
 
-    pub fn with_fleet(mut self, fleet: Fleet) -> Server {
-        self.fleet = Some(fleet);
+    /// Serves `/fleet.json` from `slot` (filled by a [`Fleet`] producer thread).
+    pub fn with_fleet(mut self, slot: FleetSlot) -> Server {
+        self.fleet = Some(slot);
         self
     }
 
@@ -363,8 +389,12 @@ impl Server {
             return error(404, "not found");
         }
         if route == Route::Fleet {
-            return match self.fleet.as_mut().and_then(Fleet::get) {
-                Some(body) => resp(200, body),
+            let body = self
+                .fleet
+                .as_ref()
+                .and_then(|s| s.lock().ok().and_then(|b| b.clone()));
+            return match body {
+                Some(body) => resp(200, &body),
                 None => error(503, "source unavailable"),
             };
         }
@@ -746,7 +776,8 @@ mod tests {
             Arc::new(AtomicU64::new(1000)),
         );
         let (c2, u2, k2) = (calls.clone(), up.clone(), clock.clone());
-        let fleet = Fleet::new(
+        let fslot: FleetSlot = Arc::new(Mutex::new(None));
+        let mut fleet = Fleet::new(
             Box::new(move || {
                 c2.fetch_add(1, Ordering::SeqCst);
                 match u2.load(Ordering::SeqCst) {
@@ -759,23 +790,27 @@ mod tests {
             }),
             Box::new(move || k2.load(Ordering::SeqCst)),
             FLEET_TTL_SECS,
+            fslot.clone(),
         );
         // no bundle yet: /fleet.json does not depend on the reading build
         let slot: Slot = Arc::new(Mutex::new(None));
-        let mut s = Server::new("tok".into(), slot).with_fleet(fleet);
+        let mut s = Server::new("tok".into(), slot).with_fleet(fslot);
         assert_eq!(s.handle("GET", "/fleet.json", None).status, 401);
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "401 never fetches");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "requests never fetch");
         assert_eq!(s.handle("POST", "/fleet.json", AUTH).status, 405);
+        // the producer's first attempt fails: still 503, and the failed attempt is rate-limited
+        assert!(!fleet.step());
         let r = s.handle("GET", "/fleet.json", AUTH);
         assert_eq!(
             (r.status, r.text()),
             (503, "{\"error\":\"source unavailable\"}".into())
         );
-        // the failed attempt is rate-limited too
+        assert!(!fleet.step());
         assert_eq!(s.handle("GET", "/fleet.json", AUTH).status, 503);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         up.store(4, Ordering::SeqCst);
         clock.store(1000 + FLEET_TTL_SECS, Ordering::SeqCst);
+        assert!(fleet.step());
         let r = s.handle("GET", "/fleet.json?x=1", AUTH);
         assert_eq!(r.status, 200);
         let got: FleetSummary = serde_json::from_slice(&r.body).unwrap();
@@ -783,11 +818,45 @@ mod tests {
         // upstream down again after the TTL: the last good projection is served
         up.store(0, Ordering::SeqCst);
         clock.store(1000 + 2 * FLEET_TTL_SECS, Ordering::SeqCst);
+        assert!(!fleet.step());
         assert_eq!(s.handle("GET", "/fleet.json", AUTH).text(), r.text());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         // without a producer: 503
         let (mut bare, ..) = fresh();
         assert_eq!(bare.handle("GET", "/fleet.json", AUTH).status, 503);
+    }
+
+    #[test]
+    fn blocking_fleet_fetch_does_not_delay_the_handler() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let fslot: FleetSlot = Arc::new(Mutex::new(None));
+        let fleet = Fleet::new(
+            Box::new(move || {
+                started_tx.send(()).ok();
+                rx.recv().ok(); // blocks until released
+                Ok(FleetSummary::default())
+            }),
+            Box::new(|| 1),
+            FLEET_TTL_SECS,
+            fslot.clone(),
+        );
+        let producer = std::thread::spawn(move || {
+            let mut fleet = fleet;
+            fleet.step()
+        });
+        started_rx.recv().unwrap(); // the fetch is now in flight and blocked
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let mut s = Server::new("tok".into(), slot).with_fleet(fslot);
+        let t = Instant::now();
+        assert_eq!(s.handle("GET", "/fleet.json", AUTH).status, 503);
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "handler waited on the fetch"
+        );
+        tx.send(()).unwrap();
+        assert!(producer.join().unwrap());
+        assert_eq!(s.handle("GET", "/fleet.json", AUTH).status, 200);
     }
 
     #[test]
