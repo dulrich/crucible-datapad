@@ -116,6 +116,32 @@ pub fn status() -> Status {
     }
 }
 
+/// One unhealthy container, more behind than the list carries, one tool behind.
+pub fn fleet() -> FleetSummary {
+    let l = |count, names: &[&str]| NameList {
+        count,
+        names: names.iter().map(|s| s.to_string()).collect(),
+    };
+    FleetSummary {
+        checked_at: Some("2026-11-12T14:00:00Z".into()),
+        running: 14,
+        total: 15,
+        unhealthy: l(1, &["conditioning"]),
+        behind: l(
+            7,
+            &[
+                "alpha-svc",
+                "beta-svc",
+                "gamma-svc",
+                "delta-svc",
+                "epsilon-svc",
+            ],
+        ),
+        tools_behind: l(1, &["trivy"]),
+        vuln_surfaces: 2,
+    }
+}
+
 pub fn entries(n: usize) -> ReadingIndex {
     ReadingIndex {
         items: (0..n)
@@ -204,6 +230,7 @@ pub fn dashboard_input(age: Option<u64>) -> DashboardInput {
         rate_limits: feed(rate_limits(), age),
         daily: feed(daily(), age),
         status: feed(status(), age),
+        fleet: feed(fleet(), age),
         reading: feed(entries(5), age),
         light: 0,
         busy: false,

@@ -14,7 +14,8 @@ use screen::{Rect, Surface};
 pub use away::away;
 pub use dashboard::{busy_rects, dashboard, DashboardInput, DeviceStatus};
 pub use feeds::models::{
-    Daily, Forecast, Host, RateLimits, ReadingEntry, ReadingIndex, ReadingItem, Status,
+    Daily, FleetSummary, Forecast, Host, NameList, RateLimits, ReadingEntry, ReadingIndex,
+    ReadingItem, Status,
 };
 pub use reader::{parse_pgm, reading_index, Gray, ItemLayout};
 pub use text::{Fonts, UnsupportedGlyphs, Weight};

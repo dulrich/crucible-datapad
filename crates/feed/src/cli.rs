@@ -3,12 +3,13 @@
 use crate::bundle::{default_sources, parse_source, Source};
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--source SPEC]...\n\
+pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL] [--source SPEC]...\n\
 \x20      datapad-feed [--help | --build | --version]\n\
 \n\
 Serves the unread reading lists from the crucible-vault daemon as bearer-authenticated JSON for\n\
 the Kindle datapad: GET /reading/index.json and GET /reading/<id>.json, and\n\
-POST /reading/<id>/read {\"read\":true|false} (writes the note's `read` frontmatter through the daemon).\n\
+POST /reading/<id>/read {\"read\":true|false} (writes the note's `read` frontmatter through the daemon),\n\
+and GET /fleet.json (a short Command Center fleet summary, cached 30 s).\n\
 \n\
   --source SPEC    a reading source, repeatable: '<view file>#<view name>[|day][|created-desc]'\n\
                    (day: run per day note for the last 30 days; created-desc: newest first).\n\
@@ -20,6 +21,7 @@ POST /reading/<id>/read {\"read\":true|false} (writes the note's `read` frontmat
   --vault DIR      vault root (default: the root the cv daemon reports)\n\
   --token-file     bearer token file, mode 0600 (default $XDG_CONFIG_HOME/datapad-feed/token)\n\
   --socket PATH    cv daemon socket (default $CV_SOCKET, else $XDG_RUNTIME_DIR/crucible-vault/daemon.sock)\n\
+  --fleet-url URL  Command Center fleet endpoint (default http://127.0.0.1:4730/api/fleet)\n\
   probe-views      print per-view row counts from the cv daemon (aggregate counts only)\n\
   --help           print this usage and exit\n\
   --build          print the tool-scoped build id and exit\n\
@@ -46,6 +48,7 @@ pub struct ServeOpts {
     pub vault: Option<PathBuf>,
     pub token_file: PathBuf,
     pub socket: PathBuf,
+    pub fleet_url: String,
 }
 
 /// Process environment the defaults derive from.
@@ -112,6 +115,7 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
     let mut vault = None;
     let mut token_file = None;
     let mut socket = None;
+    let mut fleet_url = None;
     let mut sources: Vec<Source> = Vec::new();
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
@@ -125,6 +129,7 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
             "--vault" => &mut vault,
             "--token-file" => &mut token_file,
             "--socket" => &mut socket,
+            "--fleet-url" => &mut fleet_url,
             other => return Err(format!("unknown argument {other:?}")),
         };
         let val = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -146,9 +151,10 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
                 Some(s) => PathBuf::from(s),
                 None => env.socket()?,
             },
+            fleet_url: fleet_url.unwrap_or_else(|| crate::http::DEFAULT_FLEET_URL.to_string()),
         })),
         "probe-views" => {
-            if bind.is_some() || vault.is_some() || token_file.is_some() {
+            if bind.is_some() || vault.is_some() || token_file.is_some() || fleet_url.is_some() {
                 return Err("probe-views accepts only --socket and --source".into());
             }
             Ok(Action::Probe {
@@ -202,6 +208,7 @@ mod tests {
         assert_eq!(o.token_file, PathBuf::from("/h/.config/datapad-feed/token"));
         assert_eq!(o.socket, PathBuf::from("/run/u/crucible-vault/daemon.sock"));
         assert_eq!(o.vault, None);
+        assert_eq!(o.fleet_url, crate::http::DEFAULT_FLEET_URL);
         let Ok(Action::Serve(o)) = decide(
             &v(&[
                 "serve",

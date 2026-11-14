@@ -3,7 +3,7 @@
 use crate::controls::{refresh_rect, strip, STRIP_W};
 use crate::text::{Fonts, Weight};
 use crate::{frame_rect, size, CardId, Feed, Frame, Orientation, Target};
-use feeds::models::{Daily, Forecast, RateLimits, ReadingIndex, Status};
+use feeds::models::{Daily, FleetSummary, Forecast, NameList, RateLimits, ReadingIndex, Status};
 use screen::{Rect, Surface};
 
 const M: i32 = 40;
@@ -26,6 +26,8 @@ pub struct DashboardInput {
     pub rate_limits: Feed<RateLimits>,
     pub daily: Feed<Daily>,
     pub status: Feed<Status>,
+    /// Exporter `/fleet.json` summary, drawn under the host lines of the fleet card.
+    pub fleet: Feed<FleetSummary>,
     pub reading: Feed<ReadingIndex>,
     /// Active light segment (0 Moon, 1 Contrast, 2 Sun).
     pub light: u8,
@@ -228,7 +230,12 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
             weather_card(&mut c, input, Rect::new(x, 290, w as u32, 470));
             burn_card(&mut c, input, Rect::new(x, 790, w as u32, 360));
             let hw = ((w - 24) / 2) as u32;
-            fleet_card(&mut c, &input.status, Rect::new(x, 1180, hw, 210));
+            fleet_card(
+                &mut c,
+                &input.status,
+                &input.fleet,
+                Rect::new(x, 1180, hw, 210),
+            );
             reading_card(
                 &mut c,
                 &input.reading,
@@ -240,7 +247,12 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
             let rx = x + lw + 24;
             let rw = (wi - M - rx) as u32;
             weather_card(&mut c, input, Rect::new(x, 290, lw as u32, 470));
-            fleet_card(&mut c, &input.status, Rect::new(x, 784, lw as u32, 226));
+            fleet_card(
+                &mut c,
+                &input.status,
+                &input.fleet,
+                Rect::new(x, 784, lw as u32, 226),
+            );
             burn_card(&mut c, input, Rect::new(rx, 290, rw, 360));
             reading_card(&mut c, &input.reading, Rect::new(rx, 674, rw, 336));
         }
@@ -431,14 +443,66 @@ fn burn_card(c: &mut Cx, input: &DashboardInput, r: Rect) {
     c.fit(Weight::Bold, &line, 32.0, x + 24, y + h - 30, w - 48, 0);
 }
 
-fn fleet_card(c: &mut Cx, feed: &Feed<Status>, r: Rect) {
+/// `"a, b +3"`: the carried names, plus how many more the exporter counted.
+fn names(l: &NameList) -> String {
+    let mut t = l.names.join(", ");
+    let more = (l.count as usize).saturating_sub(l.names.len());
+    if more > 0 {
+        t.push_str(&format!(" +{more}"));
+    }
+    t
+}
+
+/// Summary lines of the fleet card (most important first).
+fn fleet_lines(fs: &FleetSummary) -> Vec<(Weight, String, u8)> {
+    let plural = |n: u32| if n == 1 { "" } else { "s" };
+    let mut v = vec![(
+        Weight::Medium,
+        format!(
+            "{}/{} containers up · {} vuln surface{}",
+            fs.running,
+            fs.total,
+            fs.vuln_surfaces,
+            plural(fs.vuln_surfaces)
+        ),
+        0,
+    )];
+    if fs.unhealthy.count > 0 {
+        v.push((
+            Weight::Bold,
+            format!("Unhealthy: {}", names(&fs.unhealthy)),
+            0x20,
+        ));
+    }
+    if fs.behind.count > 0 {
+        v.push((
+            Weight::Regular,
+            format!("Behind: {}", names(&fs.behind)),
+            0x20,
+        ));
+    }
+    if fs.tools_behind.count > 0 {
+        v.push((
+            Weight::Regular,
+            format!("Tools behind: {}", names(&fs.tools_behind)),
+            0x20,
+        ));
+    }
+    if v.len() == 1 {
+        v.push((Weight::Regular, "nothing behind".into(), 0x50));
+    }
+    v
+}
+
+fn fleet_card(c: &mut Cx, feed: &Feed<Status>, fleet: &Feed<FleetSummary>, r: Rect) {
     c.card(CardId::Fleet, "Fleet", r, feed.note().as_deref());
     let (x, y, w, h) = (r.x + 24, r.y, r.w as i32 - 48, r.h as i32);
+    let mut row = y + 80;
     match feed.value() {
         Some(st) => {
-            const MAX: usize = 3;
-            let mut row = y + 80;
-            for host in st.hosts.iter().take(MAX) {
+            // two host rows at most, so the summary lines below always fit the card
+            let max = if st.hosts.len() > 2 { 1 } else { 2 };
+            for host in st.hosts.iter().take(max) {
                 let t = format!(
                     "{} {} · {} svc",
                     if host.ok { "OK" } else { "DOWN" },
@@ -454,31 +518,53 @@ fn fleet_card(c: &mut Cx, feed: &Feed<Status>, r: Rect) {
                 c.fit(wt, &t, 28.0, x, row, w, g);
                 row += 30;
             }
-            if st.hosts.len() > MAX {
+            if st.hosts.len() > max {
                 c.text(
                     Weight::Regular,
-                    &format!("+{} more", st.hosts.len() - MAX),
+                    &format!("+{} more hosts", st.hosts.len() - max),
                     24.0,
                     x,
                     row,
                     0x50,
                 );
+                row += 30;
             }
             if st.hosts.is_empty() {
                 c.text(Weight::Regular, "no hosts reported", 26.0, x, row, 0x50);
+                row += 30;
             }
         }
-        None => c.unavailable(feed, Rect::new(r.x, r.y, r.w, r.h - 30)),
+        None => {
+            let t = match feed {
+                Feed::Missing(Some(reason)) => format!("hosts unavailable · {reason}"),
+                _ => "hosts unavailable".to_string(),
+            };
+            c.fit(Weight::Regular, &t, 24.0, x, row, w, 0x50);
+            row += 30;
+        }
     }
-    c.fit(
-        Weight::Regular,
-        "/api/fleet: forbidden from 192.168.0.x",
-        20.0,
-        x,
-        r.y + h - 16,
-        w,
-        0x60,
-    );
+    row += 2;
+    let bottom = y + h - 16; // last baseline: descenders stay clear of the border band
+    match fleet.value() {
+        Some(fs) => {
+            for (wt, t, g) in fleet_lines(fs) {
+                if row > bottom {
+                    break;
+                }
+                c.fit(wt, &t, 24.0, x, row, w, g);
+                row += 26;
+            }
+        }
+        None => c.fit(
+            Weight::Regular,
+            "fleet summary unavailable",
+            22.0,
+            x,
+            row,
+            w,
+            0x60,
+        ),
+    }
 }
 
 fn reading_card(c: &mut Cx, feed: &Feed<ReadingIndex>, r: Rect) {

@@ -6,7 +6,7 @@
 use crate::auth::{bearer, ct_eq};
 use crate::bundle::Bundle;
 use crate::cv;
-use feeds::models::{parse_image_src, valid_item_id};
+use feeds::models::{parse_image_src, valid_item_id, FleetSummary};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -61,6 +61,7 @@ enum Route<'a> {
     Doc(&'a str),
     Image(&'a str, u32),
     MarkRead(&'a str),
+    Fleet,
     NotFound,
     MethodNotAllowed,
 }
@@ -78,6 +79,9 @@ impl<'a> Route<'a> {
             return Route::MethodNotAllowed;
         }
         let path = path.split('?').next().unwrap_or("");
+        if path == "/fleet.json" {
+            return Route::Fleet;
+        }
         let Some(name) = path.strip_prefix("/reading/") else {
             return Route::NotFound;
         };
@@ -211,15 +215,87 @@ impl Builder {
     }
 }
 
+/// Command Center `/api/fleet` default upstream for `GET /fleet.json`.
+pub const DEFAULT_FLEET_URL: &str = "http://127.0.0.1:4730/api/fleet";
+/// A fleet projection (or a failed attempt) younger than this is not refetched (seconds).
+pub const FLEET_TTL_SECS: u64 = 30;
+/// Upstream fetch timeout (connect and each read); bounds how long one request can block.
+pub const FLEET_TIMEOUT: Duration = Duration::from_secs(3);
+
+type FleetFetch = Box<dyn FnMut() -> Result<FleetSummary, String> + Send>;
+
+/// The `/fleet.json` producer: fetched on request, at most once per `ttl` (successes and
+/// failures alike, so device refreshes never fan out upstream). On upstream failure the last
+/// good projection keeps being served (its `checkedAt` shows its age); with none, 503.
+pub struct Fleet {
+    fetch: FleetFetch,
+    clock: Clock,
+    ttl: u64,
+    body: Option<String>,
+    tried_at: Option<u64>,
+}
+
+impl Fleet {
+    pub fn new(fetch: FleetFetch, clock: Clock, ttl: u64) -> Fleet {
+        Fleet {
+            fetch,
+            clock,
+            ttl,
+            body: None,
+            tried_at: None,
+        }
+    }
+
+    /// The production fetch: GET `url`, project into a [`FleetSummary`].
+    pub fn upstream(url: String) -> FleetFetch {
+        Box::new(move || {
+            let r = feeds::http::get_with(&url, FLEET_TIMEOUT, None).map_err(|e| e.to_string())?;
+            let v: serde_json::Value =
+                serde_json::from_slice(&r.body).map_err(|e| format!("fleet json: {e}"))?;
+            Ok(FleetSummary::from_fleet(&v))
+        })
+    }
+
+    /// The JSON body to serve, refetching first if the last attempt is `ttl` old.
+    fn get(&mut self) -> Option<&str> {
+        let now = (self.clock)();
+        if self
+            .tried_at
+            .is_none_or(|t| now.saturating_sub(t) >= self.ttl)
+        {
+            self.tried_at = Some(now);
+            match (self.fetch)() {
+                Ok(s) => match serde_json::to_string(&s) {
+                    Ok(b) => self.body = Some(b),
+                    Err(e) => eprintln!("datapad-feed: fleet encode: {e}"),
+                },
+                Err(e) => eprintln!("datapad-feed: fleet upstream: {e}"),
+            }
+        }
+        self.body.as_deref()
+    }
+}
+
 pub struct Server {
     token: String,
     slot: Slot,
+    fleet: Option<Fleet>,
 }
 
 impl Server {
     /// Answers from whatever bundle `slot` holds (503 until the first build lands).
+    /// `/fleet.json` is 503 until [`Server::with_fleet`] wires a producer.
     pub fn new(token: String, slot: Slot) -> Server {
-        Server { token, slot }
+        Server {
+            token,
+            slot,
+            fleet: None,
+        }
+    }
+
+    pub fn with_fleet(mut self, fleet: Fleet) -> Server {
+        self.fleet = Some(fleet);
+        self
     }
 
     fn current(&self) -> Result<Arc<Bundle>, Response> {
@@ -237,7 +313,7 @@ impl Server {
         self.respond(Route::parse(method, path), auth)
     }
 
-    fn respond(&self, route: Route<'_>, auth: Option<&str>) -> Response {
+    fn respond(&mut self, route: Route<'_>, auth: Option<&str>) -> Response {
         if matches!(route, Route::MethodNotAllowed | Route::MarkRead(_)) {
             return error(405, "method not allowed");
         }
@@ -246,6 +322,12 @@ impl Server {
         }
         if route == Route::NotFound {
             return error(404, "not found");
+        }
+        if route == Route::Fleet {
+            return match self.fleet.as_mut().and_then(Fleet::get) {
+                Some(body) => resp(200, body),
+                None => error(503, "source unavailable"),
+            };
         }
         let bundle = match self.current() {
             Ok(b) => b,
@@ -612,6 +694,58 @@ mod tests {
         assert_eq!(s.handle("GET", "/reading/abc123", AUTH).status, 404);
         assert_eq!(s.handle("POST", "/reading/index.json", AUTH).status, 405);
         assert_eq!(s.handle("GET", "/reading/index.json?x=1", AUTH).status, 200);
+    }
+
+    #[test]
+    fn fleet_route_auth_ttl_and_upstream_down() {
+        let (calls, up, clock) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(1000)),
+        );
+        let (c2, u2, k2) = (calls.clone(), up.clone(), clock.clone());
+        let fleet = Fleet::new(
+            Box::new(move || {
+                c2.fetch_add(1, Ordering::SeqCst);
+                match u2.load(Ordering::SeqCst) {
+                    0 => Err("connection refused".into()),
+                    n => Ok(FleetSummary {
+                        running: n as u32,
+                        ..FleetSummary::default()
+                    }),
+                }
+            }),
+            Box::new(move || k2.load(Ordering::SeqCst)),
+            FLEET_TTL_SECS,
+        );
+        // no bundle yet: /fleet.json does not depend on the reading build
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let mut s = Server::new("tok".into(), slot).with_fleet(fleet);
+        assert_eq!(s.handle("GET", "/fleet.json", None).status, 401);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "401 never fetches");
+        assert_eq!(s.handle("POST", "/fleet.json", AUTH).status, 405);
+        let r = s.handle("GET", "/fleet.json", AUTH);
+        assert_eq!(
+            (r.status, r.text()),
+            (503, "{\"error\":\"source unavailable\"}".into())
+        );
+        // the failed attempt is rate-limited too
+        assert_eq!(s.handle("GET", "/fleet.json", AUTH).status, 503);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        up.store(4, Ordering::SeqCst);
+        clock.store(1000 + FLEET_TTL_SECS, Ordering::SeqCst);
+        let r = s.handle("GET", "/fleet.json?x=1", AUTH);
+        assert_eq!(r.status, 200);
+        let got: FleetSummary = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(got.running, 4);
+        // upstream down again after the TTL: the last good projection is served
+        up.store(0, Ordering::SeqCst);
+        clock.store(1000 + 2 * FLEET_TTL_SECS, Ordering::SeqCst);
+        assert_eq!(s.handle("GET", "/fleet.json", AUTH).text(), r.text());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // without a producer: 503
+        let (mut bare, ..) = fresh();
+        assert_eq!(bare.handle("GET", "/fleet.json", AUTH).status, 503);
     }
 
     #[test]

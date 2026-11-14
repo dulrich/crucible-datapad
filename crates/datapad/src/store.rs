@@ -24,6 +24,7 @@ pub const K_WEATHER: &str = "weather";
 pub const K_RATE: &str = "rate-limits";
 pub const K_DAILY: &str = "daily";
 pub const K_STATUS: &str = "status";
+pub const K_FLEET: &str = "fleet";
 pub const K_READING: &str = "reading-index";
 
 pub fn classify<T>(r: Result<Option<Cached<T>>, CacheError>, stale_after: u64) -> Feed<T> {
@@ -51,6 +52,11 @@ pub fn jobs(cfg: &Config, today: &str) -> Vec<(String, String, Option<String>)> 
         v.push((
             K_READING.into(),
             format!("{base}/reading/index.json"),
+            cfg.reading.token.clone(),
+        ));
+        v.push((
+            K_FLEET.into(),
+            format!("{base}/fleet.json"),
             cfg.reading.token.clone(),
         ));
     }
@@ -422,6 +428,9 @@ mod tests {
         let j = jobs(&c, "2026-11-12");
         assert_eq!(j[4].1, "http://h:9/reading/index.json");
         assert_eq!(j[4].2.as_deref(), Some("tok"));
+        assert_eq!(j[5].0, K_FLEET);
+        assert_eq!(j[5].1, "http://h:9/fleet.json");
+        assert_eq!(j[5].2.as_deref(), Some("tok"));
         assert!(item_key("abc-1").len() <= 64);
     }
 

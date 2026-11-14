@@ -11,8 +11,8 @@ use feeds::cache::{now_secs, Cache};
 use feeds::models::item_key;
 use screen::{Orientation, Rect};
 use ui::{
-    CardId, Daily, DashboardInput, DeviceStatus, Feed, Fonts, Forecast, Frame, ItemLayout,
-    RateLimits, ReadingIndex, ReadingItem, Status, Target,
+    CardId, Daily, DashboardInput, DeviceStatus, Feed, FleetSummary, Fonts, Forecast, Frame,
+    ItemLayout, RateLimits, ReadingIndex, ReadingItem, Status, Target,
 };
 
 use crate::clock;
@@ -24,8 +24,8 @@ use crate::net::{self, NetDone, Outbox};
 pub use crate::sched::Wave;
 use crate::sched::{RedrawPolicy, Scheduler, Tick};
 use crate::store::{
-    classify, evict_images, item_needs_fetch, load_images, K_DAILY, K_RATE, K_READING, K_STATUS,
-    K_WEATHER,
+    classify, evict_images, item_needs_fetch, load_images, K_DAILY, K_FLEET, K_RATE, K_READING,
+    K_STATUS, K_WEATHER,
 };
 use crate::sysops::{SystemOps, POWERD};
 use crate::view::{is_stale, View};
@@ -166,6 +166,10 @@ impl Session {
         classify(self.cache.read_at(K_STATUS, now), self.cfg.stale_after())
     }
 
+    fn fleet_feed(&self, now: u64) -> Feed<FleetSummary> {
+        classify(self.cache.read_at(K_FLEET, now), self.cfg.stale_after())
+    }
+
     fn dashboard_input(&self, now: u64) -> DashboardInput {
         let l = clock::local(now);
         DashboardInput {
@@ -180,6 +184,7 @@ impl Session {
             rate_limits: self.rate_feed(now),
             daily: self.daily_feed(now),
             status: self.status_feed(now),
+            fleet: self.fleet_feed(now),
             reading: self.reading_feed(now),
             light: self.light.selected(),
             busy: self.busy,

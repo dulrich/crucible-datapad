@@ -605,3 +605,64 @@ fn stalled_client_does_not_wedge_the_server() {
     drop(stalled);
     h.join().unwrap();
 }
+
+#[test]
+fn fleet_json_round_trip_through_a_fake_command_center() {
+    // Fake Command Center: serves one /api/fleet document shaped like the measured upstream.
+    let up = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_url = format!("http://{}/api/fleet", up.local_addr().unwrap());
+    let doc = json!({
+        "checkedAt": "2026-11-14T03:02:43.525Z", "ok": true, "host": {}, "hostAcksWarning": null,
+        "nvmVersions": [], "wireguardApply": null,
+        "containers": [
+            {"name": "command-center", "displayName": "Command Center", "state": "running",
+             "status": "Up 17 hours (healthy)", "memPressure": "ok", "commitsBehind": 0},
+            {"name": "conditioning", "state": "running", "memPressure": "ok", "commitsBehind": 2}
+        ],
+        "tools": [{"name": "trivy", "state": "ok", "behind": false, "installed": "1", "latest": "1"}],
+        "hostVulnerabilities": [{"surfaceId": "s", "counts": {"high": 1}, "acknowledged": {"high": 0}}]
+    })
+    .to_string();
+    let fake = std::thread::spawn(move || {
+        let (mut s, _) = up.accept().unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap() == 1 {
+            head.push(b[0]);
+        }
+        assert!(head.starts_with(b"GET /api/fleet HTTP/1.1"));
+        write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{doc}",
+            doc.len()
+        )
+        .unwrap();
+    });
+    let fleet = http::Fleet::new(
+        http::Fleet::upstream(up_url),
+        Box::new(|| 1),
+        http::FLEET_TTL_SECS,
+    );
+    let slot: http::Slot = Arc::new(Mutex::new(None));
+    let mut server = http::Server::new("t".into(), slot).with_fleet(fleet);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let h = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (s, _) = listener.accept().unwrap();
+            server.serve_one(s);
+        }
+    });
+    assert_eq!(get(&addr, "GET", "/fleet.json", None).0, 401);
+    let (st, head, body) = get(&addr, "GET", "/fleet.json", Some("t"));
+    assert_eq!(st, 200, "{head}");
+    let s: feeds::models::FleetSummary = serde_json::from_str(&body).unwrap();
+    assert_eq!((s.running, s.total), (2, 2));
+    assert_eq!(s.behind.names, ["conditioning"]);
+    assert_eq!(s.vuln_surfaces, 1);
+    assert_eq!(s.checked_at.as_deref(), Some("2026-11-14T03:02:43.525Z"));
+    // within the TTL the cached projection is served (the fake upstream accepted only once)
+    assert_eq!(get(&addr, "GET", "/fleet.json", Some("t")).2, body);
+    fake.join().unwrap();
+    h.join().unwrap();
+}
