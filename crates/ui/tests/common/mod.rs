@@ -6,7 +6,7 @@ use feeds::models::*;
 use std::collections::HashSet;
 use ui::{
     away, away_with, dashboard, reading_index, AwayContent, DashboardInput, DeviceStatus, Feed,
-    Fonts, Frame, Gray, ItemLayout, Orientation, ReadingEntry, ReadingIndex,
+    Fonts, Frame, Gray, ItemLayout, Orientation, QuoteBox, ReadingEntry, ReadingIndex,
 };
 
 /// One page of an unmarked item without image buffers (every image draws its placeholder);
@@ -233,6 +233,7 @@ pub fn dashboard_input(age: Option<u64>) -> DashboardInput {
         fleet: feed(fleet(), age),
         reading: feed(entries(5), age),
         light: 0,
+        away_mode: 0,
         busy: false,
     }
 }
@@ -454,19 +455,27 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ),
         (
             "away-gallery-quote-top",
-            away_with(f, P, "14:05", &anchored(P, QuoteAnchor::Top)),
+            away_with(f, P, "14:05", &in_region(P, TOP_BAND)),
         ),
         (
             "away-gallery-quote-bottom",
-            away_with(f, P, "14:05", &anchored(P, QuoteAnchor::Bottom)),
+            away_with(f, P, "14:05", &in_region(P, BOTTOM_BAND)),
         ),
         (
             "away-gallery-quote-top-landscape",
-            away_with(f, L, "14:05", &anchored(L, QuoteAnchor::Top)),
+            away_with(f, L, "14:05", &in_region(L, TOP_BAND)),
         ),
         (
             "away-gallery-quote-bottom-landscape",
-            away_with(f, L, "14:05", &anchored(L, QuoteAnchor::Bottom)),
+            away_with(f, L, "14:05", &in_region(L, BOTTOM_BAND)),
+        ),
+        (
+            "away-gallery-quote-column",
+            away_with(f, P, "14:05", &in_region(P, COLUMN)),
+        ),
+        (
+            "away-gallery-quote-column-landscape",
+            away_with(f, L, "14:05", &in_region(L, COLUMN)),
         ),
         (
             "reading-item-callout",
@@ -539,9 +548,33 @@ pub fn away_content(o: Orientation, quote: bool) -> AwayContent {
     }
 }
 
-pub fn anchored(o: Orientation, a: QuoteAnchor) -> AwayContent {
+/// The v1 migration bands (`TOP_BAND` / `BOTTOM_BAND` in `crates/feed/src/manifest.rs`) and a
+/// right-hand column, as quote regions.
+pub const TOP_BAND: Region = Region {
+    x0: 0,
+    y0: 0,
+    x1: 1000,
+    y1: 250,
+    weight: 1,
+};
+pub const BOTTOM_BAND: Region = Region {
+    x0: 0,
+    y0: 750,
+    x1: 1000,
+    y1: 1000,
+    weight: 1,
+};
+pub const COLUMN: Region = Region {
+    x0: 500,
+    y0: 200,
+    x1: 1000,
+    y1: 800,
+    weight: 1,
+};
+
+pub fn in_region(o: Orientation, r: Region) -> AwayContent {
     AwayContent {
-        anchor: a,
+        quote_box: QuoteBox::Region(r),
         ..away_content(o, true)
     }
 }

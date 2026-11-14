@@ -38,7 +38,7 @@ pub fn classify<T>(r: Result<Option<Cached<T>>, CacheError>, stale_after: u64) -
 }
 
 /// Fetch jobs `(cache key, url, bearer)` for one refresh.
-pub fn jobs(cfg: &Config, today: &str) -> Vec<(String, String, Option<String>)> {
+pub fn jobs(cfg: &Config, mode: AwayMode, today: &str) -> Vec<(String, String, Option<String>)> {
     let mut v = vec![
         (K_WEATHER.into(), cfg.weather_url.clone(), None),
         (K_RATE.into(), cfg.rate_limits_url.clone(), None),
@@ -60,7 +60,7 @@ pub fn jobs(cfg: &Config, today: &str) -> Vec<(String, String, Option<String>)> 
             format!("{base}/fleet.json"),
             cfg.reading.token.clone(),
         ));
-        if cfg.away.mode != AwayMode::None {
+        if mode != AwayMode::None {
             v.push((
                 K_AWAY.into(),
                 format!("{base}/away/index.json"),
@@ -147,8 +147,8 @@ impl DeviceNet {
     /// Gallery modes only: after the index is cached, fetch the current orientation's changed
     /// images and evict the ones the (non-empty) gallery list no longer names. The orientation is
     /// read from `state.json` (saved on every rotation), so no session state crosses threads.
-    fn refresh_away(&self, stop: &AtomicBool) {
-        if !self.cfg.away.mode.wants_image() || stop.load(Ordering::SeqCst) {
+    fn refresh_away(&self, mode: AwayMode, stop: &AtomicBool) {
+        if !mode.wants_image() || stop.load(Ordering::SeqCst) {
             return;
         }
         let Some(base) = self.cfg.reading_base() else {
@@ -178,7 +178,12 @@ impl DeviceNet {
 
 impl Net for DeviceNet {
     fn refresh(&mut self, stop: &AtomicBool) {
-        let jobs = jobs(&self.cfg, &clock::iso_date(&clock::local(now_secs())));
+        // The mode is re-read from `state.json` (saved on every mode tap) on each refresh, so a
+        // change on the device takes effect for the index and image prefetch without a restart.
+        let mode = State::load(Path::new(STATE_PATH))
+            .0
+            .effective_mode(&self.cfg);
+        let jobs = jobs(&self.cfg, mode, &clock::iso_date(&clock::local(now_secs())));
         for (k, u, b) in &jobs {
             if stop.load(Ordering::SeqCst) {
                 return;
@@ -189,7 +194,7 @@ impl Net for DeviceNet {
                 fetch_into(&self.cache, k, u, b.as_deref());
             }
         }
-        self.refresh_away(stop);
+        self.refresh_away(mode, stop);
     }
 
     fn needs_fetch(&mut self, id: &str) -> bool {
@@ -463,7 +468,7 @@ mod tests {
     #[test]
     fn jobs_and_reading_config() {
         let mut c = Config::default();
-        let j = jobs(&c, "2026-11-12");
+        let j = jobs(&c, AwayMode::None, "2026-11-12");
         assert_eq!(j.len(), 4);
         assert_eq!(
             j[2].1,
@@ -471,15 +476,14 @@ mod tests {
         );
         c.reading.url = Some("http://h:9/".into());
         c.reading.token = Some("tok".into());
-        let j = jobs(&c, "2026-11-12");
+        let j = jobs(&c, AwayMode::None, "2026-11-12");
         assert_eq!(j[4].1, "http://h:9/reading/index.json");
         assert_eq!(j[4].2.as_deref(), Some("tok"));
         assert_eq!(j[5].0, K_FLEET);
         assert_eq!(j[5].1, "http://h:9/fleet.json");
         assert_eq!(j[5].2.as_deref(), Some("tok"));
         assert_eq!(j.len(), 6, "no away job in mode none");
-        c.away.mode = AwayMode::Quote;
-        let j = jobs(&c, "2026-11-12");
+        let j = jobs(&c, AwayMode::Mixed, "2026-11-12");
         assert_eq!(j[6].0, K_AWAY);
         assert_eq!(j[6].1, "http://h:9/away/index.json");
         assert_eq!(j[6].2.as_deref(), Some("tok"));

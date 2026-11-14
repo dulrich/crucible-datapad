@@ -17,6 +17,9 @@ pub enum AwayMode {
     Gallery,
     Quote,
     GalleryQuote,
+    /// Each entry resolves (reproducibly, from the rotation index) to `GalleryQuote` 50 %,
+    /// `Gallery` 30 % or `Quote` 20 % of the time: see [`AwayMode::resolve`].
+    Mixed,
 }
 
 impl AwayMode {
@@ -26,17 +29,80 @@ impl AwayMode {
             "gallery" => AwayMode::Gallery,
             "quote" => AwayMode::Quote,
             "gallery+quote" => AwayMode::GalleryQuote,
+            "mixed" => AwayMode::Mixed,
             _ => return None,
         })
     }
 
     pub fn wants_image(self) -> bool {
-        matches!(self, AwayMode::Gallery | AwayMode::GalleryQuote)
+        matches!(
+            self,
+            AwayMode::Gallery | AwayMode::GalleryQuote | AwayMode::Mixed
+        )
     }
 
     pub fn wants_quote(self) -> bool {
-        matches!(self, AwayMode::Quote | AwayMode::GalleryQuote)
+        matches!(
+            self,
+            AwayMode::Quote | AwayMode::GalleryQuote | AwayMode::Mixed
+        )
     }
+
+    /// The content mode for entry `next`: the four plain modes resolve to themselves; `Mixed` is a
+    /// reproducible weighted pseudorandom pick (hash of `next`, bucket `h % 10`): 0-4 gallery+quote,
+    /// 5-7 gallery, 8-9 quote. Not a fixed cycle, and the same `next` always gives the same pick.
+    pub fn resolve(self, next: u32) -> AwayMode {
+        if self != AwayMode::Mixed {
+            return self;
+        }
+        match mix32(next) % 10 {
+            0..=4 => AwayMode::GalleryQuote,
+            5..=7 => AwayMode::Gallery,
+            _ => AwayMode::Quote,
+        }
+    }
+
+    /// The dashboard control's segment order: none, gallery, quote, gallery+quote, mixed.
+    pub fn index(self) -> u8 {
+        match self {
+            AwayMode::None => 0,
+            AwayMode::Gallery => 1,
+            AwayMode::Quote => 2,
+            AwayMode::GalleryQuote => 3,
+            AwayMode::Mixed => 4,
+        }
+    }
+
+    pub fn from_index(i: u8) -> Option<AwayMode> {
+        Some(match i {
+            0 => AwayMode::None,
+            1 => AwayMode::Gallery,
+            2 => AwayMode::Quote,
+            3 => AwayMode::GalleryQuote,
+            4 => AwayMode::Mixed,
+            _ => return None,
+        })
+    }
+
+    /// The persisted (`state.json`) name; the inverse of [`AwayMode::parse`].
+    pub fn name(self) -> &'static str {
+        match self {
+            AwayMode::None => "none",
+            AwayMode::Gallery => "gallery",
+            AwayMode::Quote => "quote",
+            AwayMode::GalleryQuote => "gallery+quote",
+            AwayMode::Mixed => "mixed",
+        }
+    }
+}
+
+/// murmur3 32-bit finaliser: a bijective avalanche mix, so consecutive indices spread evenly.
+fn mix32(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^ (h >> 16)
 }
 
 /// The `away` block: `{ "mode": "none" }` (default).
@@ -340,6 +406,8 @@ pub struct State {
     pub light: u8,
     /// Away rotation index: advances on every away entry that shows gallery/quote content.
     pub away_next: u32,
+    /// The mode picked on the dashboard control; overrides `config.json` `away.mode` when set.
+    pub away_mode: Option<AwayMode>,
 }
 
 impl Default for State {
@@ -348,6 +416,7 @@ impl Default for State {
             orientation: Orientation::Portrait,
             light: 0,
             away_next: 0,
+            away_mode: None,
         }
     }
 }
@@ -358,6 +427,8 @@ struct StateFile {
     light: u8,
     #[serde(default)]
     away_next: u32,
+    #[serde(default)]
+    away_mode: Option<String>,
 }
 
 impl State {
@@ -372,7 +443,14 @@ impl State {
             orientation,
             light: f.light,
             away_next: f.away_next,
+            // An unknown name is ignored (the config default applies), never a parse failure.
+            away_mode: f.away_mode.as_deref().and_then(AwayMode::parse),
         })
+    }
+
+    /// The mode in force: the persisted pick, else the configured default.
+    pub fn effective_mode(&self, cfg: &Config) -> AwayMode {
+        self.away_mode.unwrap_or(cfg.away.mode)
     }
 
     /// Load from `path`; missing or malformed is defaults plus a message for the log.
@@ -394,8 +472,11 @@ impl State {
             Orientation::Portrait => "portrait",
             Orientation::Landscape => "landscape",
         };
+        let mode = self.away_mode.map_or(String::new(), |m| {
+            format!(",\"away_mode\":\"{}\"", m.name())
+        });
         format!(
-            "{{\"orientation\":\"{o}\",\"light\":{},\"away_next\":{}}}\n",
+            "{{\"orientation\":\"{o}\",\"light\":{},\"away_next\":{}{mode}}}\n",
             self.light, self.away_next
         )
     }
@@ -564,6 +645,7 @@ mod tests {
             orientation: Orientation::Landscape,
             light: 2,
             away_next: 7,
+            away_mode: Some(AwayMode::Mixed),
         };
         st.save(&p).unwrap();
         assert_eq!(State::load(&p), (st, None));
@@ -608,7 +690,76 @@ mod tests {
             (s.orientation, s.light, s.away_next),
             (Orientation::Landscape, 1, 0)
         );
+        assert_eq!(s.away_mode, None);
         let new = State { away_next: 9, ..s };
         assert_eq!(State::parse(&new.to_json()), Some(new));
+        // An unchanged old state round-trips textually (no away_mode key written).
+        let text = "{\"orientation\":\"landscape\",\"light\":1,\"away_next\":4}\n";
+        assert_eq!(State::parse(text).unwrap().to_json(), text);
+    }
+
+    #[test]
+    fn away_mode_persists_and_overrides_config() {
+        let mut cfg = Config::default();
+        cfg.away.mode = AwayMode::Gallery;
+        assert_eq!(State::default().effective_mode(&cfg), AwayMode::Gallery);
+        for m in [
+            AwayMode::None,
+            AwayMode::Gallery,
+            AwayMode::Quote,
+            AwayMode::GalleryQuote,
+            AwayMode::Mixed,
+        ] {
+            let st = State {
+                away_mode: Some(m),
+                ..State::default()
+            };
+            assert_eq!(State::parse(&st.to_json()), Some(st));
+            assert_eq!(st.effective_mode(&cfg), m, "state overrides config");
+            assert_eq!(AwayMode::from_index(m.index()), Some(m));
+            assert_eq!(AwayMode::parse(m.name()), Some(m));
+        }
+        let bad = r#"{"orientation":"portrait","light":0,"away_mode":"slideshow"}"#;
+        assert_eq!(State::parse(bad).unwrap().away_mode, None);
+        assert_eq!(AwayMode::from_index(5), None);
+        assert_eq!(
+            Config::parse(r#"{"away":{"mode":"mixed"}}"#).0.away.mode,
+            AwayMode::Mixed
+        );
+    }
+
+    #[test]
+    fn mixed_resolves_reproducibly_near_50_30_20_and_is_not_a_cycle() {
+        for m in [
+            AwayMode::None,
+            AwayMode::Gallery,
+            AwayMode::Quote,
+            AwayMode::GalleryQuote,
+        ] {
+            assert_eq!(m.resolve(3), m, "plain modes resolve to themselves");
+        }
+        assert!(AwayMode::Mixed.wants_image() && AwayMode::Mixed.wants_quote());
+        let kind = |n: u32| AwayMode::Mixed.resolve(n);
+        assert_eq!(kind(77), kind(77), "reproducible");
+        let n = 10_000u32;
+        let count =
+            |m: AwayMode| (0..n).filter(|&i| kind(i) == m).count() as f64 * 100.0 / n as f64;
+        for (m, want) in [
+            (AwayMode::GalleryQuote, 50.0),
+            (AwayMode::Gallery, 30.0),
+            (AwayMode::Quote, 20.0),
+        ] {
+            assert!((count(m) - want).abs() <= 3.0, "{m:?} share {}", count(m));
+        }
+        assert_eq!(count(AwayMode::Mixed), 0.0, "resolve never returns mixed");
+        let windows_differ = (0..n - 10).any(|s| {
+            let c = |m: AwayMode| (s..s + 10).filter(|&i| kind(i) == m).count();
+            (
+                c(AwayMode::GalleryQuote),
+                c(AwayMode::Gallery),
+                c(AwayMode::Quote),
+            ) != (5, 3, 2)
+        });
+        assert!(windows_differ, "not a fixed 5/3/2 period-10 cycle");
     }
 }

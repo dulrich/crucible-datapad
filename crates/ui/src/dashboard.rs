@@ -1,8 +1,8 @@
 //! Cards dashboard (layout follows `references/spikes/2026-11-12-cards`).
 
-use crate::controls::{refresh_rect, strip, STRIP_W};
+use crate::controls::{mode_strip, refresh_rect, strip, MODE_W, STRIP_H, STRIP_W};
 use crate::text::{Fonts, Weight};
-use crate::{frame_rect, size, CardId, Feed, Frame, Orientation, Target};
+use crate::{frame_rect, size, CardId, Feed, Frame, Orientation, Target, EXIT_SIZE};
 use feeds::models::{Daily, FleetSummary, Forecast, NameList, RateLimits, ReadingIndex, Status};
 use screen::{Rect, Surface};
 
@@ -31,12 +31,16 @@ pub struct DashboardInput {
     pub reading: Feed<ReadingIndex>,
     /// Active light segment (0 Moon, 1 Contrast, 2 Sun).
     pub light: u8,
+    /// Active away-mode segment (0 none, 1 gallery, 2 quote, 3 gallery+quote, 4 mixed).
+    pub away_mode: u8,
     /// A refresh is running: the refresh segment is drawn filled and the status line reads
     /// `Wi-Fi on · refreshing…`. Only pixels inside [`busy_rects`] differ from the idle frame.
     pub busy: bool,
 }
 
 const STRIP_Y: i32 = 172;
+/// Top of the away-mode control: just under the status line, ending where the exit corner ends.
+const MODE_Y: i32 = 160 - STRIP_H;
 
 fn status_rect() -> Rect {
     Rect::new(M, 14, 850, 40)
@@ -195,6 +199,15 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
     // Control strip first: its targets win over the clock card (first match).
     c.targets
         .extend(strip(&mut c.s, strip_x, STRIP_Y, input.light, input.busy));
+    // The away-mode control sits in the header's free corner: right-aligned just left of the exit
+    // corner, between the status line (ends y 54) and the strip, so no card has to move.
+    c.targets.extend(mode_strip(
+        &mut c.s,
+        fonts,
+        wi - EXIT_SIZE as i32 - 8 - MODE_W,
+        MODE_Y,
+        input.away_mode,
+    ));
 
     // Header: device status line (dynamic), clock (dynamic), date. Stays clear of the exit corner.
     let status_rect = status_rect();

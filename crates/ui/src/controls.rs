@@ -1,6 +1,7 @@
 //! Control strip: the Moon / Contrast / Sun light segments (after the N1 Console surround control,
 //! lucide icons drawn procedurally) plus a rotate toggle. Pure drawing + hit targets.
 
+use crate::text::{Fonts, Weight};
 use crate::{frame_rect, Target};
 use screen::{Rect, Surface};
 
@@ -162,4 +163,69 @@ pub(crate) fn strip(
     rotate_icon(s, rot.x + ROT_W / 2, y + STRIP_H / 2, 0);
     targets.push((rot, Target::Rotate));
     targets
+}
+
+/// Number of away-mode segments: none, gallery, quote, gallery+quote, mixed.
+pub const MODE_SEGMENTS: u8 = 5;
+const MODE_SEG_W: i32 = 66;
+/// Total width of the away-mode control.
+pub(crate) const MODE_W: i32 = MODE_SEG_W * MODE_SEGMENTS as i32;
+const MODE_PX: f32 = 20.0;
+/// Short segment labels, in `Target::AwayMode` order.
+const MODE_LABELS: [&str; MODE_SEGMENTS as usize] = ["Off", "Image", "Quote", "Both", "Mix"];
+
+/// The away-mode segmented control with its top-left at (x, y), `STRIP_H` tall; `active` is the
+/// selected mode (clamped), drawn inverted like the light segments. Returns `AwayMode(i)` targets.
+pub(crate) fn mode_strip(
+    s: &mut Surface,
+    fonts: &Fonts,
+    x: i32,
+    y: i32,
+    active: u8,
+) -> Vec<(Rect, Target)> {
+    let active = active.min(MODE_SEGMENTS - 1);
+    let mut targets = Vec::new();
+    for (i, label) in (0..MODE_SEGMENTS).zip(MODE_LABELS) {
+        let r = Rect::new(
+            x + i as i32 * MODE_SEG_W,
+            y,
+            MODE_SEG_W as u32,
+            STRIP_H as u32,
+        );
+        let on = i == active;
+        if on {
+            s.fill_rect(r, 0);
+        } else if i > 0 && i - 1 != active {
+            s.fill_rect(Rect::new(r.x - 1, y, 2, STRIP_H as u32), 0);
+        }
+        let tw = fonts.measure(Weight::Medium, label, MODE_PX);
+        fonts.draw(
+            s,
+            Weight::Medium,
+            label,
+            MODE_PX,
+            r.x + (MODE_SEG_W - tw) / 2,
+            y + STRIP_H / 2 + 8,
+            if on { 255 } else { 0 },
+        );
+        targets.push((r, Target::AwayMode(i)));
+    }
+    frame_rect(s, Rect::new(x, y, MODE_W as u32, STRIP_H as u32), 3, 0);
+    targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_labels_fit_their_segments() {
+        let f = Fonts::embedded();
+        for l in MODE_LABELS {
+            assert!(
+                f.measure(Weight::Medium, l, MODE_PX) <= MODE_SEG_W - 6,
+                "{l}"
+            );
+        }
+    }
 }

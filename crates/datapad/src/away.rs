@@ -9,8 +9,11 @@ use std::time::Duration;
 
 use feeds::cache::{write_atomic, Cache};
 use feeds::http::get_with;
-use feeds::models::{away_image_src, valid_item_id, AwayIndex, Orientation as Wire, QuoteAnchor};
-use ui::AwayContent;
+use feeds::models::{
+    away_image_src, valid_item_id, AwayIndex, GalleryEntry, Orientation as Wire, QuoteAnchor,
+    Quotiness, Region,
+};
+use ui::{AwayContent, QuoteBox};
 
 use crate::config::AwayMode;
 use crate::lifecycle::beat;
@@ -227,25 +230,101 @@ pub fn evict_away(cache_dir: &Path, index: &AwayIndex) {
     }
 }
 
-/// Which gallery image and quote to show (indices into the available lists).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Selection {
-    pub image: Option<usize>,
-    pub quote: Option<usize>,
+/// Legacy-anchor bands: the device-side copies of `TOP_BAND` / `BOTTOM_BAND` in
+/// `crates/feed/src/manifest.rs` (the exporter's v1 migration), so a cached 0.3.x index (which
+/// carries only `quote`) places exactly as before until the first refresh.
+const TOP_BAND: Region = Region {
+    x0: 0,
+    y0: 0,
+    x1: 1000,
+    y1: 250,
+    weight: 1,
+};
+const BOTTOM_BAND: Region = Region {
+    x0: 0,
+    y0: 750,
+    x1: 1000,
+    y1: 1000,
+    weight: 1,
+};
+
+/// An image's effective quote state for the current orientation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Quoting {
+    /// No quote over this image.
+    Off,
+    /// Unassessed: the implicit centre block.
+    Unassessed,
+    /// Valid regions, each with its weight.
+    Regions(Vec<Region>),
 }
 
-/// Rotation: entry `next` picks `next % n` of each wanted list; a wanted list that is empty gives
-/// `None` (the caller falls back to the half that exists, or to `none`).
-pub fn select(mode: AwayMode, next: u32, n_images: usize, n_quotes: usize) -> Selection {
-    let pick = |wanted: bool, n: usize| (wanted && n > 0).then(|| next as usize % n);
-    Selection {
-        image: pick(mode.wants_image(), n_images),
-        quote: pick(mode.wants_quote(), n_quotes),
+/// The effective quote state of `g` for `o`: its regions when the index carries them (an empty list
+/// is no-quote; invalid regions are ignored, and a list with none valid left is no-quote), else the
+/// legacy `quote` anchor translated as the exporter migrates v1 (audit M3).
+fn quoting(g: &GalleryEntry, o: Wire) -> Quoting {
+    match g.regions(o) {
+        Some(rs) => {
+            let v: Vec<Region> = rs.iter().filter(|r| r.valid()).copied().collect();
+            if v.is_empty() {
+                Quoting::Off
+            } else {
+                Quoting::Regions(v)
+            }
+        }
+        None => match g.quote {
+            Some(QuoteAnchor::Off) => Quoting::Off,
+            Some(QuoteAnchor::Top) => Quoting::Regions(vec![TOP_BAND]),
+            Some(QuoteAnchor::Bottom) => Quoting::Regions(vec![BOTTOM_BAND]),
+            Some(QuoteAnchor::Centre) | None => Quoting::Unassessed,
+        },
     }
 }
 
-/// What the away frame shows on this entry, from the cache only (no network). A missing asset for
-/// the mode falls back (the other half, or `none`) and logs why.
+/// Selection weight of an image: how much it wants a quote (`low 1 / normal 2 / high 3`, absent =
+/// normal) under a quote, inverted (`3 / 2 / 1`) for an image shown solo.
+fn quotiness_weight(q: Option<Quotiness>, under_quote: bool) -> u32 {
+    let w = match q.unwrap_or(Quotiness::Normal) {
+        Quotiness::Low => 1,
+        Quotiness::Normal => 2,
+        Quotiness::High => 3,
+    };
+    if under_quote {
+        w
+    } else {
+        4 - w
+    }
+}
+
+/// The weighted rotation order: round `r` lists, in index order, every item whose weight exceeds
+/// `r`. Equal weights `w` give the plain index order repeated `w` times (so `slot % n` is the
+/// old rotation), and a heavier item recurs more often, spread across the rounds.
+fn weighted_order(weights: &[u32]) -> Vec<usize> {
+    let max = weights.iter().copied().max().unwrap_or(0);
+    (0..max)
+        .flat_map(|round| {
+            weights
+                .iter()
+                .enumerate()
+                .filter(move |(_, &w)| w > round)
+                .map(|(i, _)| i)
+        })
+        .collect()
+}
+
+/// A cached image and what is known about quoting over it.
+struct Cand<'a> {
+    g: &'a GalleryEntry,
+    path: std::path::PathBuf,
+    quoting: Quoting,
+    /// The cached file was fetched at the index's current rev for this orientation (audit M1):
+    /// only then do the index's regions describe the file's pixels.
+    rev_ok: bool,
+}
+
+/// What the away frame shows on this entry, from the cache only (no network). `mode` is the
+/// effective mode (`Mixed` resolves per entry from `next`). A missing asset for the mode falls back
+/// (the other half, or `none`) and logs why; a quote that does not fit its box is never shown.
 pub fn load_content(
     mode: AwayMode,
     cache: &Cache,
@@ -256,6 +335,7 @@ pub fn load_content(
     if mode == AwayMode::None {
         return AwayContent::default();
     }
+    let eff = mode.resolve(next);
     let wo = wire(o);
     let Some(index) = cache
         .read::<AwayIndex>(K_AWAY)
@@ -266,55 +346,121 @@ pub fn load_content(
         logf!("away: {mode:?} mode, no cached index; showing none");
         return AwayContent::default();
     };
+    let revs = stored_revs(cache);
     let dir = cache.dir().join(AWAY_DIR);
-    let paths: Vec<_> = index
+    let cands: Vec<Cand> = index
         .gallery
         .iter()
         .filter(|g| valid_item_id(&g.id) && g.rev(wo).is_some())
-        .map(|g| (g, dir.join(file_name(&g.id, wo))))
-        .filter(|(_, p)| regular_file(p))
+        .map(|g| Cand {
+            g,
+            path: dir.join(file_name(&g.id, wo)),
+            quoting: quoting(g, wo),
+            rev_ok: revs.get(&rev_key(&g.id, wo)).map(String::as_str) == g.rev(wo),
+        })
+        .filter(|c| regular_file(&c.path))
         .collect();
+    // Image pool: under a quote only rev-matched images with room for one (explicit or implicit
+    // region); solo, every cached image (a stale file may still show bare).
+    let pool: Vec<&Cand> = match eff {
+        AwayMode::GalleryQuote => cands
+            .iter()
+            .filter(|c| c.rev_ok && c.quoting != Quoting::Off)
+            .collect(),
+        AwayMode::Gallery => cands.iter().collect(),
+        _ => Vec::new(),
+    };
+    let weights: Vec<u32> = pool
+        .iter()
+        .map(|c| quotiness_weight(c.g.quotiness, eff == AwayMode::GalleryQuote))
+        .collect();
+    let order = weighted_order(&weights);
+    let slot = next as usize;
+    let picked = (!order.is_empty()).then(|| pool[order[slot % order.len()]]);
+    let image = picked.and_then(|c| {
+        let bytes = std::fs::read(&c.path).ok()?;
+        match ui::parse_pgm(&bytes) {
+            Some((w, h, _)) if (w, h) == wo.size() => Some(bytes),
+            _ => {
+                logf!("away: {} is not a {:?} P5", c.path.display(), wo.size());
+                None
+            }
+        }
+    });
+
     let all_quotes = index
         .quotes
         .iter()
         .filter(|q| !q.text.trim().is_empty())
         .count();
-    let quotes: Vec<_> = index
-        .quotes
-        .iter()
-        .filter(|q| ui::quote_fits(fonts, o, q))
-        .collect();
-    let too_long = all_quotes - quotes.len();
-    if too_long > 0 {
+    let fitting = |b: &QuoteBox| -> Vec<&feeds::models::Quote> {
+        index
+            .quotes
+            .iter()
+            .filter(|q| ui::quote_fits_in(fonts, o, b, q))
+            .collect()
+    };
+    let implicit = if eff.wants_quote() {
+        fitting(&QuoteBox::Implicit)
+    } else {
+        Vec::new()
+    };
+    let too_long = all_quotes - implicit.len();
+    if eff.wants_quote() && too_long > 0 {
         logf!(
             "away: skipped {too_long} of {all_quotes} quotes as too long for {}",
             wo.name()
         );
     }
-    let sel = select(mode, next, paths.len(), quotes.len());
-    let picked = sel.image.map(|i| &paths[i]);
-    let image = picked.and_then(|(_, path)| {
-        let bytes = std::fs::read(path).ok()?;
-        match ui::parse_pgm(&bytes) {
-            Some((w, h, _)) if (w, h) == wo.size() => Some(bytes),
+    let mut quote = None;
+    let mut quote_box = QuoteBox::Implicit;
+    if eff.wants_quote() {
+        match (&image, picked) {
+            (Some(_), Some(c)) => {
+                // The image's boxes by weight: the rotation's pick first, then the rest by weight.
+                let boxes: Vec<(QuoteBox, u32)> = match &c.quoting {
+                    Quoting::Regions(rs) => rs
+                        .iter()
+                        .map(|r| (QuoteBox::Region(*r), r.weight as u32))
+                        .collect(),
+                    _ => vec![(QuoteBox::Implicit, 1)],
+                };
+                let bw: Vec<u32> = boxes.iter().map(|b| b.1).collect();
+                let border = weighted_order(&bw);
+                // One pass over the image rotation advances the region pick (`lap`).
+                let lap = slot / order.len().max(1);
+                let first = border[lap % border.len()];
+                let mut tries = vec![first];
+                let mut rest: Vec<usize> = (0..boxes.len()).filter(|&i| i != first).collect();
+                rest.sort_by_key(|&i| std::cmp::Reverse(boxes[i].1));
+                tries.extend(rest);
+                for i in tries {
+                    let b = boxes[i].0;
+                    let fit = if b == QuoteBox::Implicit {
+                        implicit.clone()
+                    } else {
+                        fitting(&b)
+                    };
+                    if !fit.is_empty() {
+                        quote = Some(fit[slot % fit.len()].clone());
+                        quote_box = b;
+                        break;
+                    }
+                }
+                if quote.is_none() && all_quotes > 0 {
+                    logf!("away: no quote fits any region of the image; showing the image only");
+                }
+            }
             _ => {
-                logf!("away: {} is not a {:?} P5", path.display(), wo.size());
-                None
+                if !implicit.is_empty() {
+                    quote = Some(implicit[slot % implicit.len()].clone());
+                }
             }
         }
-    });
-    let anchor = match (&image, picked) {
-        (Some(_), Some((g, _))) => g.quote.unwrap_or(QuoteAnchor::Centre),
-        _ => QuoteAnchor::Centre,
-    };
-    let mut quote = sel.quote.map(|i| quotes[i].clone());
-    if anchor == QuoteAnchor::Off && quote.is_some() {
-        logf!("away: image is marked quote off; showing the image only");
-        quote = None;
     }
-    if mode.wants_image() && image.is_none() {
+    if eff.wants_image() && image.is_none() {
         logf!(
-            "away: {mode:?} mode, no cached image for {}; showing {}",
+            "away: {eff:?} mode, no cached image for {}; showing {}",
             wo.name(),
             if quote.is_some() {
                 "the quote only"
@@ -323,9 +469,9 @@ pub fn load_content(
             }
         );
     }
-    if mode.wants_quote() && quote.is_none() {
+    if eff.wants_quote() && quote.is_none() {
         logf!(
-            "away: {mode:?} mode, no cached quote; showing {}",
+            "away: {eff:?} mode, no cached quote; showing {}",
             if image.is_some() {
                 "the image only"
             } else {
@@ -336,14 +482,14 @@ pub fn load_content(
     AwayContent {
         image,
         quote,
-        anchor,
+        quote_box,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use feeds::models::{GalleryEntry, Quote};
+    use feeds::models::Quote;
     use std::path::PathBuf;
     use ui::Fonts;
 
@@ -377,59 +523,247 @@ mod tests {
         b.resize(b.len() + (w * h) as usize, 0x80);
         b
     }
+    /// Write `idx` and a portrait file per entry whose last byte identifies it (`10 + position`);
+    /// the stored rev matches the index unless the id is in `stale`.
+    fn seed(tag: &str, idx: &AwayIndex, stale: &[&str]) -> (PathBuf, Cache) {
+        let d = tmp(tag);
+        let cache = Cache::new(&d);
+        cache
+            .write(K_AWAY, &serde_json::to_string(idx).unwrap())
+            .unwrap();
+        let dir = d.join("away");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut revs = HashMap::new();
+        for (i, g) in idx.gallery.iter().enumerate() {
+            let mut b = pgm(Wire::Portrait);
+            *b.last_mut().unwrap() = 10 + i as u8;
+            std::fs::write(dir.join(format!("{}-portrait.pgm", g.id)), b).unwrap();
+            let rev = if stale.contains(&g.id.as_str()) {
+                "old"
+            } else {
+                "aaaa"
+            };
+            revs.insert(format!("{}-portrait", g.id), rev.to_string());
+        }
+        cache
+            .write(K_AWAY_REVS, &serde_json::to_string(&revs).unwrap())
+            .unwrap();
+        (d, cache)
+    }
+
+    fn which(c: &AwayContent) -> Option<u8> {
+        c.image.as_ref().map(|b| *b.last().unwrap() - 10)
+    }
+
+    const P: screen::Orientation = screen::Orientation::Portrait;
 
     #[test]
-    fn rotation_wraps_and_falls_back() {
-        let m = AwayMode::GalleryQuote;
+    fn weighted_order_is_the_old_rotation_for_equal_weights() {
+        assert_eq!(weighted_order(&[2, 2, 2]), [0, 1, 2, 0, 1, 2]);
+        assert_eq!(weighted_order(&[1, 3]), [0, 1, 1, 1]);
+        assert_eq!(weighted_order(&[3, 1, 2]), [0, 1, 2, 0, 2, 0]);
+        assert!(weighted_order(&[]).is_empty());
+        assert!(weighted_order(&[0]).is_empty());
+    }
+
+    #[test]
+    fn legacy_anchor_translates_like_the_exporter_and_regions_win() {
+        let anchor = |q: Option<QuoteAnchor>| {
+            let mut g = entry("a", true, true);
+            g.quote = q;
+            quoting(&g, Wire::Portrait)
+        };
+        assert_eq!(anchor(None), Quoting::Unassessed);
+        assert_eq!(anchor(Some(QuoteAnchor::Centre)), Quoting::Unassessed);
+        assert_eq!(anchor(Some(QuoteAnchor::Off)), Quoting::Off);
         assert_eq!(
-            select(m, 0, 3, 2),
-            Selection {
-                image: Some(0),
-                quote: Some(0)
+            anchor(Some(QuoteAnchor::Top)),
+            Quoting::Regions(vec![TOP_BAND])
+        );
+        assert_eq!(
+            anchor(Some(QuoteAnchor::Bottom)),
+            Quoting::Regions(vec![BOTTOM_BAND])
+        );
+        let mut g = entry("a", true, true);
+        g.quote = Some(QuoteAnchor::Off);
+        g.portrait_regions = Some(vec![TOP_BAND]);
+        assert_eq!(
+            quoting(&g, Wire::Portrait),
+            Quoting::Regions(vec![TOP_BAND])
+        );
+        assert_eq!(
+            quoting(&g, Wire::Landscape),
+            Quoting::Off,
+            "a legacy anchor only speaks for an orientation without regions"
+        );
+        g.portrait_regions = Some(vec![]);
+        assert_eq!(quoting(&g, Wire::Portrait), Quoting::Off);
+        let bad = Region { x1: 0, ..TOP_BAND };
+        g.portrait_regions = Some(vec![bad, BOTTOM_BAND]);
+        assert_eq!(
+            quoting(&g, Wire::Portrait),
+            Quoting::Regions(vec![BOTTOM_BAND]),
+            "invalid regions are ignored"
+        );
+        g.portrait_regions = Some(vec![bad]);
+        assert_eq!(quoting(&g, Wire::Portrait), Quoting::Off);
+    }
+
+    #[test]
+    fn cached_legacy_index_places_and_filters_as_before() {
+        let mut off = entry("off", true, true);
+        off.quote = Some(QuoteAnchor::Off);
+        let mut bottom = entry("bottom", true, true);
+        bottom.quote = Some(QuoteAnchor::Bottom);
+        let idx = AwayIndex {
+            gallery: vec![off, bottom, entry("plain", true, true)],
+            quotes: vec![quote("q")],
+        };
+        let (d, cache) = seed("legacy", &idx, &[]);
+        let f = Fonts::embedded();
+        let mut seen = HashSet::new();
+        for n in 0..12 {
+            let c = load_content(AwayMode::GalleryQuote, &cache, P, n, &f);
+            let img = which(&c).unwrap();
+            assert_ne!(img, 0, "a quote: off image is not in the pool");
+            assert!(c.quote.is_some());
+            let want = if img == 1 {
+                QuoteBox::Region(BOTTOM_BAND)
+            } else {
+                QuoteBox::Implicit
+            };
+            assert_eq!(c.quote_box, want);
+            seen.insert(img);
+        }
+        assert_eq!(seen, HashSet::from([1, 2]));
+        let bare: HashSet<_> = (0..12)
+            .map(|n| load_content(AwayMode::Gallery, &cache, P, n, &f))
+            .inspect(|c| assert!(c.quote.is_none()))
+            .filter_map(|c| which(&c))
+            .collect();
+        assert_eq!(bare, HashSet::from([0, 1, 2]), "off shows bare in gallery");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pool_excludes_no_quote_and_rev_mismatch_under_a_quote_only() {
+        let mut none = entry("none", true, true);
+        none.portrait_regions = Some(vec![]);
+        let mut stale = entry("stale", true, true);
+        stale.portrait_regions = Some(vec![BOTTOM_BAND]);
+        let mut ok = entry("ok", true, true);
+        ok.portrait_regions = Some(vec![TOP_BAND]);
+        let idx = AwayIndex {
+            gallery: vec![none, stale, ok, entry("open", true, true)],
+            quotes: vec![quote("q")],
+        };
+        let (d, cache) = seed("pool", &idx, &["stale"]);
+        let f = Fonts::embedded();
+        let under: HashSet<_> = (0..24)
+            .map(|n| load_content(AwayMode::GalleryQuote, &cache, P, n, &f))
+            .inspect(|c| assert!(c.quote.is_some()))
+            .filter_map(|c| which(&c))
+            .collect();
+        assert_eq!(under, HashSet::from([2, 3]), "no-quote and stale excluded");
+        let solo: Vec<_> = (0..24)
+            .map(|n| load_content(AwayMode::Gallery, &cache, P, n, &f))
+            .collect();
+        assert!(solo.iter().all(|c| c.quote.is_none()));
+        let solo: HashSet<_> = solo.iter().filter_map(which).collect();
+        assert_eq!(solo, HashSet::from([0, 1, 2, 3]), "gallery keeps them all");
+        // Every image rev-mismatched: nothing may carry a quote, so the quote shows alone.
+        let (d2, stale_all) = seed("pool-stale", &idx, &["none", "stale", "ok", "open"]);
+        let c = load_content(AwayMode::GalleryQuote, &stale_all, P, 0, &f);
+        assert!(c.image.is_none() && c.quote.is_some());
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn quotiness_favours_high_under_a_quote_and_low_solo() {
+        let mut lo = entry("lo", true, true);
+        lo.quotiness = Some(Quotiness::Low);
+        let mut hi = entry("hi", true, true);
+        hi.quotiness = Some(Quotiness::High);
+        let idx = AwayIndex {
+            gallery: vec![lo, hi],
+            quotes: vec![quote("q")],
+        };
+        let (d, cache) = seed("quotiness", &idx, &[]);
+        let f = Fonts::embedded();
+        let count = |m: AwayMode| {
+            let mut c = [0usize; 2];
+            for n in 0..400 {
+                c[which(&load_content(m, &cache, P, n, &f)).unwrap() as usize] += 1;
             }
-        );
-        assert_eq!(
-            select(m, 4, 3, 2),
-            Selection {
-                image: Some(1),
-                quote: Some(0)
+            c
+        };
+        assert_eq!(count(AwayMode::GalleryQuote), [100, 300], "high favoured");
+        assert_eq!(count(AwayMode::Gallery), [300, 100], "low favoured solo");
+        assert_eq!(quotiness_weight(None, true), quotiness_weight(None, false));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn regions_never_yield_a_non_fitting_quote() {
+        let f = Fonts::embedded();
+        let mut a = entry("a", true, true);
+        a.portrait_regions = Some(vec![TOP_BAND, BOTTOM_BAND]);
+        a.landscape_regions = Some(vec![TOP_BAND, BOTTOM_BAND]);
+        let idx = AwayIndex {
+            gallery: vec![a],
+            quotes: vec![
+                long_quote(),
+                quote("short one"),
+                quote(&"a medium quote that needs a few lines of width ".repeat(3)),
+            ],
+        };
+        let (d, cache) = seed("regionfit", &idx, &[]);
+        let mut seen: Vec<QuoteBox> = Vec::new();
+        for n in 0..24 {
+            let c = load_content(AwayMode::GalleryQuote, &cache, P, n, &f);
+            assert!(c.image.is_some());
+            let q = c.quote.expect("a short quote fits a band");
+            assert!(matches!(c.quote_box, QuoteBox::Region(_)));
+            assert!(ui::quote_fits_in(&f, P, &c.quote_box, &q), "n={n}");
+            if !seen.contains(&c.quote_box) {
+                seen.push(c.quote_box);
             }
-        );
+        }
+        assert_eq!(seen.len(), 2, "both regions get used");
+        // Only quotes too long for any region: the image shows bare, never a clipped quote.
+        let only_long = AwayIndex {
+            gallery: idx.gallery.clone(),
+            quotes: vec![long_quote()],
+        };
+        cache
+            .write(K_AWAY, &serde_json::to_string(&only_long).unwrap())
+            .unwrap();
+        let c = load_content(AwayMode::GalleryQuote, &cache, P, 0, &f);
+        assert!(c.image.is_some() && c.quote.is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mixed_mode_shows_all_three_kinds() {
+        let idx = AwayIndex {
+            gallery: vec![entry("a", true, true), entry("b", true, true)],
+            quotes: vec![quote("q")],
+        };
+        let (d, cache) = seed("mixed", &idx, &[]);
+        let f = Fonts::embedded();
+        let kinds: HashSet<_> = (0..40)
+            .map(|n| {
+                let c = load_content(AwayMode::Mixed, &cache, P, n, &f);
+                assert_eq!(c, load_content(AwayMode::Mixed, &cache, P, n, &f));
+                (c.image.is_some(), c.quote.is_some())
+            })
+            .collect();
         assert_eq!(
-            select(m, u32::MAX, 3, 2).image,
-            Some((u32::MAX as usize) % 3)
+            kinds,
+            HashSet::from([(true, true), (true, false), (false, true)])
         );
-        assert_eq!(
-            select(m, 5, 0, 2),
-            Selection {
-                image: None,
-                quote: Some(1)
-            }
-        );
-        assert_eq!(
-            select(m, 5, 3, 0),
-            Selection {
-                image: Some(2),
-                quote: None
-            }
-        );
-        assert_eq!(
-            select(AwayMode::Gallery, 5, 3, 2).quote,
-            None,
-            "unwanted half"
-        );
-        assert_eq!(
-            select(AwayMode::Quote, 5, 3, 2).image,
-            None,
-            "unwanted half"
-        );
-        assert_eq!(
-            select(AwayMode::None, 5, 3, 2),
-            Selection {
-                image: None,
-                quote: None
-            }
-        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -530,50 +864,6 @@ mod tests {
             &f,
         );
         assert!(c.quote.is_none());
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn load_carries_the_anchor_and_off_drops_the_quote() {
-        let d = tmp("anchor");
-        let cache = Cache::new(&d);
-        let mut a = entry("a", true, true);
-        a.quote = Some(QuoteAnchor::Bottom);
-        let mut b = entry("b", true, true);
-        b.quote = Some(QuoteAnchor::Off);
-        let idx = AwayIndex {
-            gallery: vec![a, b, entry("c", true, true)],
-            quotes: vec![quote("q")],
-        };
-        cache
-            .write(K_AWAY, &serde_json::to_string(&idx).unwrap())
-            .unwrap();
-        let dir = d.join("away");
-        std::fs::create_dir_all(&dir).unwrap();
-        for id in ["a", "b", "c"] {
-            std::fs::write(dir.join(format!("{id}-portrait.pgm")), pgm(Wire::Portrait)).unwrap();
-        }
-        let p = screen::Orientation::Portrait;
-        let f = Fonts::embedded();
-        let c = load_content(AwayMode::GalleryQuote, &cache, p, 0, &f);
-        assert_eq!(c.anchor, QuoteAnchor::Bottom);
-        assert_eq!(c.quote.unwrap().text, "q");
-        let c = load_content(AwayMode::GalleryQuote, &cache, p, 1, &f);
-        assert_eq!(c.anchor, QuoteAnchor::Off);
-        assert!(
-            c.image.is_some() && c.quote.is_none(),
-            "off shows the image bare"
-        );
-        let c = load_content(AwayMode::GalleryQuote, &cache, p, 2, &f);
-        assert_eq!(
-            c.anchor,
-            QuoteAnchor::Centre,
-            "no entry anchor means centre"
-        );
-        assert!(c.quote.is_some());
-        let c = load_content(AwayMode::Quote, &cache, p, 0, &f);
-        assert!(c.image.is_none());
-        assert_eq!(c.anchor, QuoteAnchor::Centre, "no image, centre");
         let _ = std::fs::remove_dir_all(&d);
     }
 

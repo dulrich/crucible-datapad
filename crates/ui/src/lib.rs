@@ -11,7 +11,7 @@ use feeds::cache::Cached;
 pub use screen::Orientation;
 use screen::{Rect, Surface};
 
-pub use away::{away, away_with, quote_fits, AwayContent};
+pub use away::{away, away_with, quote_fits, quote_fits_in, AwayContent, QuoteBox};
 pub use dashboard::{busy_rects, dashboard, DashboardInput, DeviceStatus};
 pub use feeds::models::{
     Daily, FleetSummary, Forecast, Host, NameList, RateLimits, ReadingEntry, ReadingIndex,
@@ -50,6 +50,8 @@ pub enum Target {
     Exit,
     /// Light segment 0..=2 (Moon, Contrast, Sun).
     Light(u8),
+    /// Away-mode segment 0..=4 (none, gallery, quote, gallery+quote, mixed).
+    AwayMode(u8),
     /// Toggle portrait / landscape.
     Rotate,
     /// Refresh now (control strip).

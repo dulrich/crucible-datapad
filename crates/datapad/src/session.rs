@@ -107,6 +107,8 @@ pub struct Session {
     pub power_quiet: Option<Instant>,
     /// Away rotation index (persisted in `state.json`).
     pub away_next: u32,
+    /// The mode picked on the dashboard control (persisted); overrides `cfg.away.mode`.
+    pub away_mode: Option<AwayMode>,
     pub state_path: PathBuf,
 }
 
@@ -144,6 +146,7 @@ impl Session {
             turn_quiet: None,
             power_quiet: None,
             away_next: state.away_next,
+            away_mode: state.away_mode,
             state_path,
         }
     }
@@ -195,8 +198,14 @@ impl Session {
             fleet: self.fleet_feed(now),
             reading: self.reading_feed(now),
             light: self.light.selected(),
+            away_mode: self.effective_mode().index(),
             busy: self.busy,
         }
+    }
+
+    /// The away mode in force: the dashboard pick, else `config.json`'s default.
+    pub fn effective_mode(&self) -> AwayMode {
+        self.away_mode.unwrap_or(self.cfg.away.mode)
     }
 
     pub fn read_set(&self) -> HashSet<String> {
@@ -326,6 +335,7 @@ impl Session {
             orientation: self.orientation,
             light: self.light.selected(),
             away_next: self.away_next,
+            away_mode: self.away_mode,
         };
         match st.save(Path::new(&self.state_path)) {
             Ok(()) => logf!("state saved: {st:?}"),
@@ -365,7 +375,7 @@ impl Session {
             req.net.push(NetCmd::DropPrefetch);
         }
         if step.draw_away {
-            let mode = self.cfg.away.mode;
+            let mode = self.effective_mode();
             let content = away::load_content(
                 mode,
                 &self.cache,
@@ -478,6 +488,12 @@ impl Session {
             }
             Some(Target::Light(i)) if *i <= 2 => {
                 self.light.select(self.ops.as_mut(), *i);
+                self.persist();
+                draw = Some(Wave::Nav);
+            }
+            Some(Target::AwayMode(i)) if AwayMode::from_index(*i).is_some() => {
+                self.away_mode = AwayMode::from_index(*i);
+                logf!("away mode: {:?}", self.effective_mode());
                 self.persist();
                 draw = Some(Wave::Nav);
             }
@@ -670,6 +686,28 @@ mod tests {
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
         assert_eq!(s.view, View::Dashboard);
         assert_eq!(s.on_tap(None, now, 0, no_drain), Req::default());
+    }
+
+    #[test]
+    fn mode_tap_persists_overrides_config_and_feeds_the_dashboard() {
+        let mut t = session("mode");
+        let s = &mut t.s;
+        let now = Instant::now();
+        assert_eq!(s.effective_mode(), AwayMode::None, "config default");
+        let r = s.on_tap(Some(&Target::AwayMode(4)), now, 0, no_drain);
+        assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+        assert_eq!(s.effective_mode(), AwayMode::Mixed);
+        assert_eq!(s.dashboard_input(0).away_mode, 4);
+        let (st, err) = State::load(&s.state_path);
+        assert_eq!((st.away_mode, err), (Some(AwayMode::Mixed), None));
+        s.on_tap(Some(&Target::AwayMode(1)), now, 0, no_drain);
+        assert_eq!(
+            State::load(&s.state_path).0.away_mode,
+            Some(AwayMode::Gallery)
+        );
+        // A segment the control does not have changes nothing.
+        s.on_tap(Some(&Target::AwayMode(9)), now, 0, no_drain);
+        assert_eq!(s.effective_mode(), AwayMode::Gallery);
     }
 
     #[test]
