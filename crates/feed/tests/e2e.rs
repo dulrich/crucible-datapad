@@ -682,6 +682,12 @@ fn away_index_and_image_round_trip() {
     let mut sheet = b"P5\n1072 1448\n255\n".to_vec();
     sheet.resize(sheet.len() + 1072 * 1448, 0x88);
     std::fs::write(gallery.join("trial.pgm"), &sheet).unwrap();
+    // only assessed orientations are served
+    std::fs::write(
+        gallery.join("gallery.json"),
+        r#"{"version":2,"images":{"trial.pgm":{"portrait":{"regions":[]},"landscape":{"regions":[]}}}}"#,
+    )
+    .unwrap();
     std::fs::write(
         vault.join("daily/day/2026-11-01/3-2-1 On things.md"),
         "## 2 QUOTES FROM OTHERS\n\nI.\n\nWriter **A. Person** on it:\n\n“Do the work.”\n\n*Source: Book (2001)*---\n\n## 1 QUESTION FOR YOU\n",

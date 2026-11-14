@@ -97,6 +97,12 @@ impl ImageMeta {
         self.landscape.as_ref().and_then(|l| l.ok) != Some(false)
     }
 
+    /// Whether `o` is served: only an assessed orientation (regions or no-quote) is used, and
+    /// landscape also needs not to be marked unsuitable. Unassessed = not used in that mode.
+    pub fn usable(&self, o: Orientation) -> bool {
+        self.regions(o).is_some() && (o == Orientation::Portrait || self.landscape_ok())
+    }
+
     /// Quotiness for `o`: the orientation's own value, else the top-level fallback.
     pub fn quotiness(&self, o: Orientation) -> Option<Quotiness> {
         let own = match o {
@@ -468,6 +474,28 @@ mod tests {
             }
             assert_eq!(back.images[n].quotiness, None);
         }
+    }
+
+    #[test]
+    fn only_assessed_orientations_are_usable() {
+        let doc = r#"{"version":2,"images":{
+            "a.jpg":{"portrait":{"regions":[]},"landscape":{"crop":0,"rotate":90}},
+            "b.jpg":{"landscape":{"ok":false,"regions":[]}},
+            "c.jpg":{"landscape":{"ok":true,"regions":[{"x0":0,"y0":0,"x1":500,"y1":500}]}}}}"#;
+        let all: Vec<String> = ["a.jpg", "b.jpg", "c.jpg"].map(String::from).to_vec();
+        let (m, w) = parse_manifest(doc.as_bytes(), Some(&all));
+        assert!(w.is_empty(), "{w:?}");
+        let u = |n: &str| {
+            Orientation::ALL.map(|o| m.images.get(n).cloned().unwrap_or_default().usable(o))
+        };
+        assert_eq!(
+            u("a.jpg"),
+            [true, false],
+            "a fit without regions is unassessed"
+        );
+        assert_eq!(u("b.jpg"), [false, false], "not ok wins over assessed");
+        assert_eq!(u("c.jpg"), [false, true]);
+        assert_eq!(u("unlisted.jpg"), [false, false]);
     }
 
     #[test]

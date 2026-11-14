@@ -166,8 +166,10 @@ pub fn encode_landscape(bytes: &[u8], crop: u16, rotate: Option<u16>) -> Option<
 
 type Encoded = [Option<Arc<Vec<u8>>>; 2];
 
-/// What a cached encode depends on: the file stamp, the landscape crop, landscape `ok` and rotate.
-type EncodeKey = (Stamp, u16, bool, Option<u16>);
+/// What a cached encode depends on: the file stamp, the landscape crop, which orientations are
+/// usable ([`ImageMeta::usable`](crate::manifest::ImageMeta::usable), portrait then landscape)
+/// and rotate.
+type EncodeKey = (Stamp, u16, [bool; 2], Option<u16>);
 
 /// Encoded gallery images kept across rebuilds, keyed by source path, invalidated when the
 /// file stamp or its landscape crop / suitability changes.
@@ -208,7 +210,8 @@ pub fn build_gallery(dir: &Path, cache: &mut GalleryCache) -> (Vec<GalleryEntry>
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let meta = manifest.images.get(&name).cloned().unwrap_or_default();
-        let key: EncodeKey = (st, meta.crop(), meta.landscape_ok(), meta.rotate());
+        let usable = Orientation::ALL.map(|o| meta.usable(o));
+        let key: EncodeKey = (st, meta.crop(), usable, meta.rotate());
         let enc = match cache.entries.get(&path) {
             Some((k, e)) if *k == key => {
                 cache.reused += 1;
@@ -217,15 +220,15 @@ pub fn build_gallery(dir: &Path, cache: &mut GalleryCache) -> (Vec<GalleryEntry>
             _ => {
                 cache.encoded += 1;
                 let bytes = std::fs::read(&path).unwrap_or_default();
-                let (crop, landscape_ok, rotate) = (key.1, key.2, key.3);
-                let e: Encoded = Orientation::ALL.map(|o| match o {
-                    Orientation::Portrait => encode_for(&bytes, o, 500).map(Arc::new),
-                    Orientation::Landscape if !landscape_ok => None,
+                let (crop, usable, rotate) = (key.1, key.2, key.3);
+                let e: Encoded = [0, 1].map(|i| match Orientation::ALL[i] {
+                    _ if !usable[i] => None,
+                    o @ Orientation::Portrait => encode_for(&bytes, o, 500).map(Arc::new),
                     Orientation::Landscape => encode_landscape(&bytes, crop, rotate).map(Arc::new),
                 });
-                for (o, img) in Orientation::ALL.iter().zip(&e) {
-                    let unsuitable = *o == Orientation::Landscape && !landscape_ok;
-                    if img.is_none() && !unsuitable {
+                for (i, img) in e.iter().enumerate() {
+                    let o = Orientation::ALL[i];
+                    if img.is_none() && usable[i] {
                         eprintln!(
                             "datapad-feed: gallery {name:?}: no {} image (undecodable or a PGM of another size)",
                             o.name()
@@ -564,6 +567,18 @@ mod tests {
         d
     }
 
+    /// Writes a v2 manifest marking every one of `names` assessed (no-quote) in both orientations.
+    fn assess_all(dir: &Path, names: &[&str]) {
+        let body: Vec<String> = names
+            .iter()
+            .map(|n| {
+                format!(r#""{n}":{{"portrait":{{"regions":[]}},"landscape":{{"regions":[]}}}}"#)
+            })
+            .collect();
+        let m = format!(r#"{{"version":2,"images":{{{}}}}}"#, body.join(","));
+        fs::write(dir.join(GALLERY_MANIFEST), m).unwrap();
+    }
+
     const NOTE: &str = "# 3-2-1\n\n## 3 IDEAS FROM ME\n\nI.\n\nnot a quote\n\n## 2 QUOTES FROM OTHERS\n\nI.\n\nJournalist and author **Hunter S. Thompson** on going for it:\n\n“Who is the happier man, he who has braved the storm of life and lived?”\n\n*Source: Security (1955)*---\n\nII.\n\n**Mike Deegan,** head coach, on success:\n\n“Show up every day.\n\nDo it with joy.”\n\n*Source:* [*The Denisonian*](https://example.com/x)\n\nIII.\n\nNobody in bold on this one:\n\n“Orphan text.”\n\nIV.\n\nWriter **Roger Ebert** on life:\n\n“We must try.”\n\n## 1 QUESTION FOR YOU\n\nII.\n\n**Not** “a quote”\n";
 
     #[test]
@@ -698,6 +713,7 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         fs::write(d.join("photo.png"), &png).unwrap();
+        assess_all(&d, &["sheet.pgm", "small.pgm", "photo.png"]);
         let mut cache = GalleryCache::default();
         let (entries, images) = build_gallery(&d, &mut cache);
         assert_eq!(cache.encoded, 3);
@@ -758,18 +774,14 @@ mod tests {
         assert_eq!(warns.len(), 2, "{warns:?}");
         let mut cache = GalleryCache::default();
         let (e, _) = build_gallery(&d, &mut cache);
-        let by = |n: &str| e.iter().find(|e| e.id == item_id(n)).unwrap().clone();
-        let (a, b) = (by("a.pgm"), by("b.pgm"));
-        assert_eq!(
-            (a.quote, b.quote),
-            (None, None),
-            "bottom is not off on the wire"
-        );
+        let by = |n: &str| e.iter().find(|e| e.id == item_id(n)).cloned();
+        let a = by("a.pgm").unwrap();
+        assert_eq!(a.quote, None, "bottom is not off on the wire");
         assert_eq!(
             a.regions(Orientation::Landscape),
             Some(&[crate::manifest::BOTTOM_BAND][..])
         );
-        assert_eq!(b.portrait_regions, None);
+        assert!(by("b.pgm").is_none(), "b unassessed: not served");
         assert_eq!(cache.manifest_warned.len(), 2);
         // unparsable and oversized manifests are ignored whole
         fs::write(d.join(GALLERY_MANIFEST), "{nope").unwrap();
@@ -829,6 +841,7 @@ mod tests {
         fs::write(d.join("a.png"), gradient_png(60, 120)).unwrap();
         fs::write(d.join("b.png"), gradient_png(60, 120)).unwrap();
         let mut cache = GalleryCache::default();
+        assess_all(&d, &["a.png", "b.png"]);
         let (_, before) = build_gallery(&d, &mut cache);
         let ida = item_id("a.png");
         let manifest = |crop: u16| {
@@ -856,7 +869,7 @@ mod tests {
         assert_eq!(
             imgs[&(ida.clone(), Orientation::Landscape)],
             before[&(ida.clone(), Orientation::Landscape)],
-            "crop 500 is the no-manifest bytes"
+            "crop 500 is the default-crop bytes"
         );
         fs::write(d.join(GALLERY_MANIFEST), manifest(0)).unwrap();
         let (e2, imgs2) = build_gallery(&d, &mut cache);
@@ -892,6 +905,7 @@ mod tests {
         let first = b.step(Some(&v));
         assert_eq!(first.index.quotes.len(), 3);
         fs::write(g.join("a.pgm"), pgm(1072, 1448)).unwrap();
+        assess_all(&g, &["a.pgm"]);
         // vault unresolved: quotes kept, gallery rebuilt
         let r = b.step(None);
         assert_eq!(r.index.quotes, first.index.quotes);
@@ -951,7 +965,7 @@ mod tests {
         fs::write(d.join("a.png"), &src).unwrap();
         let rev_with = |rot: &str| {
             let m = format!(
-                r#"{{"version":2,"images":{{"a.png":{{"landscape":{{"crop":0{rot}}}}}}}}}"#
+                r#"{{"version":2,"images":{{"a.png":{{"landscape":{{"crop":0,"regions":[]{rot}}}}}}}}}"#
             );
             fs::write(d.join(GALLERY_MANIFEST), m).unwrap();
             let (e, imgs) = build_gallery(&d, &mut GalleryCache::default());
@@ -973,7 +987,7 @@ mod tests {
         build_gallery(&d, &mut cache);
         fs::write(
             d.join(GALLERY_MANIFEST),
-            r#"{"version":2,"images":{"a.png":{"landscape":{"crop":0}}}}"#,
+            r#"{"version":2,"images":{"a.png":{"landscape":{"crop":0,"regions":[]}}}}"#,
         )
         .unwrap();
         build_gallery(&d, &mut cache);
