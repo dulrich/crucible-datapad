@@ -4,6 +4,13 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.4.1 — 2026-11-14
+
+- datapad: quotiness is per orientation, so an image can be good under a quote in portrait and poor in landscape (or the reverse).
+- datapad-feed: a landscape image can be served as its portrait frame rotated 90° either way (`landscape.rotate: 90|270` in `gallery.json`) instead of a crop, for images no crop suits; the annotator gains a fit control (crop / rotate ↻ / rotate ↺).
+- datapad-feed: only annotated orientations are served: an orientation with no quote regions and not marked no-quote is left out of that orientation (an image annotated in neither is left out entirely; a crop or rotate alone does not count). A missing `gallery.json` therefore serves no gallery images.
+- datapad-feed: `gallery.json` writes quotiness under `portrait` / `landscape`; a 0.4.0 top-level `quotiness` still loads as the value for both and is moved there on the next save.
+
 ## 0.4.0 — 2026-11-14
 
 - datapad: a five-segment away-mode control (Off / Image / Quote / Both / Mix) in the dashboard header; the pick is saved in `state.json`, survives a restart and overrides `config.json` `away.mode`.
