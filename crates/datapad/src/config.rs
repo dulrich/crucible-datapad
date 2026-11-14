@@ -9,6 +9,56 @@ use ui::UnsupportedGlyphs;
 
 pub const DEFAULT_PATH: &str = "/mnt/us/datapad/config.json";
 
+/// What the away (power-key) screen shows: today's plain "Away" frame, a gallery image, a quote, or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AwayMode {
+    #[default]
+    None,
+    Gallery,
+    Quote,
+    GalleryQuote,
+}
+
+impl AwayMode {
+    pub fn parse(s: &str) -> Option<AwayMode> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "none" => AwayMode::None,
+            "gallery" => AwayMode::Gallery,
+            "quote" => AwayMode::Quote,
+            "gallery+quote" => AwayMode::GalleryQuote,
+            _ => return None,
+        })
+    }
+
+    pub fn wants_image(self) -> bool {
+        matches!(self, AwayMode::Gallery | AwayMode::GalleryQuote)
+    }
+
+    pub fn wants_quote(self) -> bool {
+        matches!(self, AwayMode::Quote | AwayMode::GalleryQuote)
+    }
+}
+
+/// The `away` block: `{ "mode": "none" }` (default).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Away {
+    pub mode: AwayMode,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawAway {
+    mode: String,
+}
+
+impl Default for RawAway {
+    fn default() -> Self {
+        RawAway {
+            mode: "none".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Reading {
@@ -43,6 +93,8 @@ pub struct Config {
     pub prefetch_top: usize,
     /// Seconds a network window stays open waiting for more jobs (clamped `0..=120`).
     pub net_linger_secs: u64,
+    /// The away screen content (`mode` none keeps the plain frame and fetches nothing).
+    pub away: Away,
     /// Fallback messages from resolving the values (unknown waveform / mode / glyph policy), in order.
     pub warnings: Vec<String>,
 }
@@ -89,6 +141,7 @@ struct RawConfig {
     unsupported_glyphs: String,
     prefetch_top: usize,
     net_linger_secs: u64,
+    away: RawAway,
 }
 
 impl Default for RawConfig {
@@ -107,6 +160,7 @@ impl Default for RawConfig {
             unsupported_glyphs: "strip".into(),
             prefetch_top: 10,
             net_linger_secs: 20,
+            away: RawAway::default(),
         }
     }
 }
@@ -185,6 +239,15 @@ impl RawConfig {
                 UnsupportedGlyphs::Strip
             }
         };
+        let away = Away {
+            mode: AwayMode::parse(&self.away.mode).unwrap_or_else(|| {
+                warnings.push(format!(
+                    "away.mode: unknown {:?}, using none",
+                    self.away.mode
+                ));
+                AwayMode::None
+            }),
+        };
         Config {
             weather_url: self.weather_url,
             rate_limits_url: self.rate_limits_url,
@@ -199,6 +262,7 @@ impl RawConfig {
             unsupported_glyphs,
             prefetch_top: self.prefetch_top.min(50),
             net_linger_secs: self.net_linger_secs.min(120),
+            away,
             warnings,
         }
     }
@@ -274,6 +338,8 @@ pub const OUTBOX_PATH: &str = "/mnt/us/datapad/outbox.json";
 pub struct State {
     pub orientation: Orientation,
     pub light: u8,
+    /// Away rotation index: advances on every away entry that shows gallery/quote content.
+    pub away_next: u32,
 }
 
 impl Default for State {
@@ -281,6 +347,7 @@ impl Default for State {
         State {
             orientation: Orientation::Portrait,
             light: 0,
+            away_next: 0,
         }
     }
 }
@@ -289,6 +356,8 @@ impl Default for State {
 struct StateFile {
     orientation: String,
     light: u8,
+    #[serde(default)]
+    away_next: u32,
 }
 
 impl State {
@@ -302,6 +371,7 @@ impl State {
         (f.light <= 2).then_some(State {
             orientation,
             light: f.light,
+            away_next: f.away_next,
         })
     }
 
@@ -324,7 +394,10 @@ impl State {
             Orientation::Portrait => "portrait",
             Orientation::Landscape => "landscape",
         };
-        format!("{{\"orientation\":\"{o}\",\"light\":{}}}\n", self.light)
+        format!(
+            "{{\"orientation\":\"{o}\",\"light\":{},\"away_next\":{}}}\n",
+            self.light, self.away_next
+        )
     }
 
     /// Atomic save (tmp + fsync + rename).
@@ -490,6 +563,7 @@ mod tests {
         let st = State {
             orientation: Orientation::Landscape,
             light: 2,
+            away_next: 7,
         };
         st.save(&p).unwrap();
         assert_eq!(State::load(&p), (st, None));
@@ -504,5 +578,37 @@ mod tests {
             assert!(e.is_some());
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn away_mode_parse_and_unknown_fallback() {
+        assert_eq!(Config::default().away.mode, AwayMode::None);
+        let mode = |j: &str| {
+            let c = Config::parse(j).0;
+            (c.away.mode, c.warnings)
+        };
+        assert_eq!(mode("{}"), (AwayMode::None, vec![]));
+        assert_eq!(mode(r#"{"away":{"mode":"none"}}"#).0, AwayMode::None);
+        assert_eq!(mode(r#"{"away":{"mode":"Gallery"}}"#).0, AwayMode::Gallery);
+        assert_eq!(mode(r#"{"away":{"mode":"QUOTE"}}"#).0, AwayMode::Quote);
+        assert_eq!(
+            mode(r#"{"away":{"mode":"gallery+quote"}}"#),
+            (AwayMode::GalleryQuote, vec![])
+        );
+        let (m, w) = mode(r#"{"away":{"mode":"slideshow"}}"#);
+        assert_eq!(m, AwayMode::None);
+        assert!(w.len() == 1 && w[0].contains("slideshow"));
+    }
+
+    #[test]
+    fn state_old_file_without_away_next_loads() {
+        let old = r#"{"orientation":"landscape","light":1}"#;
+        let s = State::parse(old).unwrap();
+        assert_eq!(
+            (s.orientation, s.light, s.away_next),
+            (Orientation::Landscape, 1, 0)
+        );
+        let new = State { away_next: 9, ..s };
+        assert_eq!(State::parse(&new.to_json()), Some(new));
     }
 }

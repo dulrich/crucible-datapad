@@ -133,8 +133,8 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                     disp.update(&f.surface, button, Waveform::Du, UpdateMode::Partial);
                 }
             }
-            Draw::Away(hhmm) => {
-                let f = ui::away(&s.fonts, s.orientation, &hhmm);
+            Draw::Away { hhmm, content } => {
+                let f = ui::away_with(&s.fonts, s.orientation, &hhmm, &content);
                 let (w, m) = s.policy.away();
                 disp.whole(&f, w, m);
                 s.highlighted = None;

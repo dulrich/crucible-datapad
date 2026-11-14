@@ -5,8 +5,8 @@ use feeds::cache::Cached;
 use feeds::models::*;
 use std::collections::HashSet;
 use ui::{
-    away, dashboard, reading_index, DashboardInput, DeviceStatus, Feed, Fonts, Frame, Gray,
-    ItemLayout, Orientation, ReadingEntry, ReadingIndex,
+    away, away_with, dashboard, reading_index, AwayContent, DashboardInput, DeviceStatus, Feed,
+    Fonts, Frame, Gray, ItemLayout, Orientation, ReadingEntry, ReadingIndex,
 };
 
 /// One page of an unmarked item without image buffers (every image draws its placeholder);
@@ -437,6 +437,22 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ("away-portrait", away(f, P, "14:05")),
         ("away-landscape", away(f, L, "14:05")),
         (
+            "away-gallery",
+            away_with(f, P, "14:05", &away_content(P, false)),
+        ),
+        (
+            "away-quote",
+            away_with(f, P, "14:05", &away_content(P, true).no_image()),
+        ),
+        (
+            "away-gallery-quote",
+            away_with(f, P, "14:05", &away_content(P, true)),
+        ),
+        (
+            "away-gallery-quote-landscape",
+            away_with(f, L, "14:05", &away_content(L, true)),
+        ),
+        (
             "reading-item-callout",
             reading_item(f, &callout_item(), 0, P),
         ),
@@ -480,4 +496,39 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
             ItemLayout::new(f, &it, P, &look).page_frame(f, 0, false)
         }),
     ]
+}
+
+/// A synthetic gradient P5 of the panel size for `o`, as the exporter would serve it.
+pub fn away_image(o: Orientation) -> Vec<u8> {
+    let (w, h) = ui::size(o);
+    let mut b = format!("P5\n{w} {h}\n255\n").into_bytes();
+    b.extend(gradient(w, h));
+    b
+}
+
+/// Away fixture: the gradient image plus (optionally) a fixed quote with a long source line.
+pub fn away_content(o: Orientation, quote: bool) -> AwayContent {
+    AwayContent {
+        image: Some(away_image(o)),
+        quote: quote.then(|| Quote {
+            text: "The impediment to action advances action. What stands in the way becomes the way."
+                .into(),
+            who: "Marcus Aurelius".into(),
+            source: Some(
+                "Meditations, book five, as retold in an editorial note that runs on far past one line of the panel"
+                    .into(),
+            ),
+        }),
+    }
+}
+
+pub trait NoImage {
+    fn no_image(self) -> Self;
+}
+
+impl NoImage for AwayContent {
+    fn no_image(mut self) -> Self {
+        self.image = None;
+        self
+    }
 }

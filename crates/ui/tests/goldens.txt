@@ -1,5 +1,9 @@
+away-gallery 0492c94a722728f3
+away-gallery-quote eec5a813f02b466a
+away-gallery-quote-landscape fba4b3541a6ece07
 away-landscape 76421bf7a5f77ff4
 away-portrait 9d39c291041fa894
+away-quote 0a448ece08809e2e
 dashboard-busy 5070dbdacc224394
 dashboard-busy-landscape 9812868bebd8d32e
 dashboard-fresh 6e89321e6a7cfb78

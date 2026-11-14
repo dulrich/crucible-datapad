@@ -11,13 +11,14 @@ use feeds::cache::{now_secs, Cache};
 use feeds::models::item_key;
 use screen::{Orientation, Rect};
 use ui::{
-    CardId, Daily, DashboardInput, DeviceStatus, Feed, FleetSummary, Fonts, Forecast, Frame,
-    ItemLayout, RateLimits, ReadingIndex, ReadingItem, Status, Target,
+    AwayContent, CardId, Daily, DashboardInput, DeviceStatus, Feed, FleetSummary, Fonts, Forecast,
+    Frame, ItemLayout, RateLimits, ReadingIndex, ReadingItem, Status, Target,
 };
 
+use crate::away;
 use crate::clock;
 use crate::coalesce;
-use crate::config::{self, Config, State};
+use crate::config::{self, AwayMode, Config, State};
 use crate::light::Light;
 use crate::logf;
 use crate::net::{self, NetDone, Outbox};
@@ -49,7 +50,7 @@ pub enum Draw {
     /// Render, then partials of the busy rects only (status GL16, refresh segment DU).
     Busy,
     /// The away screen with this clock, GC16 full; clears the highlight.
-    Away(String),
+    Away { hhmm: String, content: AwayContent },
     /// Render and draw the whole frame; then `drawn_full`, clear the highlight, start the
     /// page-turn quiet window if `turned`, and prefetch a shown index page if `prefetch_index`.
     Whole {
@@ -101,6 +102,8 @@ pub struct Session {
     /// A page turn redraw blocks the loop; page input touched down before it finished is stale
     /// (hammering the zone) and dropped rather than queued into more turns.
     pub turn_quiet: Option<Instant>,
+    /// Away rotation index (persisted in `state.json`).
+    pub away_next: u32,
     pub state_path: PathBuf,
 }
 
@@ -136,6 +139,7 @@ impl Session {
             pending: None,
             highlighted: None,
             turn_quiet: None,
+            away_next: state.away_next,
             state_path,
         }
     }
@@ -317,6 +321,7 @@ impl Session {
         let st = State {
             orientation: self.orientation,
             light: self.light.selected(),
+            away_next: self.away_next,
         };
         match st.save(Path::new(&self.state_path)) {
             Ok(()) => logf!("state saved: {st:?}"),
@@ -356,7 +361,16 @@ impl Session {
             req.net.push(NetCmd::DropPrefetch);
         }
         if step.draw_away {
-            req.draws.push(Draw::Away(clock::hhmm(&clock::local(now))));
+            let mode = self.cfg.away.mode;
+            let content = away::load_content(mode, &self.cache, self.orientation, self.away_next);
+            if mode != AwayMode::None {
+                self.away_next = self.away_next.wrapping_add(1);
+                self.persist();
+            }
+            req.draws.push(Draw::Away {
+                hhmm: clock::hhmm(&clock::local(now)),
+                content,
+            });
         } else {
             // The scheduler's first tick out of the pause is the single full redraw.
             self.sched.screen_changed();
@@ -824,7 +838,7 @@ mod tests {
         let s = &mut t.s;
         let r = s.on_power(0);
         assert_eq!(r.net, [NetCmd::DropPrefetch]);
-        assert!(matches!(r.draws.as_slice(), [Draw::Away(_)]));
+        assert!(matches!(r.draws.as_slice(), [Draw::Away { .. }]));
         let r = s.on_net(NetDone::Refreshed(Ok(())));
         assert!(r.draws.is_empty(), "no redraw while away");
         let r = s.on_power(0);

@@ -9,11 +9,12 @@ use std::time::Duration;
 use feeds::cache::{now_secs, Cache, CacheError, Cached};
 use feeds::http::{get_with, post_json_with, HttpError};
 pub use feeds::models::item_key;
-use feeds::models::{parse_image_src, valid_item_id, BlockKind};
+use feeds::models::{parse_image_src, valid_item_id, AwayIndex, BlockKind};
 use ui::{Feed, ReadingIndex, ReadingItem};
 
+use crate::away::{self, K_AWAY};
 use crate::clock;
-use crate::config::Config;
+use crate::config::{AwayMode, Config, State, STATE_PATH};
 use crate::lifecycle::beat;
 use crate::logf;
 use crate::net::{self, Fetched, Net};
@@ -59,6 +60,13 @@ pub fn jobs(cfg: &Config, today: &str) -> Vec<(String, String, Option<String>)> 
             format!("{base}/fleet.json"),
             cfg.reading.token.clone(),
         ));
+        if cfg.away.mode != AwayMode::None {
+            v.push((
+                K_AWAY.into(),
+                format!("{base}/away/index.json"),
+                cfg.reading.token.clone(),
+            ));
+        }
     }
     v
 }
@@ -135,6 +143,39 @@ pub struct DeviceNet {
     pub cache: Cache,
 }
 
+impl DeviceNet {
+    /// Gallery modes only: after the index is cached, fetch the current orientation's changed
+    /// images and evict the ones the (non-empty) gallery list no longer names. The orientation is
+    /// read from `state.json` (saved on every rotation), so no session state crosses threads.
+    fn refresh_away(&self, stop: &AtomicBool) {
+        if !self.cfg.away.mode.wants_image() || stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(base) = self.cfg.reading_base() else {
+            return;
+        };
+        let Some(index) = self
+            .cache
+            .read::<AwayIndex>(K_AWAY)
+            .ok()
+            .flatten()
+            .map(|c| c.value)
+        else {
+            return;
+        };
+        let o = State::load(Path::new(STATE_PATH)).0.orientation;
+        away::fetch_images(
+            &self.cache,
+            base,
+            self.cfg.reading.token.as_deref(),
+            &index,
+            away::wire(o),
+            stop,
+        );
+        away::evict_away(self.cache.dir(), &index);
+    }
+}
+
 impl Net for DeviceNet {
     fn refresh(&mut self, stop: &AtomicBool) {
         let jobs = jobs(&self.cfg, &clock::iso_date(&clock::local(now_secs())));
@@ -142,8 +183,13 @@ impl Net for DeviceNet {
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            fetch_into(&self.cache, k, u, b.as_deref());
+            if k == K_AWAY {
+                away::fetch_index(&self.cache, u, b.as_deref());
+            } else {
+                fetch_into(&self.cache, k, u, b.as_deref());
+            }
         }
+        self.refresh_away(stop);
     }
 
     fn needs_fetch(&mut self, id: &str) -> bool {
@@ -431,6 +477,12 @@ mod tests {
         assert_eq!(j[5].0, K_FLEET);
         assert_eq!(j[5].1, "http://h:9/fleet.json");
         assert_eq!(j[5].2.as_deref(), Some("tok"));
+        assert_eq!(j.len(), 6, "no away job in mode none");
+        c.away.mode = AwayMode::Quote;
+        let j = jobs(&c, "2026-11-12");
+        assert_eq!(j[6].0, K_AWAY);
+        assert_eq!(j[6].1, "http://h:9/away/index.json");
+        assert_eq!(j[6].2.as_deref(), Some("tok"));
         assert!(item_key("abc-1").len() <= 64);
     }
 

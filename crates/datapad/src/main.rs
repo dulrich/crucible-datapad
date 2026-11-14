@@ -1,5 +1,6 @@
 //! datapad: the Kindle PW3 desk dashboard session binary.
 
+mod away;
 mod clock;
 mod coalesce;
 mod config;

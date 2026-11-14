@@ -11,7 +11,7 @@ use feeds::cache::Cached;
 pub use screen::Orientation;
 use screen::{Rect, Surface};
 
-pub use away::away;
+pub use away::{away, away_with, AwayContent};
 pub use dashboard::{busy_rects, dashboard, DashboardInput, DeviceStatus};
 pub use feeds::models::{
     Daily, FleetSummary, Forecast, Host, NameList, RateLimits, ReadingEntry, ReadingIndex,
