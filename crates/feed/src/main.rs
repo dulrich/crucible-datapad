@@ -109,6 +109,7 @@ fn main() -> ExitCode {
         Ok(Action::ImageTrial { sources, out }) => {
             datapad_feed::bundle::run_trial(&sources, &out).map(|s| print!("{s}"))
         }
+        Ok(Action::Annotate(o)) => datapad_feed::annotate::run(o),
         Err(e) => Err(e),
     };
     match result {

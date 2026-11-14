@@ -1,10 +1,14 @@
 //! Command-line decisions as pure functions (tested without touching the process environment).
 
+use crate::annotate::{
+    check_loopback, AnnotateOpts, DEFAULT_BIND as ANNOTATE_BIND, DEFAULT_LLM_MODEL, DEFAULT_LLM_URL,
+};
 use crate::bundle::{default_sources, parse_source, Source};
 use std::path::PathBuf;
 
 pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL] [--gallery DIR] [--source SPEC]...\n\
 \x20      datapad-feed image-trial SRC... --out DIR\n\
+\x20      datapad-feed annotate [--gallery DIR] [--bind ADDR:PORT] [--llm-url URL] [--llm-model NAME]\n\
 \x20      datapad-feed [--help | --build | --version]\n\
 \n\
 Serves the unread reading lists from the crucible-vault daemon as bearer-authenticated JSON for\n\
@@ -30,6 +34,10 @@ GET /away/index.json (gallery entries + 3-2-1 quotes) and GET /away/<id>/<portra
   image-trial      write DIR/<name>-trial.pgm per SRC: a 1072x1448 sheet tiling 6 e-ink encoder variants\n\
                    (r1c1 = current default) and print a legend of tile position -> options\n\
   --out DIR        image-trial output directory (required)\n\
+  annotate         serve the away-gallery annotation page (regions, quotiness, landscape crop; saves\n\
+                   gallery.json atomically) on loopback only and pre-label with a local vision model\n\
+                   (--bind default 127.0.0.1:4792, loopback IPs only; --gallery as for serve;\n\
+                   --llm-url default http://127.0.0.1:4811, http only; --llm-model default gemma-4-26b-a4b)\n\
   --help           print this usage and exit\n\
   --build          print the tool-scoped build id and exit\n\
   --version        print the name, semver and build id and exit\n";
@@ -50,6 +58,7 @@ pub enum Action {
         sources: Vec<PathBuf>,
         out: PathBuf,
     },
+    Annotate(AnnotateOpts),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -139,6 +148,39 @@ fn parse_trial(rest: &[String]) -> Result<Action, String> {
     Ok(Action::ImageTrial { sources, out })
 }
 
+/// `annotate [--gallery DIR] [--bind ADDR:PORT] [--llm-url URL] [--llm-model NAME]`.
+fn parse_annotate(rest: &[String], env: &Env) -> Result<Action, String> {
+    let (mut gallery, mut bind, mut llm_url, mut llm_model) = (None, None, None, None);
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        let slot = match flag.as_str() {
+            "--gallery" => &mut gallery,
+            "--bind" => &mut bind,
+            "--llm-url" => &mut llm_url,
+            "--llm-model" => &mut llm_model,
+            other => return Err(format!("annotate: unknown argument {other:?}")),
+        };
+        *slot = Some(
+            it.next()
+                .ok_or_else(|| format!("{flag} needs a value"))?
+                .clone(),
+        );
+    }
+    let bind = bind.unwrap_or_else(|| ANNOTATE_BIND.to_string());
+    check_loopback(&bind)?;
+    let llm_url = llm_url.unwrap_or_else(|| DEFAULT_LLM_URL.to_string());
+    crate::annotate::parse_http_url(&llm_url)?;
+    Ok(Action::Annotate(AnnotateOpts {
+        gallery: match gallery {
+            Some(g) => PathBuf::from(g),
+            None => env.gallery()?,
+        },
+        bind,
+        llm_url,
+        llm_model: llm_model.unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string()),
+    }))
+}
+
 /// `--help` wins over `--build`, which wins over `--version`, which win over any subcommand.
 pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
     let has = |f: &str| args.iter().any(|a| a == f);
@@ -156,6 +198,9 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
         .ok_or_else(|| "missing subcommand (try --help)".to_string())?;
     if cmd == "image-trial" {
         return parse_trial(rest);
+    }
+    if cmd == "annotate" {
+        return parse_annotate(rest, env);
     }
     let mut bind = None;
     let mut vault = None;
@@ -322,5 +367,42 @@ mod tests {
             &env()
         )
         .is_err());
+    }
+
+    #[test]
+    fn annotate_args() {
+        let Ok(Action::Annotate(o)) = decide(&v(&["annotate"]), &env()) else {
+            panic!()
+        };
+        assert_eq!(o.gallery, PathBuf::from("/h/Pictures/datapad-gallery"));
+        assert_eq!(o.bind, "127.0.0.1:4792");
+        assert_eq!(o.llm_url, "http://127.0.0.1:4811");
+        assert_eq!(o.llm_model, "gemma-4-26b-a4b");
+        let Ok(Action::Annotate(o)) = decide(
+            &v(&[
+                "annotate",
+                "--gallery",
+                "/g",
+                "--bind",
+                "[::1]:9",
+                "--llm-url",
+                "http://h:1",
+                "--llm-model",
+                "m",
+            ]),
+            &env(),
+        ) else {
+            panic!()
+        };
+        assert_eq!((o.gallery, o.bind.as_str()), ("/g".into(), "[::1]:9"));
+        assert_eq!(
+            (o.llm_url.as_str(), o.llm_model.as_str()),
+            ("http://h:1", "m")
+        );
+        assert!(decide(&v(&["annotate", "--bind", "0.0.0.0:4792"]), &env()).is_err());
+        assert!(decide(&v(&["annotate", "--bind", "192.0.2.5:1"]), &env()).is_err());
+        assert!(decide(&v(&["annotate", "--llm-url", "https://h"]), &env()).is_err());
+        assert!(decide(&v(&["annotate", "--source", "x"]), &env()).is_err());
+        assert!(decide(&v(&["annotate", "--bind"]), &env()).is_err());
     }
 }

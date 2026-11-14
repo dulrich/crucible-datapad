@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>datapad annotate</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 0; display: flex; height: 100vh; background: #eee; color: #111; }
+  #list { width: 220px; overflow-y: auto; background: #fff; border-right: 1px solid #aaa; }
+  #list div { padding: 6px 8px; cursor: pointer; border-bottom: 1px solid #eee; word-break: break-all; }
+  #list div.sel { background: #cde; }
+  #list div .tag { color: #666; font-size: 11px; }
+  #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #bar { padding: 6px 10px; background: #fff; border-bottom: 1px solid #aaa; display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+  #bar button, #bar select { font: inherit; }
+  #bar .on { background: #333; color: #fff; }
+  #stage { flex: 1; overflow: auto; padding: 10px; }
+  canvas { max-height: calc(100vh - 150px); max-width: 100%; border: 1px solid #888; background: #ccc; cursor: crosshair; touch-action: none; }
+  #msg { padding: 4px 10px; min-height: 1.4em; }
+  #msg.err { color: #a00; font-weight: bold; }
+  .grp { display: flex; gap: 4px; align-items: center; }
+</style>
+</head>
+<body>
+<div id="list"></div>
+<div id="main">
+  <div id="bar">
+    <span class="grp"><button id="oP">Portrait</button><button id="oL">Landscape</button></span>
+    <span class="grp">Quotiness
+      <select id="quot"><option value="">unset</option><option>low</option><option>normal</option><option>high</option></select></span>
+    <span class="grp"><button id="noq">No quote</button><button id="unas">Unassessed</button></span>
+    <span class="grp">Box weight <button class="w" data-w="1">1</button><button class="w" data-w="2">2</button><button class="w" data-w="3">3</button><button id="del">Delete box</button></span>
+    <span class="grp" id="land">Landscape
+      <select id="lok"><option value="">unset</option><option value="1">ok</option><option value="0">not ok</option></select>
+      crop <input type="range" id="crop" min="0" max="1000" step="1" value="500"> <span id="cropv">500</span></span>
+    <span class="grp"><button id="pre">Pre-label</button><button id="save">Save</button></span>
+  </div>
+  <div id="msg"></div>
+  <div id="stage"><canvas id="cv" width="10" height="10"></canvas></div>
+</div>
+<script>
+"use strict";
+const TOKEN = "__TOKEN__";
+const $ = (id) => document.getElementById(id);
+const cv = $("cv"), ctx = cv.getContext("2d");
+let files = [], images = {}, sel = null, orient = "portrait", box = -1, img = null, dirty = false;
+let drag = null;
+
+function msg(t, isErr) { const m = $("msg"); m.textContent = t || ""; m.className = isErr ? "err" : ""; }
+function meta(name) { return images[name] || (images[name] = {}); }
+function cur() { return meta(sel); }
+function sub() { const m = cur(); return m[orient] || (m[orient] = {}); }
+function regions() { const m = cur()[orient]; return m ? m.regions : undefined; }
+function setRegions(r) { const s = sub(); if (r === undefined) delete s.regions; else s.regions = r; dirty = true; }
+function clamp(v) { return Math.max(0, Math.min(1000, Math.round(v))); }
+
+async function api(method, url, body) {
+  const opt = { method, headers: {} };
+  if (method === "POST") { opt.headers["X-Annotate-Token"] = TOKEN; opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
+  const r = await fetch(url, opt);
+  let j = null;
+  try { j = await r.json(); } catch (e) {}
+  if (!r.ok) {
+    const w = j && j.warnings ? " " + j.warnings.join("; ") : "";
+    throw new Error(((j && j.error) || ("HTTP " + r.status)) + w);
+  }
+  return j;
+}
+
+function tagFor(n) {
+  const m = images[n] || {};
+  const a = (o) => !m[o] || m[o].regions === undefined ? "?" : (m[o].regions.length ? m[o].regions.length : "no");
+  return "P:" + a("portrait") + " L:" + a("landscape") + (m.quotiness ? " " + m.quotiness : "");
+}
+function drawList() {
+  const l = $("list"); l.textContent = "";
+  for (const n of files) {
+    const d = document.createElement("div");
+    d.className = n === sel ? "sel" : "";
+    d.append(n);
+    const t = document.createElement("div"); t.className = "tag"; t.textContent = tagFor(n);
+    t.style.padding = "0"; t.style.border = "0"; d.append(t);
+    d.onclick = () => select(n);
+    l.append(d);
+  }
+}
+
+function frameUrl() {
+  let u = "/api/frame/" + encodeURIComponent(sel) + "/" + orient + ".png";
+  if (orient === "landscape") u += "?crop=" + $("crop").value;
+  return u;
+}
+function loadFrame() {
+  if (!sel) return;
+  const im = new Image();
+  im.onload = () => { img = im; cv.width = im.naturalWidth; cv.height = im.naturalHeight; draw(); };
+  im.onerror = () => { img = null; msg("frame failed to load", true); };
+  im.src = frameUrl();
+}
+
+function syncControls() {
+  if (!sel) return;
+  const m = cur();
+  $("oP").className = orient === "portrait" ? "on" : "";
+  $("oL").className = orient === "landscape" ? "on" : "";
+  $("quot").value = m.quotiness || "";
+  $("land").style.display = orient === "landscape" ? "" : "none";
+  const l = m.landscape || {};
+  $("lok").value = l.ok === undefined ? "" : (l.ok ? "1" : "0");
+  $("crop").value = l.crop === undefined ? 500 : l.crop;
+  $("cropv").textContent = $("crop").value;
+  $("noq").className = regions() && regions().length === 0 ? "on" : "";
+  $("unas").className = regions() === undefined ? "on" : "";
+  document.querySelectorAll(".w").forEach((b) => {
+    const r = regions();
+    b.className = "w" + (r && r[box] && String(r[box].weight) === b.dataset.w ? " on" : "");
+  });
+}
+
+function select(n) { sel = n; box = -1; drawList(); syncControls(); loadFrame(); msg(""); }
+function setOrient(o) { orient = o; box = -1; syncControls(); loadFrame(); }
+
+function draw() {
+  if (!img) return;
+  ctx.drawImage(img, 0, 0);
+  const W = cv.width, H = cv.height;
+  const r = regions() || [];
+  const lw = Math.max(2, W / 300);
+  r.forEach((g, i) => {
+    const x = g.x0 * W / 1000, y = g.y0 * H / 1000, w = (g.x1 - g.x0) * W / 1000, h = (g.y1 - g.y0) * H / 1000;
+    ctx.lineWidth = lw;
+    ctx.strokeStyle = i === box ? "#d00" : "#07c";
+    ctx.fillStyle = i === box ? "rgba(220,0,0,0.15)" : "rgba(0,120,200,0.12)";
+    ctx.fillRect(x, y, w, h); ctx.strokeRect(x, y, w, h);
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.font = Math.round(W / 22) + "px sans-serif";
+    ctx.fillText("w" + (g.weight || 1), x + 8, y + W / 22 + 4);
+    if (i === box) ctx.fillRect(x + w - W / 40, y + h - W / 40, W / 40, W / 40);
+  });
+  if (drag && drag.kind === "new") {
+    ctx.strokeStyle = "#d00"; ctx.lineWidth = lw; ctx.setLineDash([10, 6]);
+    ctx.strokeRect(drag.x0 * W / 1000, drag.y0 * H / 1000, (drag.x1 - drag.x0) * W / 1000, (drag.y1 - drag.y0) * H / 1000);
+    ctx.setLineDash([]);
+  }
+}
+
+function pos(e) {
+  const b = cv.getBoundingClientRect();
+  return { x: clamp((e.clientX - b.left) * 1000 / b.width), y: clamp((e.clientY - b.top) * 1000 / b.height), px: b.width / 1000 };
+}
+function hit(p) {
+  const r = regions() || [];
+  const h = 18 / p.px; // handle size in frame units
+  if (r[box] && p.x >= r[box].x1 - h && p.x <= r[box].x1 + h / 2 && p.y >= r[box].y1 - h && p.y <= r[box].y1 + h / 2) return { kind: "resize", i: box };
+  for (let i = r.length - 1; i >= 0; i--) {
+    if (p.x >= r[i].x0 && p.x <= r[i].x1 && p.y >= r[i].y0 && p.y <= r[i].y1) return { kind: "move", i };
+  }
+  return null;
+}
+
+cv.addEventListener("pointerdown", (e) => {
+  if (!sel || !img) return;
+  cv.setPointerCapture(e.pointerId);
+  const p = pos(e), h = hit(p);
+  if (h) {
+    box = h.i;
+    const g = regions()[box];
+    drag = { kind: h.kind, sx: p.x, sy: p.y, orig: { ...g } };
+  } else {
+    box = -1;
+    drag = { kind: "new", x0: p.x, y0: p.y, x1: p.x, y1: p.y, sx: p.x, sy: p.y };
+  }
+  syncControls(); draw();
+});
+cv.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  const p = pos(e);
+  if (drag.kind === "new") { drag.x0 = Math.min(drag.sx, p.x); drag.x1 = Math.max(drag.sx, p.x); drag.y0 = Math.min(drag.sy, p.y); drag.y1 = Math.max(drag.sy, p.y); }
+  else {
+    const g = regions()[box], o = drag.orig;
+    if (drag.kind === "move") {
+      const w = o.x1 - o.x0, h = o.y1 - o.y0;
+      const dx = Math.max(-o.x0, Math.min(1000 - o.x1, p.x - drag.sx)), dy = Math.max(-o.y0, Math.min(1000 - o.y1, p.y - drag.sy));
+      g.x0 = o.x0 + dx; g.x1 = g.x0 + w; g.y0 = o.y0 + dy; g.y1 = g.y0 + h;
+    } else {
+      g.x1 = Math.max(o.x0 + 20, p.x); g.y1 = Math.max(o.y0 + 20, p.y);
+    }
+    dirty = true;
+  }
+  draw();
+});
+cv.addEventListener("pointerup", () => {
+  if (!drag) return;
+  if (drag.kind === "new" && drag.x1 - drag.x0 >= 20 && drag.y1 - drag.y0 >= 20) {
+    const r = (regions() || []).slice();
+    r.push({ x0: drag.x0, y0: drag.y0, x1: drag.x1, y1: drag.y1, weight: 1 });
+    setRegions(r); box = r.length - 1;
+  }
+  drag = null; drawList(); syncControls(); draw();
+});
+
+$("oP").onclick = () => setOrient("portrait");
+$("oL").onclick = () => setOrient("landscape");
+$("quot").onchange = () => { if (!sel) return; const v = $("quot").value; if (v) cur().quotiness = v; else delete cur().quotiness; dirty = true; drawList(); };
+$("noq").onclick = () => { if (!sel) return; setRegions([]); box = -1; drawList(); syncControls(); draw(); };
+$("unas").onclick = () => { if (!sel) return; setRegions(undefined); box = -1; drawList(); syncControls(); draw(); };
+$("del").onclick = () => { const r = regions(); if (!r || !r[box]) return; const n = r.slice(); n.splice(box, 1); setRegions(n); box = -1; drawList(); syncControls(); draw(); };
+document.addEventListener("keydown", (e) => { if ((e.key === "Delete" || e.key === "Backspace") && document.activeElement === document.body) { e.preventDefault(); $("del").onclick(); } });
+document.querySelectorAll(".w").forEach((b) => b.onclick = () => { const r = regions(); if (!r || !r[box]) return; r[box].weight = +b.dataset.w; dirty = true; syncControls(); draw(); });
+$("lok").onchange = () => { if (!sel) return; const v = $("lok").value, l = cur().landscape || (cur().landscape = {}); if (v === "") delete l.ok; else l.ok = v === "1"; dirty = true; };
+$("crop").oninput = () => { $("cropv").textContent = $("crop").value; };
+$("crop").onchange = () => { if (!sel) return; (cur().landscape || (cur().landscape = {})).crop = +$("crop").value; dirty = true; loadFrame(); };
+
+function gridPng() {
+  const [nc, nr] = orient === "portrait" ? [6, 8] : [8, 6];
+  const o = document.createElement("canvas");
+  o.width = Math.round(img.naturalWidth / 2); o.height = Math.round(img.naturalHeight / 2);
+  const c = o.getContext("2d"), w = o.width, h = o.height;
+  c.drawImage(img, 0, 0, w, h);
+  c.strokeStyle = "red"; c.lineWidth = 2; c.beginPath();
+  for (let i = 1; i < nc; i++) { const x = Math.round(i * w / nc); c.moveTo(x, 0); c.lineTo(x, h); }
+  for (let i = 1; i < nr; i++) { const y = Math.round(i * h / nr); c.moveTo(0, y); c.lineTo(w, y); }
+  c.stroke();
+  c.font = "18px sans-serif"; c.textBaseline = "top";
+  for (let r = 0; r < nr; r++) for (let k = 0; k < nc; k++) {
+    const t = "ABCDEFGH"[k] + (r + 1), x = Math.round(k * w / nc) + 4, y = Math.round(r * h / nr) + 4;
+    c.fillStyle = "white"; c.fillRect(x - 1, y - 1, c.measureText(t).width + 2, 22);
+    c.fillStyle = "red"; c.fillText(t, x, y);
+  }
+  return o.toDataURL("image/png").split(",")[1];
+}
+
+$("pre").onclick = async () => {
+  if (!sel || !img) return;
+  const b = $("pre"); b.disabled = true; msg("Pre-labelling...");
+  try {
+    const p = await api("POST", "/api/prelabel/" + encodeURIComponent(sel) + "/" + orient, { png_b64: gridPng() });
+    setRegions((p.regions || []).map((g) => ({ x0: clamp(g.x0), y0: clamp(g.y0), x1: clamp(g.x1), y1: clamp(g.y1), weight: g.weight || 1 })));
+    if (p.quotiness) cur().quotiness = p.quotiness;
+    box = -1; drawList(); syncControls(); draw();
+    msg("Proposal: " + (p.subject || "?") + " (" + (p.regions || []).length + " regions). Edit, then Save.");
+  } catch (e) { msg("Pre-label failed: " + e.message, true); }
+  b.disabled = false;
+};
+
+$("save").onclick = async () => {
+  const out = {};
+  for (const n of files) {
+    const m = images[n]; if (!m) continue;
+    const e = {};
+    if (m.quotiness) e.quotiness = m.quotiness;
+    if (m.portrait && m.portrait.regions !== undefined) e.portrait = { regions: m.portrait.regions };
+    if (m.landscape) {
+      const l = {};
+      if (m.landscape.ok !== undefined) l.ok = m.landscape.ok;
+      if (m.landscape.crop !== undefined) l.crop = m.landscape.crop;
+      if (m.landscape.regions !== undefined) l.regions = m.landscape.regions;
+      if (Object.keys(l).length) e.landscape = l;
+    }
+    if (Object.keys(e).length) out[n] = e;
+  }
+  try { await api("POST", "/api/save", { version: 2, images: out }); dirty = false; msg("Saved."); }
+  catch (e) { msg("Save failed: " + e.message, true); }
+};
+
+window.addEventListener("beforeunload", (e) => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
+
+(async () => {
+  try {
+    const j = await api("GET", "/api/images");
+    files = j.files; images = j.manifest.images || {};
+    if (j.warnings && j.warnings.length) msg("Manifest warnings: " + j.warnings.join("; "), true);
+    drawList();
+    if (files.length) select(files[0]); else msg("No images in the gallery.");
+  } catch (e) { msg("Load failed: " + e.message, true); }
+})();
+</script>
+</body>
+</html>

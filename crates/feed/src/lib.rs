@@ -1,5 +1,6 @@
 //! datapad-feed: workstation exporter serving the crucible-vault Reading List as LAN JSON.
 
+pub mod annotate;
 pub mod auth;
 pub mod away;
 pub mod bundle;
