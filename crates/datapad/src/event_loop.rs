@@ -23,7 +23,7 @@ use crate::net::{self, Job, NetDone, NetHandle, Outbox, RealWifi};
 use crate::session::{state_path, Draw, NetCmd, Req, Session, Wave};
 use crate::store::DeviceNet;
 use crate::sysops::{self, RealOps};
-use crate::view::{drain_step, resolve, View};
+use crate::view::{drain_step, is_stale, resolve, View};
 use evdev::{decode_event, RawEvent, EVENT_SIZE};
 
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
@@ -89,8 +89,17 @@ fn power_thread(tx: mpsc::Sender<(Instant, In)>) {
 /// A semantic event set aside by the page-turn drain, processed first on the next loop iteration.
 enum Held {
     Gesture(Gesture, Instant),
-    Power,
+    Power(Instant),
     Net(NetDone),
+}
+
+/// A power press made before the last whole-frame redraw finished is stale and dropped.
+fn fresh_power(s: &Session, at: Instant) -> bool {
+    let stale = is_stale(s.power_quiet, at);
+    if stale {
+        logf!("power key: dropped (pressed during redraw)");
+    }
+    !stale
 }
 
 /// What the applier reports for a whole-frame draw (the tap latency log).
@@ -138,6 +147,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                 let (w, m) = s.policy.away();
                 disp.whole(&f, w, m);
                 s.highlighted = None;
+                s.power_quiet = Some(Instant::now());
             }
             Draw::Whole {
                 wave,
@@ -153,6 +163,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                     };
                     shown.timing = disp.whole(f, w, m);
                 }
+                s.power_quiet = Some(Instant::now());
                 if turned {
                     s.turn_quiet = Some(Instant::now());
                 }
@@ -193,6 +204,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         }
                     } else {
                         disp.whole(f, w, m);
+                        s.power_quiet = Some(Instant::now());
                     }
                 }
             }
@@ -283,7 +295,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                     ev_at = t;
                     gesture = Some(g);
                 }
-                Held::Power => power = true,
+                Held::Power(t) => power = fresh_power(&s, t),
                 Held::Net(d) => net_done = Some(d),
             }
         } else if input_alive {
@@ -292,7 +304,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                     ev_at = t;
                     gesture = rec.event(ev, ms(t));
                 }
-                Ok((_, In::Power)) => power = true,
+                Ok((t, In::Power)) => power = fresh_power(&s, t),
                 Ok((_, In::Net(d))) => net_done = Some(d),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -348,7 +360,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                                 at,
                                 |g| Held::Gesture(g, at),
                             ),
-                            In::Power => coalesce::Step::Barrier(Held::Power),
+                            In::Power => coalesce::Step::Barrier(Held::Power(at)),
                             In::Net(d) => coalesce::Step::Barrier(Held::Net(d)),
                         },
                     );

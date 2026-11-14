@@ -3,7 +3,7 @@
 use crate::text::{Fonts, Weight};
 use crate::{size, Frame, Orientation};
 use feeds::models::{Quote, QuoteAnchor};
-use screen::{Rect, Surface};
+use screen::Surface;
 
 use crate::reader::parse_pgm;
 
@@ -75,6 +75,9 @@ const BOX_PAD: i32 = 40;
 const FADE: i32 = 48;
 /// Gap kept between the quote box and the "Left at" chip.
 const CHIP_GAP: i32 = 8;
+/// Width of the "Left at" chip's fading edge band: the quote box's fade scaled to the chip (half
+/// its height).
+const CHIP_FADE: i32 = 28;
 
 /// Quote wrap width and line limit for an orientation: the one place `away_with` and
 /// [`quote_fits`] take them from, so they cannot drift.
@@ -125,11 +128,20 @@ pub fn away_with(
     };
     let left = format!("Left at {left_at}");
     if image.is_some() {
-        // A white chip keeps the line readable on any image.
+        // A white chip, fading out at its edges like the quote box, keeps the line readable on any
+        // image.
         let tw = fonts.measure(Weight::Regular, &left, 32.0);
         let (cw, ch) = (tw + 48, 56);
         let (cx, cy) = ((wi - cw) / 2, hi - 40 - ch);
-        s.fill_rect(Rect::new(cx, cy, cw as u32, ch as u32), 255);
+        let (ow, oh) = (cw + 2 * CHIP_FADE, ch + 2 * CHIP_FADE);
+        s.blend_coverage(
+            &fade_box(ow, oh, CHIP_FADE),
+            ow as u32,
+            oh as u32,
+            cx - CHIP_FADE,
+            cy - CHIP_FADE,
+            255,
+        );
         fonts.draw(&mut s, Weight::Regular, &left, 32.0, cx + 24, cy + 38, 0x30);
     } else {
         centre(&mut s, Weight::Regular, &left, 32.0, hi - 60, 0x50);
@@ -155,7 +167,7 @@ pub fn away_with(
         // "Left at" chip (image) or line (no image).
         let pad = if image.is_some() { BOX_PAD + FADE } else { 0 };
         let floor = if image.is_some() {
-            hi - 40 - 56 - CHIP_GAP
+            hi - 40 - 56 - CHIP_FADE - CHIP_GAP
         } else {
             hi - 60
         };
@@ -276,7 +288,7 @@ mod tests {
                 };
                 let fr = away_with(&f, o, "14:05", &c);
                 // rows (in the middle column band) that differ from the flat image
-                let chip_top = h - 40 - 56 - CHIP_GAP as u32;
+                let chip_top = h - 40 - 56 - (CHIP_FADE + CHIP_GAP) as u32;
                 (0..chip_top)
                     .filter(|&y| {
                         (w / 2 - 100..w / 2 + 100).any(|x| fr.surface.pixel(x, y) != Some(0x80))
@@ -291,7 +303,7 @@ mod tests {
                 "bottom block starts in the lower half"
             );
             assert!(
-                *bottom.last().unwrap() as i32 <= h as i32 - 40 - 56 - CHIP_GAP,
+                *bottom.last().unwrap() as i32 <= h as i32 - 40 - 56 - CHIP_FADE - CHIP_GAP,
                 "box ends above the chip"
             );
             let off = AwayContent {

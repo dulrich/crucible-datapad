@@ -102,6 +102,9 @@ pub struct Session {
     /// A page turn redraw blocks the loop; page input touched down before it finished is stale
     /// (hammering the zone) and dropped rather than queued into more turns.
     pub turn_quiet: Option<Instant>,
+    /// A whole-frame redraw blocks the loop; power presses made before it finished queue up and
+    /// would replay as a burst of away toggles, so they are dropped instead.
+    pub power_quiet: Option<Instant>,
     /// Away rotation index (persisted in `state.json`).
     pub away_next: u32,
     pub state_path: PathBuf,
@@ -139,6 +142,7 @@ impl Session {
             pending: None,
             highlighted: None,
             turn_quiet: None,
+            power_quiet: None,
             away_next: state.away_next,
             state_path,
         }

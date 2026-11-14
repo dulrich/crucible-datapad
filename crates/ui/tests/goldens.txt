@@ -1,10 +1,10 @@
-away-gallery 0492c94a722728f3
-away-gallery-quote eec5a813f02b466a
-away-gallery-quote-bottom d62421eb66de5da0
-away-gallery-quote-bottom-landscape 72502ef5e6cd284d
-away-gallery-quote-landscape fba4b3541a6ece07
-away-gallery-quote-top 586de1a9cd582cd8
-away-gallery-quote-top-landscape 7f6827435f642e8c
+away-gallery 9e7befb1ea5b8d01
+away-gallery-quote fb31fbf40d314e84
+away-gallery-quote-bottom 9c354819bca33a78
+away-gallery-quote-bottom-landscape eb14537be516728b
+away-gallery-quote-landscape cde768161b278243
+away-gallery-quote-top 558c57f4a6786f1e
+away-gallery-quote-top-landscape c681307c8a39a7a0
 away-landscape 76421bf7a5f77ff4
 away-portrait 9d39c291041fa894
 away-quote 0a448ece08809e2e

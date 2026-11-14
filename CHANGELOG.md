@@ -4,6 +4,11 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.3.2 — 2026-11-14
+
+- datapad: power-key presses made while the screen is redrawing are dropped instead of replaying afterwards as a burst of away toggles (touches already worked this way).
+- datapad: the away screen's "Left at" chip fades out at its edges like the quote box, scaled to the chip; a bottom-anchored quote stays clear of the fade.
+
 ## 0.3.1 — 2026-11-14
 
 - datapad-feed: the away gallery serves up to 48 images (was 24, sorted by file name), so a larger gallery folder is no longer cut off. Each image takes about 3 MB of the Kindle away cache across both orientations.
