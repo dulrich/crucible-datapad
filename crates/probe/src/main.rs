@@ -4,6 +4,9 @@ mod evdev;
 mod font;
 mod log;
 mod probes;
+mod sleep;
+mod sysx;
+mod usb;
 
 use screen::Framebuffer;
 use std::collections::HashMap;
@@ -22,6 +25,10 @@ commands:\n\
   takeover-screen [--timeout S] [--log-dir D]  draw the takeover screen, wait for any key or touch event (default 60 s)\n\
   ota-check [--root R]                    exit 0 only if the OTA binaries are blocked, else 3\n\
   sample [--minutes N] [--log-dir D]      log clock, uptime and battery every 60 s\n\
+  sleep [--seconds N] [--suspend 0|1] [--method powerd-test|sysfs|natural] [--wake-wait S] [--log-dir D]\n\
+      preventScreenSaver 0 observation (default 120 s); --suspend 1 also requests a suspend and measures the resume\n\
+  usb [--seconds N] [--export 0|1] [--log-dir D]  log uevents/lipc/mounts across cable plug and unplug (default 120 s);\n\
+      --export 1 SIGCONTs volumd on plug; the live log is /tmp/datapad-usb.log\n\
 \n\
   --help       print this usage and exit\n\
   --build      print the tool-scoped build id and exit\n\
@@ -44,6 +51,15 @@ fn parse_opts(args: &[String], allowed: &[&str]) -> Result<HashMap<String, Strin
     Ok(m)
 }
 
+/// Strict 0/1 flag option (anything else is rejected, not coerced).
+fn flag(m: &HashMap<String, String>, key: &str) -> Result<bool, String> {
+    match m.get(key).map(String::as_str) {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(v) => Err(format!("--{key} must be 0 or 1, got {v:?}")),
+    }
+}
+
 /// Strict positive integer option (no rounding or coercion).
 fn num(m: &HashMap<String, String>, key: &str, default: u64) -> Result<u64, String> {
     match m.get(key) {
@@ -62,6 +78,11 @@ fn run(cmd: &str, rest: &[String]) -> Result<u8, String> {
         "takeover-screen" => (&["timeout", "log-dir"], "takeover-screen"),
         "ota-check" => (&["root"], "ota-check"),
         "sample" => (&["minutes", "log-dir"], "sample"),
+        "sleep" => (
+            &["seconds", "suspend", "method", "wake-wait", "log-dir"],
+            "sleep",
+        ),
+        "usb" => (&["seconds", "export", "log-dir"], "usb"),
         other => return Err(format!("unknown command {other}")),
     };
     let o = parse_opts(rest, allowed)?;
@@ -80,6 +101,18 @@ fn run(cmd: &str, rest: &[String]) -> Result<u8, String> {
             }
         });
     }
+    if name == "usb" {
+        let opts = usb::Opts {
+            seconds: num(&o, "seconds", 120)?,
+            export: flag(&o, "export")?,
+            log_dir: o
+                .get("log-dir")
+                .map_or(DEFAULT_LOG_DIR, String::as_str)
+                .to_string(),
+        };
+        usb::run(&opts, feeds::cache::now_secs())?;
+        return Ok(0);
+    }
     let secs = num(&o, "seconds", 30)?;
     let tmo = num(&o, "timeout", 60)?;
     let mins = num(&o, "minutes", 20)?;
@@ -95,6 +128,19 @@ fn run(cmd: &str, rest: &[String]) -> Result<u8, String> {
                 log.line(&e);
             }
             probes::takeover_screen(&mut fb()?, &mut log, Duration::from_secs(tmo), &mut nodes)?
+        }
+        "sleep" => {
+            let opts = sleep::Opts {
+                seconds: num(&o, "seconds", 120)?,
+                suspend: flag(&o, "suspend")?,
+                method: sleep::parse_method(o.get("method").map_or("powerd-test", String::as_str))?,
+                wake_wait: num(&o, "wake-wait", 120)?,
+            };
+            let (mut nodes, errs) = evdev::Nodes::open_all();
+            for e in errs {
+                log.line(&e);
+            }
+            sleep::run(&mut fb()?, &mut log, &mut nodes, &opts)?
         }
         _ => probes::sample(&mut log, mins),
     }
