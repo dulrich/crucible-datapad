@@ -94,6 +94,9 @@ pub struct EncodeOpts {
     /// Unsharp-mask amount (0.5 = light) applied after tone, before dithering.
     pub sharpen: Option<f32>,
     pub dither: Dither,
+    /// [`Fit::Cover`] crop position along the overflowing axis: 0 = top/left, 500 = centre
+    /// (exactly `resize_to_fill`), 1000 = bottom/right. Clamped to 0..=1000; ignored by [`Fit::Fit`].
+    pub crop: u16,
 }
 
 impl Default for EncodeOpts {
@@ -119,6 +122,7 @@ impl EncodeOpts {
         tone: Tone::IDENTITY,
         sharpen: None,
         dither: Dither::FloydSteinberg,
+        crop: 500,
     };
 
     /// One-line description for the trial legend.
@@ -224,6 +228,33 @@ fn sharpen(px: &mut [u8], w: usize, h: usize, amount: f32) {
     }
 }
 
+/// Cover `img` to `(bw, bh)` with the crop window at `crop` (0..=1000) along the overflowing
+/// axis: the same cover scale as `resize_to_fill`, a non-centred crop.
+fn cover_at(
+    img: &image::DynamicImage,
+    bw: u32,
+    bh: u32,
+    crop: u16,
+    filter: image::imageops::FilterType,
+) -> image::DynamicImage {
+    let (w, h) = (
+        u64::from(img.width().max(1)),
+        u64::from(img.height().max(1)),
+    );
+    let (bw64, bh64) = (u64::from(bw), u64::from(bh));
+    // scale so both sides cover the box (ceil keeps the covered side >= the box)
+    let (sw, sh) = if bw64 * h >= bh64 * w {
+        (bw64, (h * bw64).div_ceil(w).max(bh64))
+    } else {
+        ((w * bh64).div_ceil(h).max(bw64), bh64)
+    };
+    let scaled = img.resize_exact(sw as u32, sh as u32, filter);
+    let c = u64::from(crop.min(1000));
+    let x = ((sw - bw64) * c / 1000) as u32;
+    let y = ((sh - bh64) * c / 1000) as u32;
+    scaled.crop_imm(x, y, bw, bh)
+}
+
 /// Decodes `bytes` and runs the pipeline decode -> resize -> alpha-over-white composite ->
 /// tone -> sharpen -> dither. Returns `(w, h, 16-level luma pixels)`.
 pub fn render_gray(bytes: &[u8], o: &EncodeOpts) -> Option<(u32, u32, Vec<u8>)> {
@@ -247,7 +278,8 @@ pub fn render_gray(bytes: &[u8], o: &EncodeOpts) -> Option<(u32, u32, Vec<u8>)> 
                 img = img.resize(o.box_w, o.box_h, filter);
             }
         }
-        Fit::Cover => img = img.resize_to_fill(o.box_w, o.box_h, filter),
+        Fit::Cover if o.crop == 500 => img = img.resize_to_fill(o.box_w, o.box_h, filter),
+        Fit::Cover => img = cover_at(&img, o.box_w, o.box_h, o.crop, filter),
     }
     let la = img.to_luma_alpha8();
     let (w, h) = (la.width(), la.height());

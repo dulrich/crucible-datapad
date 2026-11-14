@@ -359,7 +359,7 @@ mod tests {
             id: id.into(),
             portrait: p.then(|| "aaaa".into()),
             landscape: l.then(|| "bbbb".into()),
-            quote: None,
+            ..GalleryEntry::default()
         }
     }
 

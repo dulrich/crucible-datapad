@@ -6,6 +6,7 @@ pub mod bundle;
 pub mod cli;
 pub mod cv;
 pub mod http;
+pub mod manifest;
 pub mod markdown;
 pub mod timeutil;
 

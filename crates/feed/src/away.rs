@@ -3,9 +3,9 @@
 //! Built off the request path by [`run_builder`]; served by `http` from an [`AwaySlot`].
 
 use crate::bundle::{encode_pgm_with, item_id, item_rev, EncodeOpts, Fit};
-use feeds::models::{AwayIndex, GalleryEntry, Orientation, Quote, QuoteAnchor};
+pub use crate::manifest::{read_manifest, GALLERY_MANIFEST};
+use feeds::models::{AwayIndex, GalleryEntry, Orientation, Quote};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -14,10 +14,6 @@ use std::time::{Duration, SystemTime};
 pub const MAX_GALLERY: usize = 48;
 /// Gallery source files larger than this are skipped (mirrors the reading images' limit).
 pub const MAX_GALLERY_BYTES: u64 = 25 * 1024 * 1024;
-/// Optional per-image quote anchors, `<gallery_dir>/gallery.json` (not a gallery image).
-pub const GALLERY_MANIFEST: &str = "gallery.json";
-/// The manifest is ignored (with a log line) when larger than this.
-const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const GALLERY_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "pgm"];
 /// Bounds on the quote walk over `<vault>/daily/day/<date>/`.
 const MAX_DAY_DIRS: usize = 10_000;
@@ -109,8 +105,9 @@ pub fn pgm_header(b: &[u8]) -> Option<(u32, u32, usize)> {
 
 /// The PGM for orientation `o` from a source file's bytes. A P5 PGM is passed through
 /// unchanged only when it is exactly the panel box (there is no PNM decoder); any other image
-/// is cover-cropped to the box through the encoder.
-pub fn encode_for(bytes: &[u8], o: Orientation) -> Option<Vec<u8>> {
+/// is cover-cropped to the box through the encoder, the crop window at `crop` (0..=1000, 500 =
+/// centre) along the overflowing axis.
+pub fn encode_for(bytes: &[u8], o: Orientation, crop: u16) -> Option<Vec<u8>> {
     let (bw, bh) = o.size();
     if bytes.starts_with(b"P5") {
         let (w, h, off) = pgm_header(bytes)?;
@@ -121,6 +118,7 @@ pub fn encode_for(bytes: &[u8], o: Orientation) -> Option<Vec<u8>> {
         box_w: bw,
         box_h: bh,
         fit: Fit::Cover,
+        crop,
         ..EncodeOpts::default()
     };
     encode_pgm_with(bytes, &opts).map(|(_, _, pgm)| pgm)
@@ -128,72 +126,19 @@ pub fn encode_for(bytes: &[u8], o: Orientation) -> Option<Vec<u8>> {
 
 type Encoded = [Option<Arc<Vec<u8>>>; 2];
 
-/// Encoded gallery images kept across rebuilds, keyed by source path, invalidated by stamp.
+/// What a cached encode depends on: the file stamp, the landscape crop and landscape `ok`.
+type EncodeKey = (Stamp, u16, bool);
+
+/// Encoded gallery images kept across rebuilds, keyed by source path, invalidated when the
+/// file stamp or its landscape crop / suitability changes.
 #[derive(Debug, Default)]
 pub struct GalleryCache {
-    entries: HashMap<PathBuf, (Stamp, Encoded)>,
+    entries: HashMap<PathBuf, (EncodeKey, Encoded)>,
     /// Files reused / encoded by the last build.
     pub reused: usize,
     pub encoded: usize,
     /// Manifest problems logged by the last build, so an unchanged bad manifest logs once.
     manifest_warned: HashSet<String>,
-}
-
-/// `{"<file name>": {"quote": "top|centre|bottom|off"}}` from `<dir>/gallery.json`: the anchors
-/// per file name, plus one message per problem. A missing manifest is silent and empty; an
-/// unparsable or oversized one is empty with a message; a bad entry is skipped alone.
-pub fn read_manifest(dir: &Path, files: &[String]) -> (HashMap<String, QuoteAnchor>, Vec<String>) {
-    let mut anchors = HashMap::new();
-    let Ok(f) = std::fs::File::open(dir.join(GALLERY_MANIFEST)) else {
-        return (anchors, Vec::new());
-    };
-    let mut raw = Vec::new();
-    if let Err(e) = f.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut raw) {
-        return (
-            anchors,
-            vec![format!("{GALLERY_MANIFEST}: unreadable: {e}")],
-        );
-    }
-    if raw.len() as u64 > MAX_MANIFEST_BYTES {
-        let m = format!("{GALLERY_MANIFEST}: over {MAX_MANIFEST_BYTES} bytes, ignored");
-        return (anchors, vec![m]);
-    }
-    let doc: serde_json::Value = match serde_json::from_slice(&raw) {
-        Ok(v) => v,
-        Err(e) => {
-            return (
-                anchors,
-                vec![format!("{GALLERY_MANIFEST}: unparsable: {e}")],
-            )
-        }
-    };
-    let Some(map) = doc.as_object() else {
-        return (
-            anchors,
-            vec![format!("{GALLERY_MANIFEST}: not a JSON object")],
-        );
-    };
-    let mut warns = Vec::new();
-    for (name, v) in map {
-        if !files.contains(name) {
-            warns.push(format!(
-                "{GALLERY_MANIFEST}: {name:?} is not a gallery file"
-            ));
-            continue;
-        }
-        match v.get("quote") {
-            None => {}
-            Some(q) => match serde_json::from_value::<QuoteAnchor>(q.clone()) {
-                Ok(a) => {
-                    anchors.insert(name.clone(), a);
-                }
-                Err(_) => warns.push(format!(
-                    "{GALLERY_MANIFEST}: {name:?}: invalid quote anchor {q} (top|centre|bottom|off)"
-                )),
-            },
-        }
-    }
-    (anchors, warns)
 }
 
 /// The gallery entries and images for `dir`, reusing `cache` for unchanged files (the cache is
@@ -208,7 +153,7 @@ pub fn build_gallery(dir: &Path, cache: &mut GalleryCache) -> (Vec<GalleryEntry>
         .iter()
         .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .collect();
-    let (anchors, warns) = read_manifest(dir, &names);
+    let (manifest, warns) = read_manifest(dir, &names);
     let now_warned: HashSet<String> = warns.into_iter().collect();
     let mut fresh: Vec<&String> = now_warned.difference(&cache.manifest_warned).collect();
     fresh.sort();
@@ -222,24 +167,32 @@ pub fn build_gallery(dir: &Path, cache: &mut GalleryCache) -> (Vec<GalleryEntry>
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let meta = manifest.images.get(&name).cloned().unwrap_or_default();
+        let key: EncodeKey = (st, meta.crop(), meta.landscape_ok());
         let enc = match cache.entries.get(&path) {
-            Some((s, e)) if *s == st => {
+            Some((k, e)) if *k == key => {
                 cache.reused += 1;
                 e.clone()
             }
             _ => {
                 cache.encoded += 1;
                 let bytes = std::fs::read(&path).unwrap_or_default();
-                let e: Encoded = Orientation::ALL.map(|o| encode_for(&bytes, o).map(Arc::new));
+                let (crop, landscape_ok) = (key.1, key.2);
+                let e: Encoded = Orientation::ALL.map(|o| match o {
+                    Orientation::Portrait => encode_for(&bytes, o, 500).map(Arc::new),
+                    Orientation::Landscape if !landscape_ok => None,
+                    Orientation::Landscape => encode_for(&bytes, o, crop).map(Arc::new),
+                });
                 for (o, img) in Orientation::ALL.iter().zip(&e) {
-                    if img.is_none() {
+                    let unsuitable = *o == Orientation::Landscape && !landscape_ok;
+                    if img.is_none() && !unsuitable {
                         eprintln!(
                             "datapad-feed: gallery {name:?}: no {} image (undecodable or a PGM of another size)",
                             o.name()
                         );
                     }
                 }
-                cache.entries.insert(path.clone(), (st, e.clone()));
+                cache.entries.insert(path.clone(), (key, e.clone()));
                 e
             }
         };
@@ -257,7 +210,10 @@ pub fn build_gallery(dir: &Path, cache: &mut GalleryCache) -> (Vec<GalleryEntry>
             id: id.clone(),
             portrait: rev(0),
             landscape: rev(1),
-            quote: anchors.get(&name).copied(),
+            quote: meta.compat_anchor(),
+            quotiness: meta.quotiness,
+            portrait_regions: meta.regions(Orientation::Portrait).map(<[_]>::to_vec),
+            landscape_regions: meta.regions(Orientation::Landscape).map(<[_]>::to_vec),
         });
         for (o, img) in Orientation::ALL.into_iter().zip(enc) {
             if let Some(img) = img {
@@ -557,6 +513,7 @@ pub fn run_builder(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use feeds::models::QuoteAnchor;
     use std::fs;
 
     fn tmp(name: &str) -> PathBuf {
@@ -744,39 +701,140 @@ mod tests {
         let (e, _) = build_gallery(&d, &mut GalleryCache::default());
         assert!(e.iter().all(|e| e.quote.is_none()));
         let files = ["a.pgm".to_string(), "b.pgm".to_string()];
-        assert_eq!(read_manifest(&d, &files), (HashMap::new(), Vec::new()));
+        let (m, w) = read_manifest(&d, &files);
+        assert!(m.images.is_empty() && w.is_empty());
         fs::write(
             d.join(GALLERY_MANIFEST),
             r#"{"a.pgm":{"quote":"bottom"},"b.pgm":{"quote":"sideways"},"gone.png":{"quote":"top"}}"#,
         )
         .unwrap();
-        let (anchors, warns) = read_manifest(&d, &files);
-        assert_eq!(anchors.len(), 1);
-        assert_eq!(anchors["a.pgm"], QuoteAnchor::Bottom);
+        let (m, warns) = read_manifest(&d, &files);
+        assert_eq!(
+            m.images["a.pgm"].regions(Orientation::Portrait),
+            Some(&[crate::manifest::BOTTOM_BAND][..])
+        );
+        assert_eq!(m.images["b.pgm"], crate::manifest::ImageMeta::default());
         assert_eq!(warns.len(), 2, "{warns:?}");
         let mut cache = GalleryCache::default();
         let (e, _) = build_gallery(&d, &mut cache);
-        let by = |n: &str| e.iter().find(|e| e.id == item_id(n)).unwrap().quote;
+        let by = |n: &str| e.iter().find(|e| e.id == item_id(n)).unwrap().clone();
+        let (a, b) = (by("a.pgm"), by("b.pgm"));
         assert_eq!(
-            (by("a.pgm"), by("b.pgm")),
-            (Some(QuoteAnchor::Bottom), None)
+            (a.quote, b.quote),
+            (None, None),
+            "bottom is not off on the wire"
         );
+        assert_eq!(
+            a.regions(Orientation::Landscape),
+            Some(&[crate::manifest::BOTTOM_BAND][..])
+        );
+        assert_eq!(b.portrait_regions, None);
         assert_eq!(cache.manifest_warned.len(), 2);
         // unparsable and oversized manifests are ignored whole
         fs::write(d.join(GALLERY_MANIFEST), "{nope").unwrap();
-        let (anchors, warns) = read_manifest(&d, &files);
-        assert!(anchors.is_empty() && warns.len() == 1);
+        let (m, warns) = read_manifest(&d, &files);
+        assert!(m.images.is_empty() && warns.len() == 1);
         fs::write(
             d.join(GALLERY_MANIFEST),
-            vec![b' '; MAX_MANIFEST_BYTES as usize + 1],
+            vec![b' '; crate::manifest::MAX_MANIFEST_BYTES as usize + 1],
         )
         .unwrap();
-        let (anchors, warns) = read_manifest(&d, &files);
-        assert!(anchors.is_empty() && warns.len() == 1);
+        let (m, warns) = read_manifest(&d, &files);
+        assert!(m.images.is_empty() && warns.len() == 1);
         // .json is not a gallery image
         assert!(gallery_files(&d)
             .iter()
             .all(|p| p.extension().unwrap() == "pgm"));
+    }
+
+    fn gradient_png(w: u32, h: u32) -> Vec<u8> {
+        let img =
+            image::GrayImage::from_fn(w, h, |x, y| image::Luma([((x * 7 + y * 3) % 256) as u8]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageLuma8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
+    }
+
+    #[test]
+    fn landscape_crop_positions_and_centre_is_today() {
+        let src = gradient_png(60, 120);
+        let l = Orientation::Landscape;
+        let centre = encode_for(&src, l, 500).unwrap();
+        let today = encode_pgm_with(
+            &src,
+            &EncodeOpts {
+                box_w: 1448,
+                box_h: 1072,
+                fit: Fit::Cover,
+                ..EncodeOpts::default()
+            },
+        )
+        .unwrap()
+        .2;
+        assert_eq!(centre, today);
+        let (top, bottom) = (
+            encode_for(&src, l, 0).unwrap(),
+            encode_for(&src, l, 1000).unwrap(),
+        );
+        assert!(top != centre && bottom != centre && top != bottom);
+        assert_eq!(top.len(), centre.len());
+    }
+
+    #[test]
+    fn manifest_v2_drives_landscape_and_wire() {
+        let d = tmp("v2");
+        fs::write(d.join("a.png"), gradient_png(60, 120)).unwrap();
+        fs::write(d.join("b.png"), gradient_png(60, 120)).unwrap();
+        let mut cache = GalleryCache::default();
+        let (_, before) = build_gallery(&d, &mut cache);
+        let ida = item_id("a.png");
+        let manifest = |crop: u16| {
+            format!(
+                r#"{{"version":2,"images":{{
+                "a.png":{{"portrait":{{"regions":[]}},"landscape":{{"crop":{crop},"regions":[]}}}},
+                "b.png":{{"quotiness":"high","portrait":{{"regions":[]}},"landscape":{{"ok":false}}}}}}}}"#
+            )
+        };
+        fs::write(d.join(GALLERY_MANIFEST), manifest(500)).unwrap();
+        let (e, imgs) = build_gallery(&d, &mut cache);
+        assert_eq!(cache.encoded, 1, "only b (ok changed) re-encodes");
+        let by = |n: &str| e.iter().find(|x| x.id == item_id(n)).unwrap().clone();
+        let (a, b) = (by("a.png"), by("b.png"));
+        assert_eq!(
+            a.quote,
+            Some(QuoteAnchor::Off),
+            "both orientations no-quote"
+        );
+        assert_eq!(b.quote, None, "landscape unassessed");
+        assert_eq!(b.quotiness, Some(feeds::models::Quotiness::High));
+        assert!(b.landscape.is_none() && b.portrait.is_some());
+        assert!(!imgs.contains_key(&(b.id.clone(), Orientation::Landscape)));
+        assert_eq!(
+            imgs[&(ida.clone(), Orientation::Landscape)],
+            before[&(ida.clone(), Orientation::Landscape)],
+            "crop 500 is the no-manifest bytes"
+        );
+        fs::write(d.join(GALLERY_MANIFEST), manifest(0)).unwrap();
+        let (e2, imgs2) = build_gallery(&d, &mut cache);
+        assert_eq!(
+            (cache.encoded, cache.reused),
+            (1, 1),
+            "crop-only change re-encodes a"
+        );
+        assert_ne!(
+            imgs2[&(ida.clone(), Orientation::Landscape)],
+            imgs[&(ida.clone(), Orientation::Landscape)]
+        );
+        assert_eq!(
+            imgs2[&(ida.clone(), Orientation::Portrait)],
+            imgs[&(ida, Orientation::Portrait)]
+        );
+        assert_ne!(
+            e2.iter().find(|x| x.id == a.id).unwrap().landscape,
+            a.landscape
+        );
     }
 
     #[test]

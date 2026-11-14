@@ -502,9 +502,20 @@ pub struct GalleryEntry {
     pub portrait: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landscape: Option<String>,
-    /// Where the quote sits on this image; `None` (and an old exporter) means [`QuoteAnchor::Centre`].
+    /// The 0.3.x compatibility field: where an old device places the quote (`None` = centre).
+    /// A 0.4 exporter sends `Some(Off)` only when both orientations are no-quote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<QuoteAnchor>,
+    /// How strongly this image is preferred under a quote; `None` = unassessed (normal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quotiness: Option<Quotiness>,
+    /// Quote regions in portrait frame coordinates. `None` = unassessed (the device uses the
+    /// implicit centre region), `Some(empty)` = no-quote, otherwise those regions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait_regions: Option<Vec<Region>>,
+    /// As [`GalleryEntry::portrait_regions`], in landscape frame coordinates (after the crop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landscape_regions: Option<Vec<Region>>,
 }
 
 /// Where the away screen places its quote over a gallery image. `None` on the entry = `Centre`.
@@ -518,12 +529,56 @@ pub enum QuoteAnchor {
     Off,
 }
 
+/// A quote region: a box in 0..=1000 frame coordinates of that orientation's panel box, with a
+/// selection weight 1..=3 (absent = 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Region {
+    pub x0: u16,
+    pub y0: u16,
+    pub x1: u16,
+    pub y1: u16,
+    #[serde(default = "one")]
+    pub weight: u8,
+}
+
+fn one() -> u8 {
+    1
+}
+
+impl Region {
+    /// `x0 < x1 <= 1000`, `y0 < y1 <= 1000`, `1 <= weight <= 3`.
+    pub fn valid(&self) -> bool {
+        self.x0 < self.x1
+            && self.x1 <= 1000
+            && self.y0 < self.y1
+            && self.y1 <= 1000
+            && (1..=3).contains(&self.weight)
+    }
+}
+
+/// How well an image suits a quote over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quotiness {
+    Low,
+    Normal,
+    High,
+}
+
 impl GalleryEntry {
     /// The rev for `o`, if that orientation exists.
     pub fn rev(&self, o: Orientation) -> Option<&str> {
         match o {
             Orientation::Portrait => self.portrait.as_deref(),
             Orientation::Landscape => self.landscape.as_deref(),
+        }
+    }
+
+    /// The quote regions for `o` (`None` = unassessed, empty = no-quote).
+    pub fn regions(&self, o: Orientation) -> Option<&[Region]> {
+        match o {
+            Orientation::Portrait => self.portrait_regions.as_deref(),
+            Orientation::Landscape => self.landscape_regions.as_deref(),
         }
     }
 }
@@ -575,7 +630,7 @@ mod tests {
                 id: "ab12".into(),
                 portrait: Some("01".into()),
                 landscape: None,
-                quote: None,
+                ..GalleryEntry::default()
             }],
             quotes: vec![Quote {
                 text: "t".into(),
@@ -611,6 +666,59 @@ mod tests {
         }
         let old: GalleryEntry = serde_json::from_str(r#"{"id":"ab12","portrait":"01"}"#).unwrap();
         assert_eq!(old.quote, None, "an entry without the field means centre");
+    }
+
+    #[test]
+    fn gallery_regions_quotiness_round_trip_and_old_entry() {
+        let old: GalleryEntry =
+            serde_json::from_str(r#"{"id":"ab12","portrait":"01","quote":"off"}"#).unwrap();
+        assert_eq!(
+            (
+                old.quotiness,
+                old.regions(Orientation::Portrait),
+                old.regions(Orientation::Landscape)
+            ),
+            (None, None, None)
+        );
+        let e = GalleryEntry {
+            id: "ab12".into(),
+            quotiness: Some(Quotiness::High),
+            portrait_regions: Some(vec![Region {
+                x0: 0,
+                y0: 750,
+                x1: 1000,
+                y1: 1000,
+                weight: 2,
+            }]),
+            landscape_regions: Some(Vec::new()),
+            ..GalleryEntry::default()
+        };
+        let j = serde_json::to_string(&e).unwrap();
+        assert_eq!(
+            j,
+            r#"{"id":"ab12","quotiness":"high","portrait_regions":[{"x0":0,"y0":750,"x1":1000,"y1":1000,"weight":2}],"landscape_regions":[]}"#
+        );
+        assert_eq!(serde_json::from_str::<GalleryEntry>(&j).unwrap(), e);
+        assert_eq!(e.regions(Orientation::Landscape), Some(&[][..]));
+        let r: Region = serde_json::from_str(r#"{"x0":1,"y0":2,"x1":3,"y1":4}"#).unwrap();
+        assert_eq!(r.weight, 1);
+        assert!(r.valid());
+        for bad in [
+            (5, 0, 5, 9, 1),
+            (0, 0, 1001, 9, 1),
+            (0, 9, 9, 9, 1),
+            (0, 0, 9, 9, 0),
+            (0, 0, 9, 9, 4),
+        ] {
+            let r = Region {
+                x0: bad.0,
+                y0: bad.1,
+                x1: bad.2,
+                y1: bad.3,
+                weight: bad.4,
+            };
+            assert!(!r.valid(), "{r:?}");
+        }
     }
 
     fn fx(name: &str) -> String {

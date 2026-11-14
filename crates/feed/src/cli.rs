@@ -24,7 +24,7 @@ GET /away/index.json (gallery entries + 3-2-1 quotes) and GET /away/<id>/<portra
   --token-file     bearer token file, mode 0600 (default $XDG_CONFIG_HOME/datapad-feed/token)\n\
   --socket PATH    cv daemon socket (default $CV_SOCKET, else $XDG_RUNTIME_DIR/crucible-vault/daemon.sock)\n\
   --fleet-url URL  Command Center fleet endpoint (default http://127.0.0.1:4730/api/fleet)\n\
-  --gallery DIR    away gallery images, png/jpg/webp/gif or panel-sized P5 pgm, first 24 by name\n\
+  --gallery DIR    away gallery images, png/jpg/webp/gif or panel-sized P5 pgm, first 48 by name\n\
                    (default $HOME/Pictures/datapad-gallery; missing = empty gallery)\n\
   probe-views      print per-view row counts from the cv daemon (aggregate counts only)\n\
   image-trial      write DIR/<name>-trial.pgm per SRC: a 1072x1448 sheet tiling 6 e-ink encoder variants\n\
