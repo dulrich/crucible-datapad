@@ -4,6 +4,10 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.3.1 — 2026-11-14
+
+- datapad-feed: the away gallery serves up to 48 images (was 24, sorted by file name), so a larger gallery folder is no longer cut off. Each image takes about 3 MB of the Kindle away cache across both orientations.
+
 ## 0.3.0 — 2026-11-14
 
 - datapad: the away screen skips quotes too long to fit the current orientation (portrait 10 lines, landscape 7) and logs how many it skipped, instead of overflowing the box.

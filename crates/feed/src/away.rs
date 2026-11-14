@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// At most this many gallery images are served (sorted by file name).
-pub const MAX_GALLERY: usize = 24;
+pub const MAX_GALLERY: usize = 48;
 /// Gallery source files larger than this are skipped (mirrors the reading images' limit).
 pub const MAX_GALLERY_BYTES: u64 = 25 * 1024 * 1024;
 /// Optional per-image quote anchors, `<gallery_dir>/gallery.json` (not a gallery image).
@@ -649,7 +649,7 @@ mod tests {
     fn gallery_listing_filter_cap_missing() {
         let d = tmp("list");
         assert!(gallery_files(&d.join("missing")).is_empty());
-        for i in 0..30 {
+        for i in 0..MAX_GALLERY + 6 {
             fs::write(d.join(format!("img{i:02}.PNG")), b"x").unwrap();
         }
         fs::write(d.join("a.txt"), b"x").unwrap();
