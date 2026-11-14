@@ -11,14 +11,15 @@ const COLS: u32 = 2;
 const ROWS: u32 = 3;
 const GUTTER: u32 = 16;
 
-/// The six trial variants, row-major (`r1c1`, `r1c2`, `r2c1`, ...). The first is the
-/// shipped default; the rest come from `references/eink-image-research-2026-11-13.md`.
+/// The six trial variants, row-major (`r1c1`, `r1c2`, `r2c1`, ...). The first is the 0.1.x
+/// encode ([`EncodeOpts::LEGACY`]); the rest come from `references/eink-image-research-2026-11-13.md`.
+/// `r3c2` is the 0.2.0 default (`EncodeOpts::default()`).
 pub fn variants() -> Vec<EncodeOpts> {
     let tone = Tone {
         gamma: 1.2,
         contrast: 1.15,
     };
-    let base = EncodeOpts::default();
+    let base = EncodeOpts::LEGACY;
     vec![
         base,
         EncodeOpts { tone, ..base },

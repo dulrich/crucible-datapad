@@ -494,8 +494,22 @@ fn fleet_lines(fs: &FleetSummary) -> Vec<(Weight, String, u8)> {
     v
 }
 
+/// Fleet card title note: the host status note wins; otherwise a stale fleet summary says so
+/// (a missing summary already reads "fleet summary unavailable" in the body).
+fn fleet_note(feed: &Feed<Status>, fleet: &Feed<FleetSummary>) -> Option<String> {
+    feed.note().or_else(|| match fleet {
+        Feed::Stale(_) => fleet.note(),
+        _ => None,
+    })
+}
+
 fn fleet_card(c: &mut Cx, feed: &Feed<Status>, fleet: &Feed<FleetSummary>, r: Rect) {
-    c.card(CardId::Fleet, "Fleet", r, feed.note().as_deref());
+    c.card(
+        CardId::Fleet,
+        "Fleet",
+        r,
+        fleet_note(feed, fleet).as_deref(),
+    );
     let (x, y, w, h) = (r.x + 24, r.y, r.w as i32 - 48, r.h as i32);
     let mut row = y + 80;
     match feed.value() {
@@ -601,5 +615,36 @@ fn reading_card(c: &mut Cx, feed: &Feed<ReadingIndex>, r: Rect) {
             }
         }
         None => c.unavailable(feed, r),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use feeds::cache::Cached;
+
+    fn c<T>(value: T, age_secs: u64) -> Cached<T> {
+        Cached {
+            value,
+            fetched_at: 0,
+            age_secs,
+        }
+    }
+
+    #[test]
+    fn fleet_note_falls_back_to_stale_summary() {
+        let st = || Feed::Fresh(c(Status { hosts: vec![] }, 0));
+        let fresh = Feed::Fresh(c(FleetSummary::default(), 0));
+        let stale = Feed::Stale(c(FleetSummary::default(), 7200));
+        let missing: Feed<FleetSummary> = Feed::Missing(None);
+        assert_eq!(fleet_note(&st(), &fresh), None);
+        assert_eq!(fleet_note(&st(), &stale).as_deref(), Some("stale · 2 h"));
+        assert_eq!(fleet_note(&st(), &missing), None, "body says unavailable");
+        let st_stale = Feed::Stale(c(Status { hosts: vec![] }, 3600));
+        assert_eq!(
+            fleet_note(&st_stale, &stale).as_deref(),
+            Some("stale · 1 h"),
+            "host status note wins"
+        );
     }
 }

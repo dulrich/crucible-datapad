@@ -82,8 +82,9 @@ impl Tone {
     }
 }
 
-/// Encoder options. `Default` is exactly the shipped behaviour (992x800 fit box, Triangle
-/// filter, identity tone, Floyd-Steinberg, no sharpen).
+/// Encoder options. `Default` is the shipped behaviour since 0.2.0 (992x800 fit box, Triangle
+/// filter, gamma 1.2 / contrast 1.15, light sharpen, Atkinson), picked on the panel in the
+/// 2026-11-13 device session; [`EncodeOpts::LEGACY`] is the 0.1.x encode.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EncodeOpts {
     pub box_w: u32,
@@ -98,17 +99,28 @@ pub struct EncodeOpts {
 impl Default for EncodeOpts {
     fn default() -> Self {
         EncodeOpts {
-            box_w: MAX_IMG_W,
-            box_h: MAX_IMG_H,
-            fit: Fit::Fit,
-            tone: Tone::IDENTITY,
-            sharpen: None,
-            dither: Dither::FloydSteinberg,
+            tone: Tone {
+                gamma: 1.2,
+                contrast: 1.15,
+            },
+            sharpen: Some(0.5),
+            dither: Dither::Atkinson,
+            ..EncodeOpts::LEGACY
         }
     }
 }
 
 impl EncodeOpts {
+    /// The 0.1.x encode: identity tone, no sharpen, Floyd-Steinberg (the trial sheet baseline).
+    pub const LEGACY: EncodeOpts = EncodeOpts {
+        box_w: MAX_IMG_W,
+        box_h: MAX_IMG_H,
+        fit: Fit::Fit,
+        tone: Tone::IDENTITY,
+        sharpen: None,
+        dither: Dither::FloydSteinberg,
+    };
+
     /// One-line description for the trial legend.
     pub fn describe(&self) -> String {
         let mut s = format!(
@@ -500,14 +512,22 @@ mod tests {
     }
 
     #[test]
-    fn default_encode_is_byte_identical_to_pinned_hash() {
-        // Hash captured on the pre-refactor encode_pgm (commit 7a457f0).
+    fn legacy_encode_is_byte_identical_to_pinned_hash() {
+        // Hash captured on the pre-refactor encode_pgm (commit 7a457f0): LEGACY is the 0.1.x encode.
         let src = synth_png();
-        let (w, h, pgm) = encode_pgm(&src).unwrap();
+        let (w, h, pgm) = encode_pgm_with(&src, &EncodeOpts::LEGACY).unwrap();
         assert_eq!((w, h), (992, 744));
         assert_eq!(fnv1a(&pgm), 0x53eddccce90952c8);
-        let (w2, h2, pgm2) = encode_pgm_with(&src, &EncodeOpts::default()).unwrap();
-        assert_eq!((w2, h2, pgm2), (w, h, pgm));
+    }
+
+    #[test]
+    fn default_encode_is_the_0_2_0_pick_and_pinned() {
+        // Deliberate re-pin at 0.2.0: the panel pick (trial r3c2), so image-bearing items re-rev once.
+        let src = synth_png();
+        assert_eq!(EncodeOpts::default(), crate::bundle::trial::variants()[5]);
+        let (w, h, pgm) = encode_pgm(&src).unwrap();
+        assert_eq!((w, h), (992, 744));
+        assert_eq!(fnv1a(&pgm), 0xb7cb2ca8d31fca84);
     }
 
     #[test]
