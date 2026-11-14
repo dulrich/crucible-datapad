@@ -4,6 +4,15 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.4.0 — 2026-11-14
+
+- datapad: a five-segment away-mode control (Off / Image / Quote / Both / Mix) in the dashboard header; the pick is saved in `state.json`, survives a restart and overrides `config.json` `away.mode`.
+- datapad: new away mode `mixed`: each away entry shows image + quote about half the time, the image alone 30 % and the quote alone 20 %, reproducibly per rotation step.
+- datapad: a quote over a gallery image is fitted to and centred in one of the image's annotated quote regions (up to three, weighted), so it no longer covers the subject; when no quote fits any region the image shows alone. Unannotated images keep the centred box.
+- datapad: images rated good for quotes (`quotiness` high) come up more often under a quote and less often alone; an image marked no-quote shows only in gallery mode; a quote is never laid over a cached image older than the index's regions.
+- datapad-feed: `gallery.json` v2 carries per-orientation quote regions, quotiness, and landscape suitability and crop; a v1 manifest still loads (its `top` / `bottom` anchors become bands).
+- datapad-feed: `datapad-feed annotate` serves a loopback-only page to draw quote regions, set quotiness and the landscape crop, pre-label with a local vision model, and save `gallery.json` atomically (a v1 file is backed up once).
+
 ## 0.3.2 — 2026-11-14
 
 - datapad: power-key presses made while the screen is redrawing are dropped instead of replaying afterwards as a burst of away toggles (touches already worked this way).
