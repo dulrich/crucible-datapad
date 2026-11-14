@@ -439,9 +439,143 @@ pub enum BlockKind {
     Other,
 }
 
+// ---- away assets (exporter `/away/*`) ----
+//
+// One wire contract: the exporter serializes [`AwayIndex`], the device deserializes it and
+// fetches `/away/<away_image_src(id, orientation)>` for each orientation whose rev is set.
+
+/// Panel orientation of an away image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Orientation {
+    /// 1072x1448.
+    Portrait,
+    /// 1448x1072.
+    Landscape,
+}
+
+impl Orientation {
+    pub const ALL: [Orientation; 2] = [Orientation::Portrait, Orientation::Landscape];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Orientation::Portrait => "portrait",
+            Orientation::Landscape => "landscape",
+        }
+    }
+
+    /// The panel box `(w, h)` an image of this orientation fills exactly.
+    pub fn size(self) -> (u32, u32) {
+        match self {
+            Orientation::Portrait => (1072, 1448),
+            Orientation::Landscape => (1448, 1072),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Orientation> {
+        Orientation::ALL.into_iter().find(|o| o.name() == s)
+    }
+}
+
+/// The away image route id `<id>/<portrait|landscape>.pgm`.
+pub fn away_image_src(id: &str, o: Orientation) -> String {
+    format!("{id}/{}.pgm", o.name())
+}
+
+/// `<id>/<portrait|landscape>.pgm` -> `(id, orientation)`: exactly two segments, a valid id,
+/// a known orientation. Anything else (traversal, unknown orientation) is `None`.
+pub fn parse_away_src(src: &str) -> Option<(&str, Orientation)> {
+    let (id, file) = src.split_once('/')?;
+    if !valid_item_id(id) {
+        return None;
+    }
+    Some((id, Orientation::parse(file.strip_suffix(".pgm")?)?))
+}
+
+/// One gallery image. Each orientation carries its own rev (hex hash of that PGM's bytes);
+/// `None` means the exporter has no image for that orientation (e.g. a portrait-only PGM
+/// sheet), so the device must not request it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalleryEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landscape: Option<String>,
+}
+
+impl GalleryEntry {
+    /// The rev for `o`, if that orientation exists.
+    pub fn rev(&self, o: Orientation) -> Option<&str> {
+        match o {
+            Orientation::Portrait => self.portrait.as_deref(),
+            Orientation::Landscape => self.landscape.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quote {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub who: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// `GET /away/index.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwayIndex {
+    #[serde(default)]
+    pub gallery: Vec<GalleryEntry>,
+    #[serde(default)]
+    pub quotes: Vec<Quote>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn away_src_round_trip_and_rejection() {
+        for o in Orientation::ALL {
+            let s = away_image_src("ab12", o);
+            assert_eq!(parse_away_src(&s), Some(("ab12", o)));
+        }
+        for bad in [
+            "ab12/square.pgm",
+            "ab12/portrait.png",
+            "ab12/portrait",
+            "../portrait.pgm",
+            "ab12/../portrait.pgm",
+            "ab12/x/portrait.pgm",
+            "/portrait.pgm",
+            "a b/portrait.pgm",
+            "ab12",
+        ] {
+            assert_eq!(parse_away_src(bad), None, "{bad}");
+        }
+        let idx = AwayIndex {
+            gallery: vec![GalleryEntry {
+                id: "ab12".into(),
+                portrait: Some("01".into()),
+                landscape: None,
+            }],
+            quotes: vec![Quote {
+                text: "t".into(),
+                who: "w".into(),
+                source: None,
+            }],
+        };
+        let j = serde_json::to_string(&idx).unwrap();
+        assert_eq!(
+            j,
+            r#"{"gallery":[{"id":"ab12","portrait":"01"}],"quotes":[{"text":"t","who":"w"}]}"#
+        );
+        assert_eq!(serde_json::from_str::<AwayIndex>(&j).unwrap(), idx);
+        assert_eq!(idx.gallery[0].rev(Orientation::Landscape), None);
+    }
 
     fn fx(name: &str) -> String {
         let p = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));

@@ -4,9 +4,10 @@
 //! writes the note's `read` frontmatter through the cv daemon (see [`Server::handle_post`]).
 
 use crate::auth::{bearer, ct_eq};
+use crate::away::AwaySlot;
 use crate::bundle::Bundle;
 use crate::cv;
-use feeds::models::{parse_image_src, valid_item_id, FleetSummary};
+use feeds::models::{parse_away_src, parse_image_src, valid_item_id, FleetSummary, Orientation};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -62,6 +63,8 @@ enum Route<'a> {
     Image(&'a str, u32),
     MarkRead(&'a str),
     Fleet,
+    AwayIndex,
+    AwayImage(&'a str, Orientation),
     NotFound,
     MethodNotAllowed,
 }
@@ -81,6 +84,12 @@ impl<'a> Route<'a> {
         let path = path.split('?').next().unwrap_or("");
         if path == "/fleet.json" {
             return Route::Fleet;
+        }
+        if let Some(rest) = path.strip_prefix("/away/") {
+            if rest == "index.json" {
+                return Route::AwayIndex;
+            }
+            return parse_away_src(rest).map_or(Route::NotFound, |(id, o)| Route::AwayImage(id, o));
         }
         let Some(name) = path.strip_prefix("/reading/") else {
             return Route::NotFound;
@@ -280,6 +289,7 @@ pub struct Server {
     token: String,
     slot: Slot,
     fleet: Option<Fleet>,
+    away: Option<AwaySlot>,
 }
 
 impl Server {
@@ -290,12 +300,41 @@ impl Server {
             token,
             slot,
             fleet: None,
+            away: None,
         }
     }
 
     pub fn with_fleet(mut self, fleet: Fleet) -> Server {
         self.fleet = Some(fleet);
         self
+    }
+
+    /// Serves `/away/*` from `slot` (503 until its first build lands, or without a slot).
+    pub fn with_away(mut self, slot: AwaySlot) -> Server {
+        self.away = Some(slot);
+        self
+    }
+
+    fn respond_away(&self, route: &Route<'_>) -> Response {
+        let Some(away) = self
+            .away
+            .as_ref()
+            .and_then(|s| s.lock().ok().and_then(|a| a.clone()))
+        else {
+            return error(503, "source unavailable");
+        };
+        match *route {
+            Route::AwayIndex => resp(200, &away.index_json),
+            Route::AwayImage(id, o) => match away.image(id, o) {
+                Some(bytes) => Response {
+                    status: 200,
+                    content_type: PGM,
+                    body: bytes.to_vec(),
+                },
+                None => error(404, "not found"),
+            },
+            _ => error(404, "not found"),
+        }
     }
 
     fn current(&self) -> Result<Arc<Bundle>, Response> {
@@ -328,6 +367,9 @@ impl Server {
                 Some(body) => resp(200, body),
                 None => error(503, "source unavailable"),
             };
+        }
+        if matches!(route, Route::AwayIndex | Route::AwayImage(..)) {
+            return self.respond_away(&route);
         }
         let bundle = match self.current() {
             Ok(b) => b,
@@ -934,5 +976,48 @@ mod tests {
         assert!(head.contains(&format!("Content-Length: {}", PGM_BYTES.len())));
         assert_eq!(&v[split + 4..], PGM_BYTES);
         assert!(v[split + 4..].iter().any(|&b| b >= 0x80));
+    }
+
+    #[test]
+    fn away_routes() {
+        use crate::away::Away;
+        let away: AwaySlot = Arc::new(Mutex::new(None));
+        let mut s = Server::new("tok".into(), Arc::new(Mutex::new(None))).with_away(away.clone());
+        let ok = Some("Bearer tok");
+        assert_eq!(
+            s.handle("GET", "/away/index.json", ok).status,
+            503,
+            "before first build"
+        );
+        let mut images = std::collections::HashMap::new();
+        images.insert(
+            ("ab12".to_string(), Orientation::Portrait),
+            Arc::new(PGM_BYTES.to_vec()),
+        );
+        *away.lock().unwrap() = Some(Arc::new(Away {
+            index_json: "{\"gallery\":[],\"quotes\":[]}".into(),
+            images,
+            ..Away::default()
+        }));
+        assert_eq!(s.handle("GET", "/away/index.json", None).status, 401);
+        assert_eq!(s.handle("POST", "/away/index.json", ok).status, 405);
+        let r = s.handle("GET", "/away/index.json?x=1", ok);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.text(), "{\"gallery\":[],\"quotes\":[]}");
+        let r = s.handle("GET", "/away/ab12/portrait.pgm", ok);
+        assert_eq!((r.status, r.content_type), (200, PGM));
+        assert_eq!(r.body, PGM_BYTES);
+        for p in [
+            "/away/ab12/landscape.pgm",
+            "/away/zz/portrait.pgm",
+            "/away/ab12/square.pgm",
+            "/away/../x",
+            "/away/",
+        ] {
+            assert_eq!(s.handle("GET", p, ok).status, 404, "{p}");
+        }
+        // no away producer wired: 503, like /fleet.json
+        let mut bare = Server::new("tok".into(), Arc::new(Mutex::new(None)));
+        assert_eq!(bare.handle("GET", "/away/index.json", ok).status, 503);
     }
 }

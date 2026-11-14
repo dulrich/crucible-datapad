@@ -2,10 +2,11 @@
 
 use datapad_feed::bundle::NoteCache;
 use datapad_feed::cli::{decide, Action, Env, ServeOpts, USAGE};
-use datapad_feed::cv::{watch_forever, Changes};
-use datapad_feed::{auth, fetch_bundle, http, probe_views};
+use datapad_feed::cv::{self, watch_forever, Changes};
+use datapad_feed::{auth, away, fetch_bundle, http, probe_views};
 use feeds::cache::now_secs;
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +27,24 @@ fn serve(o: ServeOpts) -> Result<(), String> {
         .name("cv-watch".into())
         .spawn(move || watch_forever(&watch_socket, &watch))
         .map_err(|e| format!("spawn watcher: {e}"))?;
+    let away_slot: away::AwaySlot = Arc::new(Mutex::new(None));
+    let (away_socket, away_vault, away_out) = (socket.clone(), vault.clone(), away_slot.clone());
+    let gallery = o.gallery;
+    eprintln!("datapad-feed: away gallery {}", gallery.display());
+    std::thread::Builder::new()
+        .name("away-builder".into())
+        .spawn(move || {
+            // quotes need a vault root: --vault, else the daemon's (none while it is down)
+            let resolve = move || {
+                away_vault.clone().or_else(|| {
+                    cv::Client::connect(&away_socket)
+                        .ok()
+                        .and_then(|c| c.vault_root.map(PathBuf::from))
+                })
+            };
+            away::run_builder(gallery, resolve, away_out, away::AWAY_POLL)
+        })
+        .map_err(|e| format!("spawn away builder: {e}"))?;
     let mut cache = NoteCache::default();
     let builder = http::Builder::new(
         Box::new(move |now| {
@@ -47,6 +66,7 @@ fn serve(o: ServeOpts) -> Result<(), String> {
         .map_err(|e| format!("spawn builder: {e}"))?;
     http::Server::new(token, slot)
         .with_fleet(fleet)
+        .with_away(away_slot)
         .serve(&listener);
     Ok(())
 }

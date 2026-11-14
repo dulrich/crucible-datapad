@@ -666,3 +666,57 @@ fn fleet_json_round_trip_through_a_fake_command_center() {
     fake.join().unwrap();
     h.join().unwrap();
 }
+
+#[test]
+fn away_index_and_image_round_trip() {
+    use datapad_feed::away;
+    use feeds::models::{away_image_src, AwayIndex, Orientation};
+    let root = tmpdir("away");
+    let (gallery, vault) = (root.join("gallery"), root.join("vault"));
+    std::fs::create_dir_all(&gallery).unwrap();
+    std::fs::create_dir_all(vault.join("daily/day/2026-11-01")).unwrap();
+    let mut sheet = b"P5\n1072 1448\n255\n".to_vec();
+    sheet.resize(sheet.len() + 1072 * 1448, 0x88);
+    std::fs::write(gallery.join("trial.pgm"), &sheet).unwrap();
+    std::fs::write(
+        vault.join("daily/day/2026-11-01/3-2-1 On things.md"),
+        "## 2 QUOTES FROM OTHERS\n\nI.\n\nWriter **A. Person** on it:\n\n“Do the work.”\n\n*Source: Book (2001)*---\n\n## 1 QUESTION FOR YOU\n",
+    )
+    .unwrap();
+    let a = away::build(&gallery, Some(&vault), &mut away::GalleryCache::default());
+    let slot: away::AwaySlot = Arc::new(Mutex::new(Some(Arc::new(a))));
+    let mut server = http::Server::new("t".into(), Arc::new(Mutex::new(None))).with_away(slot);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let h = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (s, _) = listener.accept().unwrap();
+            server.serve_one(s);
+        }
+    });
+    assert_eq!(get(&addr, "GET", "/away/index.json", None).0, 401);
+    let (st, _, body) = get(&addr, "GET", "/away/index.json", Some("t"));
+    assert_eq!(st, 200);
+    let idx: AwayIndex = serde_json::from_str(&body).unwrap();
+    assert_eq!(idx.quotes.len(), 1);
+    assert_eq!(idx.quotes[0].who, "A. Person");
+    assert_eq!(idx.quotes[0].source.as_deref(), Some("Book (2001)"));
+    assert_eq!(idx.gallery.len(), 1);
+    let g = &idx.gallery[0];
+    assert!(g.rev(Orientation::Portrait).is_some() && g.rev(Orientation::Landscape).is_none());
+    let path = format!("/away/{}", away_image_src(&g.id, Orientation::Portrait));
+    let mut s = TcpStream::connect(&addr).unwrap();
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&raw[..split]).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert!(head.contains("Content-Type: image/x-portable-graymap"));
+    assert_eq!(&raw[split + 4..], sheet.as_slice());
+    h.join().unwrap();
+}

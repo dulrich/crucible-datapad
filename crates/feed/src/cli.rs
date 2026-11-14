@@ -3,14 +3,15 @@
 use crate::bundle::{default_sources, parse_source, Source};
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL] [--source SPEC]...\n\
+pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL] [--gallery DIR] [--source SPEC]...\n\
 \x20      datapad-feed image-trial SRC... --out DIR\n\
 \x20      datapad-feed [--help | --build | --version]\n\
 \n\
 Serves the unread reading lists from the crucible-vault daemon as bearer-authenticated JSON for\n\
 the Kindle datapad: GET /reading/index.json and GET /reading/<id>.json, and\n\
 POST /reading/<id>/read {\"read\":true|false} (writes the note's `read` frontmatter through the daemon),\n\
-and GET /fleet.json (a short Command Center fleet summary, cached 30 s).\n\
+GET /fleet.json (a short Command Center fleet summary, cached 30 s), and the away-screen assets\n\
+GET /away/index.json (gallery entries + 3-2-1 quotes) and GET /away/<id>/<portrait|landscape>.pgm.\n\
 \n\
   --source SPEC    a reading source, repeatable: '<view file>#<view name>[|day][|created-desc]'\n\
                    (day: run per day note for the last 30 days; created-desc: newest first).\n\
@@ -23,6 +24,8 @@ and GET /fleet.json (a short Command Center fleet summary, cached 30 s).\n\
   --token-file     bearer token file, mode 0600 (default $XDG_CONFIG_HOME/datapad-feed/token)\n\
   --socket PATH    cv daemon socket (default $CV_SOCKET, else $XDG_RUNTIME_DIR/crucible-vault/daemon.sock)\n\
   --fleet-url URL  Command Center fleet endpoint (default http://127.0.0.1:4730/api/fleet)\n\
+  --gallery DIR    away gallery images, png/jpg/webp/gif or panel-sized P5 pgm, first 24 by name\n\
+                   (default $HOME/Pictures/datapad-gallery; missing = empty gallery)\n\
   probe-views      print per-view row counts from the cv daemon (aggregate counts only)\n\
   image-trial      write DIR/<name>-trial.pgm per SRC: a 1072x1448 sheet tiling 6 e-ink encoder variants\n\
                    (r1c1 = current default) and print a legend of tile position -> options\n\
@@ -57,6 +60,7 @@ pub struct ServeOpts {
     pub token_file: PathBuf,
     pub socket: PathBuf,
     pub fleet_url: String,
+    pub gallery: PathBuf,
 }
 
 /// Process environment the defaults derive from.
@@ -101,6 +105,13 @@ impl Env {
             .as_ref()
             .map(|h| h.join(".config/datapad-feed/token"))
             .ok_or_else(|| "no token file: set XDG_CONFIG_HOME, HOME or --token-file".into())
+    }
+
+    fn gallery(&self) -> Result<PathBuf, String> {
+        self.home
+            .as_ref()
+            .map(|h| h.join("Pictures/datapad-gallery"))
+            .ok_or_else(|| "no gallery dir: set HOME or --gallery".into())
     }
 }
 
@@ -151,6 +162,7 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
     let mut token_file = None;
     let mut socket = None;
     let mut fleet_url = None;
+    let mut gallery = None;
     let mut sources: Vec<Source> = Vec::new();
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
@@ -165,6 +177,7 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
             "--token-file" => &mut token_file,
             "--socket" => &mut socket,
             "--fleet-url" => &mut fleet_url,
+            "--gallery" => &mut gallery,
             other => return Err(format!("unknown argument {other:?}")),
         };
         let val = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -187,9 +200,18 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
                 None => env.socket()?,
             },
             fleet_url: fleet_url.unwrap_or_else(|| crate::http::DEFAULT_FLEET_URL.to_string()),
+            gallery: match gallery {
+                Some(g) => PathBuf::from(g),
+                None => env.gallery()?,
+            },
         })),
         "probe-views" => {
-            if bind.is_some() || vault.is_some() || token_file.is_some() || fleet_url.is_some() {
+            if bind.is_some()
+                || vault.is_some()
+                || token_file.is_some()
+                || fleet_url.is_some()
+                || gallery.is_some()
+            {
                 return Err("probe-views accepts only --socket and --source".into());
             }
             Ok(Action::Probe {
@@ -244,6 +266,11 @@ mod tests {
         assert_eq!(o.socket, PathBuf::from("/run/u/crucible-vault/daemon.sock"));
         assert_eq!(o.vault, None);
         assert_eq!(o.fleet_url, crate::http::DEFAULT_FLEET_URL);
+        assert_eq!(o.gallery, PathBuf::from("/h/Pictures/datapad-gallery"));
+        let Ok(Action::Serve(o)) = decide(&v(&["serve", "--gallery", "/g"]), &env()) else {
+            panic!()
+        };
+        assert_eq!(o.gallery, PathBuf::from("/g"));
         let Ok(Action::Serve(o)) = decide(
             &v(&[
                 "serve",
