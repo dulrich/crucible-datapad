@@ -4,6 +4,12 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.1.1 — 2026-11-13
+
+- datapad: internal restructure from the initial code review (session split into handlers, one redraw policy, typed config, shared evdev crate, shared reading wire contract); redraw waveforms and modes are unchanged.
+- datapad: reader page turns render faster: the open item is laid out once per orientation instead of on every turn (median render 58 ms -> 10 ms on the device).
+- datapad: the session refuses to start unless the panel reports 1072x1448, instead of running with touch mapped for the wrong panel size.
+- datapad: config, state, outbox and light-snapshot writes now fsync the parent directory after the atomic rename, as the feed cache already did.
 - datapad, datapad-feed: item ids longer than 51 characters are now rejected up front by both the exporter and the device, instead of failing later at cache I/O; real ids are 32 characters.
 
 ## 0.1.0 — 2026-11-13
