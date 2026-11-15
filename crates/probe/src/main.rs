@@ -25,9 +25,10 @@ commands:\n\
   takeover-screen [--timeout S] [--log-dir D]  draw the takeover screen, wait for any key or touch event (default 60 s)\n\
   ota-check [--root R]                    exit 0 only if the OTA binaries are blocked, else 3\n\
   sample [--minutes N] [--log-dir D]      log clock, uptime and battery every 60 s\n\
-  sleep [--seconds N] [--suspend 0|1] [--method powerd-test|sysfs|natural] [--wake-wait S] [--rtc-wake S] [--cycles N] [--log-dir D]\n\
+  sleep [--seconds N] [--suspend 0|1] [--method powerd-test|sysfs|natural] [--wake-wait S] [--rtc-wake S] [--cycles N] [--keep-prevent 0|1] [--log-dir D]\n\
       preventScreenSaver 0 observation (default 120 s); --suspend 1 also requests a suspend and measures the resume;\n\
-      --rtc-wake S arms the RTC wake alarms S s ahead before each suspend; --cycles N repeats the suspend (drain)\n\
+      --rtc-wake S arms the RTC wake alarms S s ahead before each suspend; --cycles N repeats the suspend (drain);\n\
+      --keep-prevent 1 leaves preventScreenSaver as it was (the product holds 1)\n\
   usb [--seconds N] [--export 0|1] [--log-dir D]  log uevents/lipc/mounts across cable plug and unplug (default 120 s);\n\
       --export 1 SIGCONTs volumd on plug; the live log is /tmp/datapad-usb.log\n\
 \n\
@@ -146,6 +147,7 @@ fn run(cmd: &str, rest: &[String]) -> Result<u8, String> {
                 wake_wait: num(&o, "wake-wait", 120)?,
                 rtc_wake: num(&o, "rtc-wake", 0)?,
                 cycles: num(&o, "cycles", 1)?,
+                keep_prevent: flag(&o, "keep-prevent")?,
             };
             let (mut nodes, errs) = evdev::Nodes::open_all();
             for e in errs {

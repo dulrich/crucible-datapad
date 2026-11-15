@@ -55,6 +55,8 @@ pub struct Opts {
     pub rtc_wake: u64,
     /// Suspend cycles to run back to back (drain measurement); at least 1.
     pub cycles: u64,
+    /// Keep `preventScreenSaver` at its original value (the product holds 1) instead of setting 0.
+    pub keep_prevent: bool,
 }
 
 /// Restores `preventScreenSaver` to its pre-run value on every exit path (including unwinding).
@@ -186,8 +188,8 @@ pub fn run<S: Screen>(
 ) -> Result<(), String> {
     let stride = scr.geometry().stride;
     log.line(&format!(
-        "sleep probe: observe {}s, suspend={} method={:?} wake_wait={}s rtc_wake={}s cycles={}",
-        o.seconds, o.suspend, o.method, o.wake_wait, o.rtc_wake, o.cycles
+        "sleep probe: observe {}s, suspend={} method={:?} wake_wait={}s rtc_wake={}s cycles={} keep_prevent={}",
+        o.seconds, o.suspend, o.method, o.wake_wait, o.rtc_wake, o.cycles, o.keep_prevent
     ));
     list_dirs(log);
     match run_timeout("lipc-probe", &["-v", POWERD], Duration::from_secs(5)) {
@@ -201,8 +203,12 @@ pub fn run<S: Screen>(
     draw_frame(scr, log, "phase A: observe")?;
     let base = region_sum(stride);
     log.line(&format!("baseline region checksum {base}"));
-    let r = lipc_set(POWERD, "preventScreenSaver", "0");
-    log.line(&format!("set preventScreenSaver 0 -> {r:?}"));
+    if o.keep_prevent {
+        log.line("keep-prevent: preventScreenSaver left as it was");
+    } else {
+        let r = lipc_set(POWERD, "preventScreenSaver", "0");
+        log.line(&format!("set preventScreenSaver 0 -> {r:?}"));
+    }
 
     // Phase A: poll powerd state once a second.
     let mut prev_state = None;
