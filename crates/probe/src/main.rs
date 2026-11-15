@@ -88,6 +88,7 @@ fn run(cmd: &str, rest: &[String]) -> Result<u8, String> {
                 "wake-wait",
                 "rtc-wake",
                 "cycles",
+                "keep-prevent",
                 "log-dir",
             ],
             "sleep",
