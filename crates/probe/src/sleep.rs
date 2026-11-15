@@ -23,13 +23,7 @@ const SS_DIRS: [&str; 6] = [
     "/var/local/screensaver",
 ];
 /// Read-only powerd props logged at start and on every state change.
-const PROPS: [&str; 5] = [
-    "state",
-    "isCharging",
-    "battLevel",
-    "preventScreenSaver",
-    "powerButtonState",
-];
+const PROPS: [&str; 4] = ["state", "isCharging", "battLevel", "preventScreenSaver"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -57,6 +51,10 @@ pub struct Opts {
     pub suspend: bool,
     pub method: Method,
     pub wake_wait: u64,
+    /// Arm every `/sys/class/rtc/rtc*/wakealarm` this many seconds ahead before each suspend (0 = off).
+    pub rtc_wake: u64,
+    /// Suspend cycles to run back to back (drain measurement); at least 1.
+    pub cycles: u64,
 }
 
 /// Restores `preventScreenSaver` to its pre-run value on every exit path (including unwinding).
@@ -98,6 +96,34 @@ fn region_sum(stride: u32) -> String {
     match fb_checksum(FB, stride, 200, 100) {
         Ok(h) => format!("{h:016x}"),
         Err(e) => format!("ERR({e})"),
+    }
+}
+
+/// Arms each RTC wake alarm `secs` ahead of its own clock, logging every step (probe: never fatal).
+fn arm_rtc(log: &mut Log, secs: u64) {
+    let Ok(dir) = std::fs::read_dir("/sys/class/rtc") else {
+        log.line("rtc: no /sys/class/rtc");
+        return;
+    };
+    let mut rtcs: Vec<_> = dir.flatten().map(|e| e.path()).collect();
+    rtcs.sort();
+    for p in rtcs {
+        let rd = |n: &str| std::fs::read_to_string(p.join(n)).map(|s| s.trim().to_string());
+        let alarm = p.join("wakealarm");
+        let now = rd("since_epoch");
+        let armed = match now.as_ref().ok().and_then(|s| s.parse::<u64>().ok()) {
+            Some(t) => std::fs::write(&alarm, "0")
+                .and_then(|()| std::fs::write(&alarm, (t + secs).to_string()))
+                .map_err(|e| e.to_string()),
+            None => Err("no since_epoch".to_string()),
+        };
+        log.line(&format!(
+            "rtc {}: name={:?} since_epoch={now:?} arm +{secs}s -> {armed:?} wakealarm={:?} wakeup={:?}",
+            p.display(),
+            rd("name"),
+            rd("wakealarm"),
+            rd("device/power/wakeup"),
+        ));
     }
 }
 
@@ -160,8 +186,8 @@ pub fn run<S: Screen>(
 ) -> Result<(), String> {
     let stride = scr.geometry().stride;
     log.line(&format!(
-        "sleep probe: observe {}s, suspend={} method={:?} wake_wait={}s",
-        o.seconds, o.suspend, o.method, o.wake_wait
+        "sleep probe: observe {}s, suspend={} method={:?} wake_wait={}s rtc_wake={}s cycles={}",
+        o.seconds, o.suspend, o.method, o.wake_wait, o.rtc_wake, o.cycles
     ));
     list_dirs(log);
     match run_timeout("lipc-probe", &["-v", POWERD], Duration::from_secs(5)) {
@@ -208,7 +234,12 @@ pub fn run<S: Screen>(
     ));
 
     if o.suspend {
-        suspend_phase(scr, log, nodes, o, stride)?;
+        let n = o.cycles.max(1);
+        for c in 1..=n {
+            log.line(&format!("== cycle {c}/{n} | {}", props_line()));
+            suspend_phase(scr, log, nodes, o, stride)?;
+        }
+        log.line(&format!("== cycles done | {}", props_line()));
     } else {
         log.line("suspend not requested (pass --suspend 1)");
     }
@@ -225,6 +256,9 @@ fn suspend_phase<S: Screen>(
     draw_frame(scr, log, "phase B: before suspend")?;
     let before = region_sum(stride);
     log.line(&format!("pre-suspend region checksum {before}"));
+    if o.rtc_wake > 0 {
+        arm_rtc(log, o.rtc_wake);
+    }
     let req_clocks = Clocks::now();
     let req_at = Instant::now();
     log.line(&format!(
@@ -237,12 +271,17 @@ fn suspend_phase<S: Screen>(
             log.line(&format!("ran `powerd_test -p` -> {r:?}"));
         }
         Method::Sysfs => {
+            let t = Instant::now();
             let r = std::fs::write("/sys/power/state", "mem");
-            log.line(&format!("wrote `mem` to /sys/power/state -> {r:?}"));
+            log.line(&format!(
+                "wrote `mem` to /sys/power/state -> {r:?} (write blocked {} ms)",
+                t.elapsed().as_millis()
+            ));
         }
         Method::Natural => log.line("no request issued: press the power key to suspend"),
     }
-    let mut prev = Clocks::now();
+    // From the request, not from now: a sysfs write blocks through the whole suspend and resume.
+    let mut prev = req_clocks;
     let mut prev_state = None;
     let mut resumed: Option<Clocks> = None;
     while req_at.elapsed() < Duration::from_secs(o.wake_wait) {

@@ -25,8 +25,9 @@ commands:\n\
   takeover-screen [--timeout S] [--log-dir D]  draw the takeover screen, wait for any key or touch event (default 60 s)\n\
   ota-check [--root R]                    exit 0 only if the OTA binaries are blocked, else 3\n\
   sample [--minutes N] [--log-dir D]      log clock, uptime and battery every 60 s\n\
-  sleep [--seconds N] [--suspend 0|1] [--method powerd-test|sysfs|natural] [--wake-wait S] [--log-dir D]\n\
-      preventScreenSaver 0 observation (default 120 s); --suspend 1 also requests a suspend and measures the resume\n\
+  sleep [--seconds N] [--suspend 0|1] [--method powerd-test|sysfs|natural] [--wake-wait S] [--rtc-wake S] [--cycles N] [--log-dir D]\n\
+      preventScreenSaver 0 observation (default 120 s); --suspend 1 also requests a suspend and measures the resume;\n\
+      --rtc-wake S arms the RTC wake alarms S s ahead before each suspend; --cycles N repeats the suspend (drain)\n\
   usb [--seconds N] [--export 0|1] [--log-dir D]  log uevents/lipc/mounts across cable plug and unplug (default 120 s);\n\
       --export 1 SIGCONTs volumd on plug; the live log is /tmp/datapad-usb.log\n\
 \n\
@@ -79,7 +80,15 @@ fn run(cmd: &str, rest: &[String]) -> Result<u8, String> {
         "ota-check" => (&["root"], "ota-check"),
         "sample" => (&["minutes", "log-dir"], "sample"),
         "sleep" => (
-            &["seconds", "suspend", "method", "wake-wait", "log-dir"],
+            &[
+                "seconds",
+                "suspend",
+                "method",
+                "wake-wait",
+                "rtc-wake",
+                "cycles",
+                "log-dir",
+            ],
             "sleep",
         ),
         "usb" => (&["seconds", "export", "log-dir"], "usb"),
@@ -135,6 +144,8 @@ fn run(cmd: &str, rest: &[String]) -> Result<u8, String> {
                 suspend: flag(&o, "suspend")?,
                 method: sleep::parse_method(o.get("method").map_or("powerd-test", String::as_str))?,
                 wake_wait: num(&o, "wake-wait", 120)?,
+                rtc_wake: num(&o, "rtc-wake", 0)?,
+                cycles: num(&o, "cycles", 1)?,
             };
             let (mut nodes, errs) = evdev::Nodes::open_all();
             for e in errs {
