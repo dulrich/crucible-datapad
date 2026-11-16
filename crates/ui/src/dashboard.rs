@@ -1,6 +1,8 @@
 //! Cards dashboard (layout follows `references/spikes/2026-11-12-cards`).
 
-use crate::controls::{mode_strip, refresh_rect, strip, MODE_W, STRIP_H, STRIP_W};
+use crate::controls::{
+    mode_strip, refresh_rect, strip, usb_control, MODE_W, STRIP_H, STRIP_W, USB_W,
+};
 use crate::text::{Fonts, Weight};
 use crate::{frame_rect, size, CardId, Feed, Frame, Orientation, Target, EXIT_SIZE};
 use feeds::models::{Daily, FleetSummary, Forecast, NameList, RateLimits, ReadingIndex, Status};
@@ -13,6 +15,18 @@ pub struct DeviceStatus {
     pub battery_pct: Option<u8>,
     pub wifi: String,
     pub last_refresh: Option<String>,
+}
+
+/// The dashboard's USB control: nothing, a hint to replug the cable, or the hand-over button.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsbControl {
+    /// Nothing is drawn; the frame is pixel-identical to a dashboard without the control.
+    #[default]
+    Hidden,
+    /// Drawn text ("replug for USB") with no hit target.
+    ReplugHint,
+    /// The "USB" button; the only state that emits `Target::Usb`.
+    Button,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +50,8 @@ pub struct DashboardInput {
     /// A refresh is running: the refresh segment is drawn filled and the status line reads
     /// `Wi-Fi on · refreshing…`. Only pixels inside [`busy_rects`] differ from the idle frame.
     pub busy: bool,
+    /// USB control beside the away-mode control (hidden, replug hint or button).
+    pub usb: UsbControl,
 }
 
 const STRIP_Y: i32 = 172;
@@ -201,13 +217,13 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
         .extend(strip(&mut c.s, strip_x, STRIP_Y, input.light, input.busy));
     // The away-mode control sits in the header's free corner: right-aligned just left of the exit
     // corner, between the status line (ends y 54) and the strip, so no card has to move.
-    c.targets.extend(mode_strip(
-        &mut c.s,
-        fonts,
-        wi - EXIT_SIZE as i32 - 8 - MODE_W,
-        MODE_Y,
-        input.away_mode,
-    ));
+    let mode_x = wi - EXIT_SIZE as i32 - 8 - MODE_W;
+    c.targets
+        .extend(mode_strip(&mut c.s, fonts, mode_x, MODE_Y, input.away_mode));
+    // The USB control takes the column just left of the away-mode control (the clock's right margin).
+    let usb_x = mode_x - 8 - USB_W;
+    c.targets
+        .extend(usb_control(&mut c.s, fonts, usb_x, MODE_Y, input.usb));
 
     // Header: device status line (dynamic), clock (dynamic), date. Stays clear of the exit corner.
     let status_rect = status_rect();
@@ -223,7 +239,13 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
     dynamic.push(status_rect);
     c.text(Weight::Bold, &input.clock, 150.0, M, 190, 0);
     // Narrowed from 620 so it stays clear of the (wider) control strip.
-    dynamic.push(Rect::new(M - 4, 70, 530, 130));
+    // With the USB control showing, the clock rect stops short of its column (the widest clock ends at x 495).
+    let clock_w = if input.usb == UsbControl::Hidden {
+        530
+    } else {
+        usb_x - 8 - (M - 4)
+    };
+    dynamic.push(Rect::new(M - 4, 70, clock_w as u32, 130));
     c.fit(
         Weight::Medium,
         &input.date,

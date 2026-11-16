@@ -18,6 +18,10 @@ dashboard-long-title 276a9c9286e752e4
 dashboard-missing 4bf1ba5caaa18bb3
 dashboard-missing-landscape 5b2d08488b24c0bf
 dashboard-stale db847deb6cc577d8
+dashboard-usb-button 7577eb9a03a7ad9f
+dashboard-usb-button-landscape c493c46d033b5d15
+dashboard-usb-hint f92d89f8d9ceb1a8
+dashboard-usb-hint-landscape 6673b0497095820a
 reading-index 4e261c6401c2953e
 reading-index-landscape c13dce415fe3d1be
 reading-index-missing b3caa471150d1727

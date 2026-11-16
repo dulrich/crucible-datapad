@@ -5,7 +5,7 @@ use screen::Rect;
 use std::collections::BTreeMap;
 use ui::{
     away, busy_rects, dashboard, hit_test, reading_index, CardId, Feed, Fonts, Frame, ItemLayout,
-    Target, HEIGHT, WIDTH,
+    Target, UsbControl, HEIGHT, WIDTH,
 };
 
 fn fnv1a(data: &[u8]) -> u64 {
@@ -282,6 +282,81 @@ fn control_strip_hit_testing_both_orientations() {
             }
             let (x, y) = center(*r);
             assert_eq!(hit_test(&fr, x, y), Some(t));
+        }
+    }
+}
+
+#[test]
+fn usb_target_only_in_button_state_both_orientations() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let hidden = dashboard(&f, &common::dashboard_input(Some(30)), o);
+        let exit = Rect::new(hidden.size().0 as i32 - 160, 0, 160, 160);
+        for state in [UsbControl::Hidden, UsbControl::ReplugHint] {
+            let fr = dashboard(&f, &common::usb_input(state), o);
+            assert!(
+                !fr.targets.iter().any(|(_, t)| *t == Target::Usb),
+                "{o:?} {state:?}"
+            );
+            let tl: Vec<_> = fr.targets.iter().map(|(r, t)| (*r, t.clone())).collect();
+            let hl: Vec<_> = hidden
+                .targets
+                .iter()
+                .map(|(r, t)| (*r, t.clone()))
+                .collect();
+            assert_eq!(tl, hl, "{o:?} {state:?} target list is the hidden one");
+        }
+        let fr = dashboard(&f, &common::usb_input(UsbControl::Button), o);
+        let (r, _) = fr
+            .targets
+            .iter()
+            .find(|(_, t)| *t == Target::Usb)
+            .expect("usb target");
+        assert!(r.h >= 96, "{o:?} usb too short");
+        assert!(!r.intersects(&exit), "{o:?} usb in exit corner");
+        for (cr, ct) in &fr.targets {
+            if *ct != Target::Usb && *ct != Target::Card(CardId::Clock) {
+                assert!(!r.intersects(cr), "{o:?} usb overlaps {ct:?}");
+            }
+        }
+        for d in &fr.dynamic {
+            assert!(!r.intersects(d), "{o:?} usb overlaps dynamic {d:?}");
+        }
+        let (x, y) = center(*r);
+        assert_eq!(hit_test(&fr, x, y), Some(Target::Usb), "{o:?}");
+        // Every other target still has its hidden rect.
+        for (hr, ht) in &hidden.targets {
+            assert!(
+                fr.targets.iter().any(|(r2, t2)| r2 == hr && t2 == ht),
+                "{o:?} {ht:?} moved"
+            );
+        }
+    }
+}
+
+#[test]
+fn usb_control_only_changes_pixels_in_its_column() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let base = dashboard(&f, &common::dashboard_input(Some(30)), o);
+        let fr = dashboard(&f, &common::usb_input(UsbControl::Button), o);
+        let hint = dashboard(&f, &common::usb_input(UsbControl::ReplugHint), o);
+        let (r, _) = fr.targets.iter().find(|(_, t)| *t == Target::Usb).unwrap();
+        let (w, h) = base.size();
+        for other in [&fr, &hint] {
+            let mut changed = 0;
+            for y in 0..h {
+                for x in 0..w {
+                    if base.surface.pixel(x, y) != other.surface.pixel(x, y) {
+                        changed += 1;
+                        assert!(
+                            r.contains(x as i32, y as i32),
+                            "{o:?} pixel ({x},{y}) outside usb rect"
+                        );
+                    }
+                }
+            }
+            assert!(changed > 0, "{o:?} control draws something");
         }
     }
 }

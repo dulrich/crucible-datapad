@@ -15,7 +15,7 @@ pub use away::{
     away, away_with, quote_fits, quote_fits_in, AwayContent, QuoteBox, CHIP_BAND, CHIP_FOOTPRINT,
     QUOTE_BOX_PAD, QUOTE_EDGE_PAD,
 };
-pub use dashboard::{busy_rects, dashboard, DashboardInput, DeviceStatus};
+pub use dashboard::{busy_rects, dashboard, DashboardInput, DeviceStatus, UsbControl};
 pub use feeds::models::{
     Daily, FleetSummary, Forecast, Host, NameList, RateLimits, ReadingEntry, ReadingIndex,
     ReadingItem, Status,
@@ -59,6 +59,8 @@ pub enum Target {
     Rotate,
     /// Refresh now (control strip).
     Refresh,
+    /// Hand the USB cable over to the PC (the dashboard's USB button; button state only).
+    Usb,
     /// Toggle the open reading item's read mark (reader chrome).
     MarkRead,
 }

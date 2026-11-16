@@ -1,6 +1,7 @@
 //! Control strip: the Moon / Contrast / Sun light segments (after the N1 Console surround control,
 //! lucide icons drawn procedurally) plus a rotate toggle. Pure drawing + hit targets.
 
+use crate::dashboard::UsbControl;
 use crate::text::{Fonts, Weight};
 use crate::{frame_rect, Target};
 use screen::{Rect, Surface};
@@ -214,9 +215,68 @@ pub(crate) fn mode_strip(
     targets
 }
 
+/// Touch width of the USB control (a narrow column, so it fits beside the clock on a portrait frame).
+pub(crate) const USB_W: i32 = 62;
+const USB_PX: f32 = 18.0;
+const USB_BTN_PX: f32 = 20.0;
+
+/// The USB control with its top-left at (x, y), `STRIP_H` tall and `USB_W` wide. The hint is plain
+/// grey text (`replug / for / USB`) with no target; the button is a framed "USB" label that returns
+/// a single `Target::Usb`. Hidden draws nothing and returns no target.
+pub(crate) fn usb_control(
+    s: &mut Surface,
+    fonts: &Fonts,
+    x: i32,
+    y: i32,
+    state: UsbControl,
+) -> Vec<(Rect, Target)> {
+    let r = Rect::new(x, y, USB_W as u32, STRIP_H as u32);
+    match state {
+        UsbControl::Hidden => Vec::new(),
+        UsbControl::ReplugHint => {
+            for (i, line) in ["replug", "for", "USB"].into_iter().enumerate() {
+                let tw = fonts.measure(Weight::Medium, line, USB_PX);
+                fonts.draw(
+                    s,
+                    Weight::Medium,
+                    line,
+                    USB_PX,
+                    x + (USB_W - tw) / 2,
+                    y + 30 + i as i32 * 22,
+                    0x50,
+                );
+            }
+            Vec::new()
+        }
+        UsbControl::Button => {
+            frame_rect(s, r, 3, 0);
+            let tw = fonts.measure(Weight::Bold, "USB", USB_BTN_PX);
+            fonts.draw(
+                s,
+                Weight::Bold,
+                "USB",
+                USB_BTN_PX,
+                x + (USB_W - tw) / 2,
+                y + STRIP_H / 2 + 7,
+                0,
+            );
+            vec![(r, Target::Usb)]
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_labels_fit_their_column() {
+        let f = Fonts::embedded();
+        for l in ["replug", "for", "USB"] {
+            assert!(f.measure(Weight::Medium, l, USB_PX) <= USB_W - 4, "{l}");
+        }
+        assert!(f.measure(Weight::Bold, "USB", USB_BTN_PX) <= USB_W - 12);
+    }
 
     #[test]
     fn mode_labels_fit_their_segments() {

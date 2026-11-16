@@ -6,7 +6,7 @@ use feeds::models::*;
 use std::collections::HashSet;
 use ui::{
     away, away_with, dashboard, reading_index, AwayContent, DashboardInput, DeviceStatus, Feed,
-    Fonts, Frame, Gray, ItemLayout, Orientation, QuoteBox, ReadingEntry, ReadingIndex,
+    Fonts, Frame, Gray, ItemLayout, Orientation, QuoteBox, ReadingEntry, ReadingIndex, UsbControl,
 };
 
 /// One page of an unmarked item without image buffers (every image draws its placeholder);
@@ -235,6 +235,7 @@ pub fn dashboard_input(age: Option<u64>) -> DashboardInput {
         light: 0,
         away_mode: 0,
         busy: false,
+        usb: UsbControl::Hidden,
     }
 }
 
@@ -353,6 +354,12 @@ pub fn busy_input() -> DashboardInput {
     i
 }
 
+pub fn usb_input(usb: UsbControl) -> DashboardInput {
+    let mut i = dashboard_input(Some(30));
+    i.usb = usb;
+    i
+}
+
 /// Every golden frame, by name: the single fixture list for the golden test and the preview.
 pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
     let long = item(
@@ -412,6 +419,22 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ("reading-item-p1-landscape", reading_item(f, &item, 0, L)),
         ("dashboard-busy", dashboard(f, &busy_input(), P)),
         ("dashboard-busy-landscape", dashboard(f, &busy_input(), L)),
+        (
+            "dashboard-usb-hint",
+            dashboard(f, &usb_input(UsbControl::ReplugHint), P),
+        ),
+        (
+            "dashboard-usb-hint-landscape",
+            dashboard(f, &usb_input(UsbControl::ReplugHint), L),
+        ),
+        (
+            "dashboard-usb-button",
+            dashboard(f, &usb_input(UsbControl::Button), P),
+        ),
+        (
+            "dashboard-usb-button-landscape",
+            dashboard(f, &usb_input(UsbControl::Button), L),
+        ),
         (
             "reading-item-marked",
             ItemLayout::new(f, &item, P, &|_| None).page_frame(f, 0, true),

@@ -200,6 +200,7 @@ impl Session {
             light: self.light.selected(),
             away_mode: self.effective_mode().index(),
             busy: self.busy,
+            usb: ui::UsbControl::Hidden,
         }
     }
 
