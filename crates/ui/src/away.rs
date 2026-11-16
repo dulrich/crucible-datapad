@@ -87,6 +87,16 @@ const CHIP_GAP: i32 = 8;
 /// Width of the "Left at" chip's fading edge band: the quote box's fade scaled to the chip (half
 /// its height).
 const CHIP_FADE: i32 = 28;
+/// Depth of the "Left at" chip's footprint from its screen edge: the 40 px margin, the 56 px chip, its
+/// fade and the gap to the quote box. Exported for the annotator's band (drift-tested).
+pub const CHIP_FOOTPRINT: i32 = 40 + 56 + CHIP_FADE + CHIP_GAP;
+/// Padding between a quote block and its opaque box, exported for the annotator.
+pub const QUOTE_BOX_PAD: i32 = BOX_PAD;
+/// Least distance a quote block keeps from a screen edge: its box pad plus the fade band, so the
+/// box with its fade stays on screen.
+pub const QUOTE_EDGE_PAD: i32 = BOX_PAD + FADE;
+/// Depth of the quote-free band on the chip's side: the chip footprint plus the edge pad.
+pub const CHIP_BAND: i32 = CHIP_FOOTPRINT + QUOTE_EDGE_PAD;
 
 /// Quote wrap width and line limit for an orientation: the one place `away_with` and
 /// [`quote_fits`] take them from, so they cannot drift.
@@ -120,19 +130,58 @@ fn region_px(orientation: Orientation, r: &Region) -> Option<(i32, i32, i32, i32
     ))
 }
 
+/// Which screen edge the "Left at" chip takes for a quote region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChipSide {
+    Top,
+    Bottom,
+}
+
+/// The chip side and the usable rect (x0, y0, x1, y1) for the quote *text block* in a region: the
+/// region inset by the box pad, clipped to the screen-edge pad and, on the chip's side, to the chip
+/// band ([`CHIP_BAND`] deep). The chip goes at the bottom unless the top band costs the region
+/// strictly less height than the bottom one (a tie stays at the bottom). `None` for an invalid
+/// region; the rect may be empty.
+pub(crate) fn region_usable(
+    orientation: Orientation,
+    r: &Region,
+) -> Option<(ChipSide, (i32, i32, i32, i32))> {
+    let (x0, y0, x1, y1) = region_px(orientation, r)?;
+    let (w, h) = size(orientation);
+    let (w, h) = (w as i32, h as i32);
+    let rect = |side: ChipSide| {
+        let (top, bottom) = match side {
+            ChipSide::Top => (CHIP_BAND, QUOTE_EDGE_PAD),
+            ChipSide::Bottom => (QUOTE_EDGE_PAD, CHIP_BAND),
+        };
+        (
+            (x0 + BOX_PAD).max(QUOTE_EDGE_PAD),
+            (y0 + BOX_PAD).max(top),
+            (x1 - BOX_PAD).min(w - QUOTE_EDGE_PAD),
+            (y1 - BOX_PAD).min(h - bottom),
+        )
+    };
+    let (t, b) = (rect(ChipSide::Top), rect(ChipSide::Bottom));
+    if t.3 - t.1 > b.3 - b.1 {
+        Some((ChipSide::Top, t))
+    } else {
+        Some((ChipSide::Bottom, b))
+    }
+}
+
 /// Wrap width and line limit for a quote (with or without a source line) in `qbox`: the one place
 /// `away_with` and [`quote_fits_in`] take them from, so they cannot drift. `Implicit` is exactly
-/// [`quote_limits`]. A region gives its width and height less the block's padding on every side
-/// (and the who/source lines), capped at the implicit limits; `None` when nothing fits (invalid
+/// [`quote_limits`]. A region gives the width and height of its usable rect (see
+/// [`region_usable`]) less the who/source lines, capped at the implicit limits; `None` when nothing fits (invalid
 /// region, too narrow, or not one line tall).
 fn box_limits(orientation: Orientation, qbox: &QuoteBox, has_source: bool) -> Option<(i32, usize)> {
     let (cap_w, cap_lines) = quote_limits(orientation);
     let QuoteBox::Region(r) = qbox else {
         return Some((cap_w, cap_lines));
     };
-    let (x0, y0, x1, y1) = region_px(orientation, r)?;
-    let width = (x1 - x0 - 2 * BOX_PAD).min(cap_w);
-    let room = y1 - y0 - 2 * BOX_PAD - block_height(0, has_source);
+    let (_, (x0, y0, x1, y1)) = region_usable(orientation, r)?;
+    let width = (x1 - x0).min(cap_w);
+    let room = y1 - y0 - block_height(0, has_source);
     let lines = ((room / QUOTE_LH).max(0) as usize).min(cap_lines);
     (width >= MIN_REGION_W && lines >= 1).then_some((width, lines))
 }
@@ -186,12 +235,22 @@ pub fn away_with(
         fonts.draw(s, wt, &t, px, (wi - tw) / 2, y, g);
     };
     let left = format!("Left at {left_at}");
+    // Only a region quote moves the chip; everything else keeps it at the bottom.
+    let usable = match (&content.quote_box, &quote) {
+        (QuoteBox::Region(r), Some(_)) => region_usable(orientation, r),
+        _ => None,
+    };
+    let side = usable.map_or(ChipSide::Bottom, |(s, _)| s);
     if image.is_some() {
         // A white chip, fading out at its edges like the quote box, keeps the line readable on any
         // image.
         let tw = fonts.measure(Weight::Regular, &left, 32.0);
         let (cw, ch) = (tw + 48, 56);
-        let (cx, cy) = ((wi - cw) / 2, hi - 40 - ch);
+        let cy = match side {
+            ChipSide::Top => 40,
+            ChipSide::Bottom => hi - 40 - ch,
+        };
+        let cx = (wi - cw) / 2;
         let (ow, oh) = (cw + 2 * CHIP_FADE, ch + 2 * CHIP_FADE);
         s.blend_coverage(
             &fade_box(ow, oh, CHIP_FADE),
@@ -203,7 +262,11 @@ pub fn away_with(
         );
         fonts.draw(&mut s, Weight::Regular, &left, 32.0, cx + 24, cy + 38, 0x30);
     } else {
-        centre(&mut s, Weight::Regular, &left, 32.0, hi - 60, 0x50);
+        let y = match side {
+            ChipSide::Top => 78,
+            ChipSide::Bottom => hi - 60,
+        };
+        centre(&mut s, Weight::Regular, &left, 32.0, y, 0x50);
     }
     if let Some((q, (tw, max_lines))) = quote {
         let mut lines = fonts.wrap(Weight::Medium, q.text.trim(), QUOTE_PX, tw);
@@ -218,12 +281,9 @@ pub fn away_with(
         // The block is centred in its box: the whole screen for the implicit centre block, else
         // the region (`cx2` is twice the horizontal centre, so the implicit case is the old
         // `(wi - tw) / 2` exactly).
-        let (mut cx2, want) = match &content.quote_box {
-            QuoteBox::Region(r) => {
-                let (x0, y0, x1, y1) = region_px(orientation, r).unwrap_or((0, 0, wi, hi));
-                (x0 + x1, y0 + (y1 - y0 - block_h) / 2)
-            }
-            QuoteBox::Implicit => (wi, (hi - block_h) / 2),
+        let (mut cx2, want) = match usable {
+            Some((_, (x0, y0, x1, y1))) => (x0 + x1, y0 + (y1 - y0 - block_h) / 2),
+            None => (wi, (hi - block_h) / 2),
         };
         // Keep the whole box (with the fade when there is an image) on screen and clear of the
         // "Left at" chip (image) or line (no image).
@@ -233,7 +293,12 @@ pub fn away_with(
         } else {
             hi - 60
         };
-        let top = want.min(floor - pad - block_h).max(pad).max(0);
+        // A region's rect already clears the edges and the chip, so its block sits where centred.
+        let top = if usable.is_some() {
+            want
+        } else {
+            want.min(floor - pad - block_h).max(pad).max(0)
+        };
         if image.is_some() {
             let (iw, ih) = (tw + 2 * BOX_PAD, block_h + 2 * BOX_PAD);
             let (ow, oh) = (iw + 2 * FADE, ih + 2 * FADE);
@@ -392,18 +457,43 @@ mod tests {
         assert!(src.is_none_or(|(_, n)| n <= no_src));
     }
 
+    /// Rows (inclusive span) holding pixels that differ from the flat 0x80 image, restricted to
+    /// columns `xs`, over rows `ys`.
+    fn ink_span(
+        fr: &Frame,
+        xs: std::ops::Range<u32>,
+        ys: std::ops::Range<u32>,
+    ) -> Option<(u32, u32)> {
+        let rows: Vec<u32> = ys
+            .filter(|&y| xs.clone().any(|x| fr.surface.pixel(x, y) != Some(0x80)))
+            .collect();
+        Some((*rows.first()?, *rows.last()?))
+    }
+
     #[test]
-    fn region_block_sits_in_its_region_above_the_chip() {
+    fn region_quote_ink_stays_in_its_region_and_the_chip_moves_away() {
         let f = Fonts::embedded();
+        let reg = |y0, y1| Region {
+            x0: 100,
+            y0,
+            x1: 900,
+            y1,
+            weight: 1,
+        };
         for o in [Orientation::Portrait, Orientation::Landscape] {
             let (w, h) = size(o);
             let mut img = format!("P5\n{w} {h}\n255\n").into_bytes();
             img.resize(img.len() + (w * h) as usize, 0x80);
-            let ink_rows = |b: Region| {
+            // (region, expected chip side)
+            for (r, side) in [
+                (reg(0, 250), ChipSide::Bottom),
+                (reg(375, 625), ChipSide::Bottom),
+                (reg(750, 1000), ChipSide::Top),
+            ] {
                 let c = AwayContent {
                     image: Some(img.clone()),
                     quote: Some(q("A quote.")),
-                    quote_box: QuoteBox::Region(b),
+                    quote_box: QuoteBox::Region(r),
                 };
                 assert!(quote_fits_in(
                     &f,
@@ -411,26 +501,44 @@ mod tests {
                     &c.quote_box,
                     c.quote.as_ref().unwrap()
                 ));
+                let (s, _) = region_usable(o, &r).unwrap();
+                assert_eq!(s, side, "{o:?} {r:?}");
                 let fr = away_with(&f, o, "14:05", &c);
-                let chip_top = h - 40 - 56 - (CHIP_FADE + CHIP_GAP) as u32;
-                (0..chip_top)
-                    .filter(|&y| {
-                        (w / 2 - 100..w / 2 + 100).any(|x| fr.surface.pixel(x, y) != Some(0x80))
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let (top, bottom) = (ink_rows(TOP_BAND), ink_rows(BOTTOM_BAND));
-            assert!(top[0] < bottom[0], "top sits above bottom");
-            assert!(*top.last().unwrap() < h / 2);
-            assert!(
-                bottom[0] > h / 2 - 1,
-                "bottom block starts in the lower half"
-            );
-            assert!(
-                *bottom.last().unwrap() as i32 <= h as i32 - 40 - 56 - CHIP_FADE - CHIP_GAP,
-                "box ends above the chip"
-            );
-            // A left-hand column pulls the text left of the screen centre.
+                let (_, y0, _, y1) = region_px(o, &r).unwrap();
+                // The chip band on its side, plus the opposite side's pad band, hold no quote
+                // ink or fade: look only between the chip's fade edge and the far screen pad.
+                let (lo, hi) = match side {
+                    ChipSide::Top => (CHIP_FOOTPRINT as u32, h),
+                    ChipSide::Bottom => (0, h - CHIP_FOOTPRINT as u32),
+                };
+                let (a, b) = ink_span(&fr, w / 2 - 100..w / 2 + 100, lo..hi).unwrap();
+                assert!(
+                    a as i32 >= y0 - FADE && b as i32 <= y1 + FADE,
+                    "{o:?} {r:?}: ink {a}..{b} outside region {y0}..{y1}"
+                );
+                // The chip's opaque corner is on its own edge (white on the grey image).
+                let corner = match side {
+                    ChipSide::Top => 40 + 28,
+                    ChipSide::Bottom => h - 40 - 56 + 28,
+                };
+                let cw = f.measure(Weight::Regular, "Left at 14:05", 32.0) + 48;
+                let cx = (w as i32 - cw) / 2;
+                assert_eq!(
+                    fr.surface.pixel(cx as u32 + 10, corner),
+                    Some(255),
+                    "{o:?} {r:?}: chip on its side"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn column_quote_stays_in_its_column_and_a_thin_region_drops_it() {
+        let f = Fonts::embedded();
+        for o in [Orientation::Portrait, Orientation::Landscape] {
+            let (w, h) = size(o);
+            let mut img = format!("P5\n{w} {h}\n255\n").into_bytes();
+            img.resize(img.len() + (w * h) as usize, 0x80);
             let col = Region {
                 x0: 0,
                 y0: 300,
@@ -444,12 +552,12 @@ mod tests {
                 quote_box: QuoteBox::Region(col),
             };
             let fr = away_with(&f, o, "14:05", &c);
-            let right_half_clean =
-                (w / 2 + 50..w).all(|x| (0..h - 200).all(|y| fr.surface.pixel(x, y) == Some(0x80)));
-            assert!(
-                right_half_clean,
-                "{o:?}: column text stays in the left part"
-            );
+            let (_, _, rx1, _) = region_px(o, &col).unwrap();
+            let right_clean = (rx1 as u32 + FADE as u32..w).all(|x| {
+                (CHIP_BAND as u32..h - CHIP_BAND as u32)
+                    .all(|y| fr.surface.pixel(x, y) == Some(0x80))
+            });
+            assert!(right_clean, "{o:?}: column ink stays in the column");
             // A quote that fits no line of its box is dropped, not drawn.
             let thin = Region { x1: 100, ..col };
             let c = AwayContent {

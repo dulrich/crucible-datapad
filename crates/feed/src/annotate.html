@@ -127,12 +127,28 @@ function syncControls() {
 function select(n) { sel = n; box = -1; drawList(); syncControls(); loadFrame(); msg(""); }
 function setOrient(o) { orient = o; box = -1; syncControls(); loadFrame(); }
 
+// Quote-placement constants, mirrored from crates/ui (a feed test fails if they drift).
+const CHIP_FOOTPRINT = 132;
+const QUOTE_BOX_PAD = 40;
+const QUOTE_EDGE_PAD = 88;
+const CHIP_BAND = CHIP_FOOTPRINT + QUOTE_EDGE_PAD;
+// Which edge the "Left at" chip takes for region g in a W x H frame: the bottom unless the top
+// band costs the region strictly less height (same rule as ui::away::region_usable).
+function chipSide(g, W, H) {
+  const y0 = Math.floor(g.y0 * H / 1000) + QUOTE_BOX_PAD, y1 = Math.floor(g.y1 * H / 1000) - QUOTE_BOX_PAD;
+  const top = Math.min(y1, H - QUOTE_EDGE_PAD) - Math.max(y0, CHIP_BAND);
+  const bottom = Math.min(y1, H - CHIP_BAND) - Math.max(y0, QUOTE_EDGE_PAD);
+  return top > bottom ? "top" : "bottom";
+}
+
 function draw() {
   if (!img) return;
   ctx.drawImage(img, 0, 0);
   const W = cv.width, H = cv.height;
   const r = regions() || [];
   const lw = Math.max(2, W / 300);
+  ctx.fillStyle = "rgba(0,0,0,0.18)";
+  ctx.fillRect(0, 0, W, CHIP_BAND); ctx.fillRect(0, H - CHIP_BAND, W, CHIP_BAND);
   r.forEach((g, i) => {
     const x = g.x0 * W / 1000, y = g.y0 * H / 1000, w = (g.x1 - g.x0) * W / 1000, h = (g.y1 - g.y0) * H / 1000;
     ctx.lineWidth = lw;
@@ -142,6 +158,11 @@ function draw() {
     ctx.fillStyle = ctx.strokeStyle;
     ctx.font = Math.round(W / 22) + "px sans-serif";
     ctx.fillText("w" + (g.weight || 1), x + 8, y + W / 22 + 4);
+    const cb = Math.round(W / 14), top = chipSide(g, W, H) === "top";
+    ctx.fillRect(Math.max(x, 0) + 8, top ? 4 : H - cb - 4, Math.round(W / 3), cb);
+    ctx.fillStyle = "#fff"; ctx.font = Math.round(cb * 0.6) + "px sans-serif";
+    ctx.fillText("chip " + (g.weight || 1), Math.max(x, 0) + 16, (top ? 4 : H - cb - 4) + cb * 0.72);
+    ctx.fillStyle = ctx.strokeStyle;
     if (i === box) ctx.fillRect(x + w - W / 40, y + h - W / 40, W / 40, W / 40);
   });
   if (drag && drag.kind === "new") {

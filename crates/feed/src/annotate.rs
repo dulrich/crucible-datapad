@@ -850,6 +850,26 @@ mod tests {
         d
     }
 
+    /// The numeric constant `const NAME = N;` in the page.
+    fn page_const(name: &str) -> i32 {
+        let key = format!("const {name} = ");
+        let at = PAGE
+            .find(&key)
+            .unwrap_or_else(|| panic!("page lacks {name}"))
+            + key.len();
+        let end = PAGE[at..].find(';').unwrap();
+        PAGE[at..at + end].parse().unwrap()
+    }
+
+    #[test]
+    fn page_band_constants_match_the_ui_crate() {
+        assert_eq!(page_const("CHIP_FOOTPRINT"), ui::CHIP_FOOTPRINT);
+        assert_eq!(page_const("QUOTE_BOX_PAD"), ui::QUOTE_BOX_PAD);
+        assert_eq!(page_const("QUOTE_EDGE_PAD"), ui::QUOTE_EDGE_PAD);
+        assert!(PAGE.contains("const CHIP_BAND = CHIP_FOOTPRINT + QUOTE_EDGE_PAD;"));
+        assert_eq!(ui::CHIP_BAND, ui::CHIP_FOOTPRINT + ui::QUOTE_EDGE_PAD);
+    }
+
     fn opts(llm: &str) -> AnnotateOpts {
         AnnotateOpts {
             gallery: PathBuf::new(),
