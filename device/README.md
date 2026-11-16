@@ -30,3 +30,7 @@ The **datapad** Library item (`device/launchers/datapad.sh`) copies `/mnt/us/dat
 - **Logs:** `/mnt/us/datapad/logs/datapad.log` and `watchdog.log` (rotated to `.1` past ~1 MB). Cache: `/mnt/us/datapad/cache/`.
 - **Watchdog:** `datapad watchdog` runs in its own session; if the heartbeat (`/tmp/datapad.heartbeat`) stops for more than 120 s, or the session dies without its clean marker, it SIGKILLs the session and runs the same restore. Last resort: hold power ~40 s.
 - Wi-Fi is enabled only for a refresh, only after the OTA block re-verifies; on refusal the cards show stale/unavailable and nothing retries in a loop.
+
+## datapad-usbcycle (USB-cycle spike, measurement only)
+
+Copy `device/launchers/datapad-usbcycle.sh` to `<vol>/documents/` and `device/sh/usbcycle-inner.sh` to `<vol>/datapad/sh/` by hand (no `datapad-probe` needed). Start with the cable **out** and tap **datapad-usbcycle**; follow the on-screen prompts (plug in, eject on the PC with `util eject-kindle`, `lsblk` check, second eject). It freezes the UI, logs lipc events, sysfs and mounts to `/tmp/datapad-usbcycle.log` (never touching `/mnt/us` while exported), tries a 30 s RTC suspend, replays plug events / soft-connect to re-export, then restores and launches `datapad.sh`. The log is copied to `/mnt/us/datapad/logs/usbcycle-<epoch>.log`; grep `STEP` and `P[1-8]:`. Watchdog 2400 s; last resort hold power ~40 s. Delete both files afterwards.
