@@ -6,8 +6,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## 0.6.0 — 2026-11-15
 
-- datapad: plugging into a computer no longer ends the session. The dashboard stays up and shows a USB button; tap it to hand the Kindle to USB drive mode (the stock UI appears and the drive mounts on the computer). After you eject, or unplug, datapad starts again by itself within about 15 s. If the cable is already in when datapad starts, the dashboard says "replug for USB" until the cable is plugged in again. A wall charger never shows the button.
-- datapad: the storage service (`volumd`) is frozen again during a session, so a plugged-in computer sees an empty disk until the button is tapped. Leaving with the exit corner while a computer is attached hands the drive over too, without the relaunch.
+- datapad: plugging into a computer no longer ends the session. The dashboard stays up and shows a USB button; tap it, then unplug and plug the cable back in: the stock UI appears and the drive mounts on the computer on the replug (a tap does not mount the drive by itself; if you tap within a few seconds of plugging in and the drive mounts at once, just eject, without replugging). After you eject, or unplug, datapad starts again by itself within about 15 s. If the cable is already in when datapad starts, the dashboard says "replug for USB" until the cable is plugged in again. A wall charger never shows the button.
+- datapad: the storage service (`volumd`) is frozen again during a session, so a plugged-in computer sees an empty disk until the button is tapped and the cable replugged. Leaving with the exit corner while a computer is attached hands the drive over too, without the relaunch.
 - datapad: `usb.mode` in `config.json`: `"button"` (default) or `"handback"`, which keeps the 0.5.x behaviour (one plug hands over and exits; relaunch by hand).
 - datapad: new internal subcommand `datapad relaunch-wait` (the waiter behind the button; logs to `/tmp/datapad-usb.log`).
 
