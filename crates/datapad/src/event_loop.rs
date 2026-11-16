@@ -22,6 +22,7 @@ use crate::logf;
 use crate::net::{self, Job, NetDone, NetHandle, Outbox, RealWifi};
 use crate::session::{state_path, Draw, NetCmd, Req, Session, Wave};
 use crate::store::DeviceNet;
+use crate::suspend::Suspender;
 use crate::sysops::{self, RealOps};
 use crate::view::{drain_step, is_stale, resolve, View};
 use evdev::{decode_event, RawEvent, EVENT_SIZE};
@@ -275,6 +276,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
     let mut last_tick: Option<Instant> = None;
     let mut input_alive = true;
     let mut held: Option<Held> = None;
+    let mut sleeper = Suspender::new(s.cfg.away.suspend);
     loop {
         if STOP.load(Ordering::SeqCst) {
             logf!("signal received, exiting");
@@ -289,6 +291,8 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         let mut power = false;
         let mut net_done = None;
         let mut ev_at = Instant::now();
+        // The receive timed out with nothing pending: the only state the suspend point accepts.
+        let mut timed_out = false;
         if let Some(h) = held.take() {
             match h {
                 Held::Gesture(g, t) => {
@@ -306,7 +310,9 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                 }
                 Ok((t, In::Power)) => power = fresh_power(&s, t),
                 Ok((_, In::Net(d))) => net_done = Some(d),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    timed_out = true;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     logf!("input threads ended; exit only via signal or watchdog");
                     input_alive = false;
@@ -402,5 +408,20 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         last_tick = Some(Instant::now());
         let req = s.on_tick(now, t0.elapsed().as_secs_f64());
         apply(&mut s, &mut disp, &net, req);
+        // The suspend point (after the tick, so a due away-mode tick has been applied). A new `In`
+        // variant (e.g. a USB plug) arriving after a resume pre-empts the re-suspend: the receive
+        // then does not time out.
+        sleeper.track(s.ops.as_mut(), s.light.away(), Instant::now(), now_secs());
+        let quiet = timed_out && held.is_none() && !rec.is_down() && gesture.is_none() && !power;
+        if sleeper.step(
+            s.ops.as_mut(),
+            quiet,
+            net.idle(),
+            Instant::now(),
+            &now_secs,
+            &beat,
+        ) {
+            last_beat = Instant::now();
+        }
     }
 }

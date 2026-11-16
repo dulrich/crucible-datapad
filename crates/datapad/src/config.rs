@@ -105,22 +105,35 @@ fn mix32(mut h: u32) -> u32 {
     h ^ (h >> 16)
 }
 
-/// The `away` block: `{ "mode": "none" }` (default).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The `away` block: `{ "mode": "none", "suspend": true }` (defaults).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Away {
     pub mode: AwayMode,
+    /// Suspend to RAM while away and quiescent (radio off, net idle).
+    pub suspend: bool,
+}
+
+impl Default for Away {
+    fn default() -> Self {
+        Away {
+            mode: AwayMode::None,
+            suspend: true,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(default)]
 struct RawAway {
     mode: String,
+    suspend: serde_json::Value,
 }
 
 impl Default for RawAway {
     fn default() -> Self {
         RawAway {
             mode: "none".into(),
+            suspend: serde_json::Value::Bool(true),
         }
     }
 }
@@ -313,6 +326,13 @@ impl RawConfig {
                 ));
                 AwayMode::None
             }),
+            suspend: match self.away.suspend {
+                serde_json::Value::Bool(b) => b,
+                v => {
+                    warnings.push(format!("away.suspend: not a bool {v}, using true"));
+                    true
+                }
+            },
         };
         Config {
             weather_url: self.weather_url,
@@ -660,6 +680,19 @@ mod tests {
             assert!(e.is_some());
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn away_suspend_default_false_and_malformed() {
+        let sus = |j: &str| {
+            let c = Config::parse(j).0;
+            (c.away.suspend, c.warnings.len())
+        };
+        assert!(Config::default().away.suspend);
+        assert_eq!(sus("{}"), (true, 0));
+        assert_eq!(sus(r#"{"away":{"mode":"none"}}"#), (true, 0));
+        assert_eq!(sus(r#"{"away":{"suspend":false}}"#), (false, 0));
+        assert_eq!(sus(r#"{"away":{"suspend":"no"}}"#), (true, 1));
     }
 
     #[test]

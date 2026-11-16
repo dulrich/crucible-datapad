@@ -14,6 +14,7 @@ mod net;
 mod sched;
 mod session;
 mod store;
+mod suspend;
 mod sysops;
 mod view;
 mod watchdog;

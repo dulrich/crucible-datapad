@@ -21,6 +21,8 @@ pub const FB: &str = "/dev/fb0";
 pub const FB_DUMP: &str = "/tmp/datapad-fb.dump";
 pub const FBINK: &str = "/mnt/us/libkh/bin/fbink";
 pub const TOUCH: &str = "/dev/input/event1";
+/// Kernel suspend control; `mem` blocks until resume (spike `references/kindle-pw3-suspend-spike-2026-11-15.md`).
+pub const POWER_STATE: &str = "/sys/power/state";
 
 pub trait SystemOps {
     fn lipc_set(&mut self, publisher: &str, prop: &str, value: &str) -> Result<(), String>;
@@ -41,6 +43,8 @@ pub trait SystemOps {
     fn light_snapshot_remove(&mut self) -> Result<(), String>;
     /// Write `0` to the sysfs backlight brightness: fully dark (`flIntensity 0` leaves a faint glow).
     fn backlight_off(&mut self) -> Result<(), String>;
+    /// Suspend to RAM (real: write `mem` to [`POWER_STATE`]); returns after resume.
+    fn suspend(&mut self) -> Result<(), String>;
 }
 
 fn step(name: &str, r: Result<(), String>) -> bool {
@@ -322,6 +326,10 @@ impl SystemOps for RealOps {
         std::fs::write(BACKLIGHT_BRIGHTNESS, "0")
             .map_err(|e| format!("write {BACKLIGHT_BRIGHTNESS}: {e}"))
     }
+
+    fn suspend(&mut self) -> Result<(), String> {
+        std::fs::write(POWER_STATE, "mem").map_err(|e| format!("write {POWER_STATE}: {e}"))
+    }
 }
 
 #[cfg(test)]
@@ -395,6 +403,9 @@ pub(crate) mod tests {
         }
         fn backlight_off(&mut self) -> Result<(), String> {
             self.rec("backlight off".into())
+        }
+        fn suspend(&mut self) -> Result<(), String> {
+            self.rec("suspend".into())
         }
     }
 

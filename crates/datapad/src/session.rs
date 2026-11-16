@@ -895,4 +895,35 @@ mod tests {
         assert!(s.card_needs_refresh(&CardId::Weather, 0));
         assert!(!s.card_needs_refresh(&CardId::Clock, 0));
     }
+
+    #[test]
+    fn post_resume_press_is_fresh_and_exits_away_once() {
+        use crate::suspend::{Suspender, AWAY_GRACE};
+        use crate::view::is_stale;
+        let mut t = session("resume");
+        let s = &mut t.s;
+        s.ops = Box::new(Fake {
+            values: vec![("wirelessEnable", "0")],
+            ..Fake::default()
+        });
+        s.on_power(0);
+        s.power_quiet = Some(Instant::now()); // the away draw, as `apply` sets it
+        let mut z = Suspender::new(true);
+        let t0 = Instant::now();
+        z.track(s.ops.as_mut(), s.light.away(), t0, 0);
+        assert!(z.step(s.ops.as_mut(), true, true, t0 + AWAY_GRACE, &|| 0, &|| {}));
+        let press = Instant::now();
+        assert!(!is_stale(s.power_quiet, press), "the wake press is fresh");
+        s.on_power(0);
+        assert!(!s.light.away(), "one press exits away");
+        z.track(s.ops.as_mut(), s.light.away(), press, 0);
+        assert!(!z.step(
+            s.ops.as_mut(),
+            true,
+            true,
+            press + AWAY_GRACE,
+            &|| 0,
+            &|| {}
+        ));
+    }
 }

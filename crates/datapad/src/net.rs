@@ -423,6 +423,9 @@ struct Inner {
     queue: Queue,
     /// A window is open and the worker is draining/lingering (outbox changes join it).
     in_window: bool,
+    /// The worker is anywhere inside `wifi.window` (set before it opens, cleared only after it has
+    /// returned and restored the radio); `in_window` clears earlier, when the linger ends.
+    windowing: bool,
 }
 
 #[derive(Default)]
@@ -478,6 +481,12 @@ impl NetHandle {
         }
     }
 
+    /// Fully idle: nothing queued and no Wi-Fi window open or tearing down (the suspend gate).
+    pub fn idle(&self) -> bool {
+        let g = lock(&self.shared.inner);
+        g.queue.is_empty() && !g.windowing
+    }
+
     /// Going away: queued prefetch is dropped (no Wi-Fi for prefetch while away).
     pub fn drop_prefetch(&self) {
         lock(&self.shared.inner).queue.drop_prefetch();
@@ -528,6 +537,7 @@ fn worker_loop<N: Net, W: Wifi>(
                 return;
             }
             g.in_window = true;
+            g.windowing = true;
         }
         let t = Instant::now();
         let mut jobs = 0usize;
@@ -543,6 +553,7 @@ fn worker_loop<N: Net, W: Wifi>(
         logf!("net: window jobs={jobs} ms={}", t.elapsed().as_millis());
         let mut g = lock(&sh.inner);
         g.in_window = false;
+        g.windowing = false;
         if let Err(e) = r {
             logf!("net: wi-fi: {e}");
             for job in g.queue.drain() {
@@ -924,6 +935,53 @@ mod tests {
         assert!(log.contains(&"fetch x".to_string()) && log.contains(&"fetch p".to_string()));
         assert!(log.contains(&"post n true".to_string()));
         assert!(!log.contains(&"fetch fresh".to_string()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn idle_only_after_the_window_has_returned() {
+        /// Holds the teardown (after the jobs, before `window` returns) until released.
+        struct SlowTeardown(Mutex<mpsc::Receiver<()>>);
+        impl Wifi for SlowTeardown {
+            fn window(&self, f: &mut dyn FnMut()) -> Result<(), String> {
+                f();
+                let _ = lock(&self.0).recv();
+                Ok(())
+            }
+        }
+        let d = tmp("idle");
+        let outbox = Arc::new(Mutex::new(Outbox::empty(&d.join("o.json"))));
+        let (release, gate) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let h = NetHandle::spawn(
+            FakeNet::default(),
+            SlowTeardown(Mutex::new(gate)),
+            outbox,
+            Duration::ZERO,
+            move |d| {
+                let _ = lock(&tx).send(d);
+            },
+        );
+        assert!(h.idle());
+        h.enqueue(Job::Refresh);
+        assert!(!h.idle(), "queued");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(NetDone::Refreshed(Ok(())))
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !h.idle(),
+            "queue empty, linger over, radio not yet restored"
+        );
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !h.idle() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(h.idle(), "window returned");
+        drop(h);
         let _ = std::fs::remove_dir_all(&d);
     }
 

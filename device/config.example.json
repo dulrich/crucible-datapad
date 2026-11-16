@@ -14,7 +14,7 @@
   "prefetch_top": 10,
   "net_linger_secs": 20,
   "unsupported_glyphs": "strip",
-  "away": { "mode": "none" },
+  "away": { "mode": "none", "suspend": true },
   "waveforms": {
     "nav": "REAGL",
     "page_turn": "REAGL",
