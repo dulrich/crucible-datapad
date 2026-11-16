@@ -1,6 +1,6 @@
 //! Bundle building: item ids and revisions, the per-note render cache, `build_with`.
 
-use super::image::process_images;
+use super::image::{is_failed, process_images, ImageSource, ENCODER_VERSION};
 use super::select::day_string;
 use super::{resolve_under, stamp, Bundle, Candidate, Item, Stamp, MAX_NOTE_BYTES};
 use crate::markdown;
@@ -38,6 +38,36 @@ pub fn item_rev(doc: &str, imgs: &[Vec<u8>]) -> String {
     format!("{h:016x}")
 }
 
+/// Note revision: lowercase hex FNV-1a 64 over the doc JSON, [`ENCODER_VERSION`], then each
+/// image dependency's path and stamp (size, mtime) in order. Images are encoded on request, so
+/// their bytes are not hashed; the encoder version stands in for the pipeline.
+pub fn note_rev(doc: &str, deps: &[(PathBuf, Option<Stamp>)]) -> String {
+    let mut h = fnv1a(0xcbf2_9ce4_8422_2325, doc.as_bytes());
+    h = fnv1a(h, b"\0");
+    h = fnv1a(h, ENCODER_VERSION.as_bytes());
+    for (p, s) in deps {
+        h = fnv1a(h, b"\0");
+        h = fnv1a(h, p.as_os_str().as_encoded_bytes());
+        match s {
+            Some((len, mtime)) => {
+                let t = mtime
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                h = fnv1a(h, &len.to_le_bytes());
+                h = fnv1a(h, &t.to_le_bytes());
+            }
+            None => h = fnv1a(h, b"-"),
+        }
+    }
+    format!("{h:016x}")
+}
+
+fn failed_count(deps: &[(PathBuf, Option<Stamp>)]) -> usize {
+    deps.iter()
+        .filter(|(p, s)| s.as_ref().is_some_and(|s| is_failed(p, s)))
+        .count()
+}
+
 /// One note's rendered output and what it was rendered from.
 #[derive(Debug)]
 struct CachedNote {
@@ -47,9 +77,11 @@ struct CachedNote {
     /// Every image file the note resolved to, with its stamp then.
     deps: Vec<(PathBuf, Option<Stamp>)>,
     doc: String,
-    /// Shared with every bundle that serves this note (one copy of the PGM bytes).
-    imgs: Arc<Vec<Vec<u8>>>,
-    /// [`item_rev`] of `doc` + `imgs`, computed once at render time.
+    /// How many of `deps` were known encode failures at render time (a new one re-renders).
+    failed: usize,
+    /// The note's image sources (no pixel data); shared with every bundle serving the note.
+    imgs: Arc<Vec<ImageSource>>,
+    /// [`note_rev`] of `doc` + `deps`, computed once at render time.
     rev: String,
     built_at: u64,
 }
@@ -76,6 +108,7 @@ impl NoteCache {
                 && e.publication == c.publication
                 && now.saturating_sub(e.built_at) < NOTE_CACHE_MAX_AGE
                 && e.deps.iter().all(|(p, s)| stamp(p) == *s)
+                && failed_count(&e.deps) == e.failed
         })
     }
 }
@@ -118,11 +151,12 @@ pub fn build_with(cands: &[Candidate], vault: &Path, now: u64, cache: &mut NoteC
                 blocks: blocks.into_iter().map(|b| b.wire).collect(),
             };
             let doc = serde_json::to_string(&doc).unwrap_or_default();
-            let rev = item_rev(&doc, &imgs);
+            let rev = note_rev(&doc, &deps);
             let entry = CachedNote {
                 note,
                 title: c.title.clone(),
                 publication: c.publication.clone(),
+                failed: failed_count(&deps),
                 deps,
                 doc,
                 imgs: Arc::new(imgs),
@@ -303,6 +337,29 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn note_rev_tracks_doc_stamps_and_encoder() {
+        // invariant (d)
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        let p = PathBuf::from("/v/a.png");
+        let deps = vec![(p.clone(), Some((10u64, t)))];
+        let r = note_rev("doc", &deps);
+        assert_eq!(r, note_rev("doc", &deps), "stable");
+        assert_eq!(r.len(), 16);
+        assert_ne!(r, note_rev("doc2", &deps));
+        assert_ne!(r, note_rev("doc", &[(p.clone(), Some((11, t)))]));
+        let t2 = t + std::time::Duration::from_nanos(1);
+        assert_ne!(r, note_rev("doc", &[(p.clone(), Some((10, t2)))]));
+        assert_ne!(r, note_rev("doc", &[(p.clone(), None)]));
+        assert_ne!(
+            r,
+            note_rev("doc", &[(PathBuf::from("/v/b.png"), Some((10, t)))])
+        );
+        assert_ne!(r, note_rev("doc", &[]));
+        // the encoder version is mixed in: not the plain doc hash
+        assert_ne!(note_rev("doc", &[]), item_rev("doc", &[]));
     }
 
     #[test]

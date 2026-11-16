@@ -7,10 +7,11 @@ mod image;
 mod select;
 mod trial;
 
-pub use build::{build_with, item_id, item_rev, NoteCache, NOTE_CACHE_MAX_AGE};
+pub use build::{build_with, item_id, item_rev, note_rev, NoteCache, NOTE_CACHE_MAX_AGE};
 pub use image::{
-    dither, dither16, encode_pgm, encode_pgm_with, render_gray, Dither, EncodeOpts, Fit, Tone,
-    MAX_IMAGES_PER_ITEM, MAX_IMG_H, MAX_IMG_W,
+    dither, dither16, encode_pgm, encode_pgm_with, encode_source, output_dims, probe_dims,
+    render_gray, Dither, EncodeOpts, Fit, ImageSource, Tone, ENCODER_VERSION, MAX_IMAGES_PER_ITEM,
+    MAX_IMG_H, MAX_IMG_W,
 };
 pub use select::{
     candidates, day_note_paths, default_sources, merge, parse_source, row_counts, row_is_open,
@@ -43,11 +44,12 @@ pub struct Candidate {
 pub struct Item {
     /// The rendered document JSON.
     pub doc: String,
-    /// PGM P5 bytes, indexed by the `n` of `<id>/img/<n>.pgm`; shared with the note cache.
-    pub images: Arc<Vec<Vec<u8>>>,
+    /// Image sources, indexed by the `n` of `<id>/img/<n>.pgm` (encoded on request); shared
+    /// with the note cache. No pixel data.
+    pub images: Arc<Vec<ImageSource>>,
     /// Vault-relative note path (the only source of write targets).
     pub path: String,
-    /// [`item_rev`] of the doc and images.
+    /// [`note_rev`] of the doc and its image dependencies.
     pub rev: String,
 }
 

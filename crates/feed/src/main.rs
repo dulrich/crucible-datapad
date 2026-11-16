@@ -52,6 +52,9 @@ fn serve(o: ServeOpts) -> Result<(), String> {
             away::run_builder(gallery, resolve, away_out, away::AWAY_POLL)
         })
         .map_err(|e| format!("spawn away builder: {e}"))?;
+    let images = http::Images::default()
+        .spawn_warmer()
+        .map_err(|e| format!("spawn image warmer: {e}"))?;
     let mut cache = NoteCache::default();
     let builder = http::Builder::new(
         Box::new(move |now| {
@@ -66,7 +69,8 @@ fn serve(o: ServeOpts) -> Result<(), String> {
         Box::new(now_secs),
         http::TTL_SECS,
         slot.clone(),
-    );
+    )
+    .with_images(images.clone());
     std::thread::Builder::new()
         .name("bundle-builder".into())
         .spawn(move || builder.run(http::POLL))
@@ -74,6 +78,7 @@ fn serve(o: ServeOpts) -> Result<(), String> {
     http::Server::new(token, slot)
         .with_fleet(fleet_slot)
         .with_away(away_slot)
+        .with_images(images)
         .serve(&listener);
     Ok(())
 }

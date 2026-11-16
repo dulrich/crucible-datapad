@@ -3,7 +3,9 @@
 use super::{resolve_under, stamp, Stamp};
 use crate::markdown;
 use feeds::models::{image_src, BlockKind};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Images are scaled to fit this box (never upscaled).
 pub const MAX_IMG_W: u32 = 992;
@@ -265,11 +267,7 @@ pub fn render_gray(bytes: &[u8], o: &EncodeOpts) -> Option<(u32, u32, Vec<u8>)> 
     let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(20_000);
-    limits.max_image_height = Some(20_000);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
+    reader.limits(decode_limits());
     let mut img = reader.decode().ok()?;
     let filter = image::imageops::FilterType::Triangle;
     match o.fit {
@@ -372,15 +370,122 @@ fn locate_image(vault: &Path, note_path: &str, r: &markdown::ImgRef) -> Option<P
         })
 }
 
-/// Fills `src`/`w`/`h` of the image blocks; returns the PGM bytes in `n` order.
+/// Bump whenever [`EncodeOpts::default`] or the encode pipeline changes: it is part of every
+/// note's rev (the served PGM bytes are no longer hashed), so a change re-revs image items.
+pub const ENCODER_VERSION: &str = "pgm-0.2.0-atkinson-g1.2-c1.15-s0.5";
+
+/// Decoder limits shared by [`render_gray`] and the header probe.
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(20_000);
+    limits.max_image_height = Some(20_000);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits
+}
+const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+
+/// One kept note image, encoded on request: where it is, its stamp at build time, and the
+/// output dimensions the doc advertises (exactly what [`encode_pgm`] produces for it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageSource {
+    pub path: PathBuf,
+    pub stamp: Stamp,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// The output size of [`render_gray`] for a `(sw, sh)` source under `o`: [`Fit::Fit`] mirrors
+/// `DynamicImage::resize` (image 0.25 `resize_dimensions`, `fill = false`), never upscaling;
+/// [`Fit::Cover`] is exactly the box.
+pub fn output_dims(sw: u32, sh: u32, o: &EncodeOpts) -> (u32, u32) {
+    match o.fit {
+        Fit::Cover => (o.box_w, o.box_h),
+        Fit::Fit if sw <= o.box_w && sh <= o.box_h => (sw, sh),
+        Fit::Fit if (o.box_w, o.box_h) == (sw, sh) => (sw, sh),
+        Fit::Fit => {
+            let wr = f64::from(o.box_w) / f64::from(sw);
+            let hr = f64::from(o.box_h) / f64::from(sh);
+            let r = wr.min(hr);
+            let nw = ((f64::from(sw) * r).round() as u64).max(1);
+            let nh = ((f64::from(sh) * r).round() as u64).max(1);
+            (
+                nw.min(u64::from(u32::MAX)) as u32,
+                nh.min(u64::from(u32::MAX)) as u32,
+            )
+        }
+    }
+}
+
+/// Header-only probe of `path` (format guessed from content, as [`render_gray`] does) under
+/// the same decoder limits: the source dimensions, or `None` if the decode would be refused.
+pub fn probe_dims(path: &Path) -> Option<(u32, u32)> {
+    use image::{ImageDecoder, ImageReader};
+    let f = std::fs::File::open(path).ok()?;
+    let mut reader = ImageReader::new(std::io::BufReader::new(f))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(decode_limits());
+    let dec = reader.into_decoder().ok()?;
+    let (w, h) = dec.dimensions();
+    (w > 0 && h > 0 && dec.total_bytes() <= MAX_DECODE_ALLOC).then_some((w, h))
+}
+
+/// Images whose header probed fine but whose encode failed, by (path, stamp): the next build
+/// renders them `src: null`. Each is logged once.
+fn failed() -> &'static Mutex<HashSet<(PathBuf, Stamp)>> {
+    static F: OnceLock<Mutex<HashSet<(PathBuf, Stamp)>>> = OnceLock::new();
+    F.get_or_init(Mutex::default)
+}
+
+pub(super) fn is_failed(path: &Path, s: &Stamp) -> bool {
+    failed()
+        .lock()
+        .is_ok_and(|f| f.contains(&(path.to_path_buf(), *s)))
+}
+
+fn mark_failed(src: &ImageSource, why: &str) {
+    let fresh = failed()
+        .lock()
+        .is_ok_and(|mut f| f.insert((src.path.clone(), src.stamp)));
+    if fresh {
+        eprintln!(
+            "datapad-feed: image encode failed: {}: {why}",
+            src.path.display()
+        );
+    }
+}
+
+/// Encodes `src` now with [`encode_pgm`]. `None` (the route answers 404) when the file changed
+/// since the build, or the decode fails or disagrees with the advertised dims; a decode
+/// failure is recorded so the next build drops the image (`src: null`).
+pub fn encode_source(src: &ImageSource) -> Option<Vec<u8>> {
+    if stamp(&src.path) != Some(src.stamp) {
+        return None;
+    }
+    let bytes = std::fs::read(&src.path).ok()?;
+    match encode_pgm(&bytes) {
+        Some((w, h, pgm)) if (w, h) == (src.w, src.h) => Some(pgm),
+        Some((w, h, _)) => {
+            mark_failed(src, &format!("dims {w}x{h} != {}x{}", src.w, src.h));
+            None
+        }
+        None => {
+            mark_failed(src, "decode");
+            None
+        }
+    }
+}
+
+/// Fills `src`/`w`/`h` of the image blocks from a header probe; returns the sources in `n` order.
 pub(super) fn process_images(
     blocks: &mut [markdown::Block],
     vault: &Path,
     note_path: &str,
     id: &str,
     deps: &mut Vec<(PathBuf, Option<Stamp>)>,
-) -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = Vec::new();
+) -> Vec<ImageSource> {
+    let opts = EncodeOpts::default();
+    let mut out: Vec<ImageSource> = Vec::new();
     for b in blocks.iter_mut().filter(|b| b.kind == BlockKind::Image) {
         let Some(r) = b.img.as_ref() else { continue };
         if out.len() >= MAX_IMAGES_PER_ITEM {
@@ -393,17 +498,28 @@ pub(super) fn process_images(
         let Some(path) = locate_image(vault, note_path, r) else {
             continue;
         };
-        deps.push((path.clone(), stamp(&path)));
+        let st = stamp(&path);
+        deps.push((path.clone(), st));
+        let Some(st) = st else { continue };
         if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_IMG_BYTES) {
             continue;
         }
-        let Some((w, h, pgm)) = std::fs::read(&path).ok().and_then(|d| encode_pgm(&d)) else {
+        if is_failed(&path, &st) {
+            continue;
+        }
+        let Some((sw, sh)) = probe_dims(&path) else {
             continue;
         };
+        let (w, h) = output_dims(sw, sh, &opts);
         b.src = Some(image_src(id, out.len()));
         b.w = Some(w);
         b.h = Some(h);
-        out.push(pgm);
+        out.push(ImageSource {
+            path,
+            stamp: st,
+            w,
+            h,
+        });
     }
     out
 }
@@ -447,8 +563,9 @@ mod tests {
             assert_eq!(imgs[i]["alt"], a);
             assert!(imgs[i].get("w").is_none() && imgs[i].get("h").is_none());
         }
-        let pgms = &b.items[&id].images;
-        assert_eq!(pgms.len(), 2);
+        let srcs = &b.items[&id].images;
+        assert_eq!(srcs.len(), 2);
+        let pgms: Vec<Vec<u8>> = srcs.iter().map(|s| encode_source(s).unwrap()).collect();
         let (w, h) = pgm_dims(&pgms[0]);
         assert!(w <= MAX_IMG_W && h <= MAX_IMG_H);
         assert_eq!((w, h), (992, 496), "aspect kept");
@@ -576,6 +693,93 @@ mod tests {
             dither(&mut px, 64, 64, d);
             assert!(px.iter().all(|v| v % 17 == 0), "{d:?}");
         }
+    }
+
+    #[test]
+    fn probed_dims_match_real_encodes() {
+        // invariant (a): the doc's w/h (header probe + output_dims) equals the served PGM's dims
+        let d = vault_dir("dimsweep");
+        let sizes = [
+            (992, 800),
+            (993, 801),
+            (1985, 1601),
+            (3000, 7),
+            (7, 3000),
+            (2000, 1000),
+            (1000, 2000),
+            (991, 799),
+            (100, 50),
+            (1, 1),
+            (1240, 1001),
+            (4000, 3),
+            (1985, 800),
+            (992, 1601),
+            (2977, 2401),
+        ];
+        let mut md = String::new();
+        for (i, (w, h)) in sizes.iter().enumerate() {
+            image::GrayImage::from_fn(*w, *h, |x, y| image::Luma([((x ^ y) & 0xff) as u8]))
+                .save(d.join(format!("in/s{i}.png")))
+                .unwrap();
+            md.push_str(&format!("![s](s{i}.png)\n\n"));
+        }
+        fs::write(d.join("in/n.md"), md).unwrap();
+        let b = build(&[cand("in/n.md")], &d, 5);
+        let item = &b.items[&item_id("in/n.md")];
+        let doc: serde_json::Value = serde_json::from_str(&item.doc).unwrap();
+        let blocks: Vec<_> = doc["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["kind"] == "image")
+            .collect();
+        assert_eq!(
+            (blocks.len(), item.images.len()),
+            (sizes.len(), sizes.len())
+        );
+        for (i, ((sw, sh), src)) in sizes.iter().zip(item.images.iter()).enumerate() {
+            let pgm = encode_source(src).unwrap();
+            let got = pgm_dims(&pgm);
+            let want = (
+                blocks[i]["w"].as_u64().unwrap() as u32,
+                blocks[i]["h"].as_u64().unwrap() as u32,
+            );
+            assert_eq!(got, want, "{sw}x{sh}");
+            assert!(got.0 <= MAX_IMG_W && got.1 <= MAX_IMG_H);
+            if *sw <= MAX_IMG_W && *sh <= MAX_IMG_H {
+                assert_eq!(got, (*sw, *sh), "never upscaled");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_failure_after_good_probe_drops_the_image_next_build() {
+        // invariant (c): header fine, body truncated -> encode fails once, next build src null
+        let d = vault_dir("decfail");
+        let mut png = Vec::new();
+        image::GrayImage::from_fn(300, 300, |x, y| {
+            image::Luma([((x * 7919 + y * 104_729) % 251) as u8])
+        })
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+        fs::write(d.join("in/t.png"), &png[..png.len() / 2]).unwrap();
+        fs::write(d.join("in/n.md"), "![t](t.png)\n").unwrap();
+        let mut cache = crate::bundle::NoteCache::default();
+        let id = item_id("in/n.md");
+        let b1 = crate::bundle::build_with(&[cand("in/n.md")], &d, 5, &mut cache);
+        let i1 = &b1.items[&id];
+        assert!(i1.doc.contains(&format!("{id}/img/0.pgm")), "probe passes");
+        assert_eq!(encode_source(&i1.images[0]), None);
+        let b2 = crate::bundle::build_with(&[cand("in/n.md")], &d, 6, &mut cache);
+        let i2 = &b2.items[&id];
+        assert!(i2.images.is_empty() && !i2.doc.contains("img/0.pgm"));
+        assert_ne!(i1.rev, i2.rev);
+        // stable afterwards: the failure is already reflected
+        let b3 = crate::bundle::build_with(&[cand("in/n.md")], &d, 7, &mut cache);
+        assert_eq!(
+            (cache.reused, b3.items[&id].rev.as_str()),
+            (1, i2.rev.as_str())
+        );
     }
 
     #[test]
