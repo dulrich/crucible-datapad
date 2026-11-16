@@ -20,9 +20,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use feeds::wifi::{with_wifi, RealLipc, WifiOpts};
+use feeds::wifi::{with_wifi, Lipc, RealLipc, WifiOpts};
 
 use crate::logf;
+use crate::sysops::SystemOps;
 
 /// Poison-tolerant lock: a panicked holder never wedges the session.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -204,6 +205,9 @@ impl Outbox {
 
     /// Atomic save (tmp + fsync + rename) of `{ "<id>": bool }`.
     pub fn save(&self) -> Result<(), String> {
+        if crate::lifecycle::handed_back() {
+            return Ok(());
+        }
         let m: BTreeMap<&str, bool> = self
             .entries
             .iter()
@@ -401,10 +405,60 @@ pub trait Wifi {
 /// The device: `with_wifi` (OTA check, enable, wait for CONNECTED, restore on drop).
 pub struct RealWifi;
 
+/// Set while a [`RealWifi`] window may have turned the radio on (prior `wirelessEnable` was `0`):
+/// read by the bounded USB exit, which must not leave that radio on if the worker is still inside the
+/// window when the wait gives up.
+static RADIO_ON_BY_WINDOW: AtomicBool = AtomicBool::new(false);
+
+/// Whether a window of this session may currently have the radio on that it turned on.
+pub fn radio_on_by_window() -> bool {
+    RADIO_ON_BY_WINDOW.load(Ordering::SeqCst)
+}
+
 impl Wifi for RealWifi {
     fn window(&self, f: &mut dyn FnMut()) -> Result<(), String> {
-        with_wifi(&RealLipc, Path::new("/"), WifiOpts::default(), f).map_err(|e| e.to_string())
+        // Record the prior before `with_wifi` can enable (a failed read counts as "off": a spurious
+        // `wirelessEnable 0` write on the exit path is harmless, a radio left on is not).
+        let was_off = RealLipc
+            .get_prop("com.lab126.cmd", "wirelessEnable")
+            .map_or(true, |v| v.trim() == "0");
+        RADIO_ON_BY_WINDOW.store(was_off, Ordering::SeqCst);
+        let r = with_wifi(&RealLipc, Path::new("/"), WifiOpts::default(), f);
+        // `with_wifi` has restored the prior value on every path by now.
+        RADIO_ON_BY_WINDOW.store(false, Ordering::SeqCst);
+        r.map_err(|e| e.to_string())
     }
+}
+
+/// The USB-exit shutdown: give the worker up to `bound` to finish; when it does not, make sure the
+/// radio a window turned on (`radio_on()`) is off again via `ops` and go on (process exit ends the
+/// worker). Returns whether the worker joined in time. `log` receives one line about the outcome.
+pub fn bounded_exit(
+    net: &mut NetHandle,
+    bound: Duration,
+    radio_on: &dyn Fn() -> bool,
+    ops: &mut dyn SystemOps,
+    log: &dyn Fn(&str),
+) -> bool {
+    let t = Instant::now();
+    if net.shutdown_bounded(bound) {
+        log(&format!(
+            "net worker joined in {} ms",
+            t.elapsed().as_millis()
+        ));
+        return true;
+    }
+    log(&format!(
+        "net worker still busy after {} ms; giving up",
+        bound.as_millis()
+    ));
+    if radio_on() {
+        let r = ops.lipc_set("com.lab126.cmd", "wirelessEnable", "0");
+        log(&format!(
+            "radio left on by a window: wirelessEnable 0 -> {r:?}"
+        ));
+    }
+    false
 }
 
 /// Results for the main loop (sent as `In::Net`).
@@ -490,6 +544,30 @@ impl NetHandle {
     /// Going away: queued prefetch is dropped (no Wi-Fi for prefetch while away).
     pub fn drop_prefetch(&self) {
         lock(&self.shared.inner).queue.drop_prefetch();
+    }
+
+    /// Cancel and wait at most `bound` for the worker; `true` if it joined (or was already joined).
+    /// On timeout the handle is detached (the worker keeps running until the process exits).
+    pub fn shutdown_bounded(&mut self, bound: Duration) -> bool {
+        {
+            let _g = lock(&self.shared.inner);
+            self.shared.stop.store(true, Ordering::SeqCst);
+            self.shared.cv.notify_all();
+        }
+        let Some(j) = self.join.take() else {
+            return true;
+        };
+        let deadline = Instant::now() + bound;
+        while !j.is_finished() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if j.join().is_err() {
+            logf!("net: worker panicked");
+        }
+        true
     }
 
     /// Cancel and join (idempotent).
@@ -982,6 +1060,66 @@ mod tests {
         }
         assert!(h.idle(), "window returned");
         drop(h);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn usb_exit_is_bounded_and_restores_the_radio() {
+        /// A window stuck inside its jobs (e.g. a connect wait) until released.
+        struct Stuck(Mutex<mpsc::Receiver<()>>);
+        impl Wifi for Stuck {
+            fn window(&self, f: &mut dyn FnMut()) -> Result<(), String> {
+                f();
+                let _ = lock(&self.0).recv();
+                Ok(())
+            }
+        }
+        let d = tmp("usbexit");
+        let outbox = Arc::new(Mutex::new(Outbox::empty(&d.join("o.json"))));
+        let (release, gate) = mpsc::channel();
+        let mut h = NetHandle::spawn(
+            FakeNet::default(),
+            Stuck(Mutex::new(gate)),
+            outbox,
+            Duration::ZERO,
+            |_| {},
+        );
+        h.enqueue(Job::Refresh);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Until the worker ran the job and sits inside the window (queue drained, still windowing).
+        while (h.idle() || !lock(&h.shared.inner).queue.is_empty()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lines = Mutex::new(Vec::new());
+        let log = |m: &str| lock(&lines).push(m.to_string());
+        let mut ops = crate::sysops::tests::Fake::default();
+        let t = Instant::now();
+        let joined = bounded_exit(&mut h, Duration::from_millis(200), &|| true, &mut ops, &log);
+        assert!(!joined);
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "returned within the bound"
+        );
+        assert_eq!(ops.calls, ["set com.lab126.cmd wirelessEnable 0"]);
+        assert!(lock(&lines).iter().any(|l| l.contains("giving up")));
+        // A window that did not enable the radio is left alone.
+        let mut ops2 = crate::sysops::tests::Fake::default();
+        let mut h2 = NetHandle::spawn(
+            FakeNet::default(),
+            FakeWifi::default(),
+            Arc::new(Mutex::new(Outbox::empty(&d.join("o2.json")))),
+            Duration::ZERO,
+            |_| {},
+        );
+        assert!(bounded_exit(
+            &mut h2,
+            Duration::from_secs(5),
+            &|| true,
+            &mut ops2,
+            &log
+        ));
+        assert!(ops2.calls.is_empty(), "joined in time: nothing to restore");
+        release.send(()).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

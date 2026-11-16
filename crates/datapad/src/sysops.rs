@@ -117,20 +117,19 @@ pub fn apply_away_light(ops: &mut dyn SystemOps, ok: bool, away: bool, level: u8
     }
 }
 
-/// Takeover, pinned order: remove any stale light snapshot → pillow disable → STOP awesome → STOP
-/// volumd → preventScreenSaver 1 → light snapshot → save fb → grab touch. Stops at the first failure and
-/// returns it (the caller then restores); a failed light snapshot is not a failure. `Ok(light_ok)`.
+/// Takeover, pinned order: remove any stale light snapshot → pillow disable → STOP awesome → preventScreenSaver 1
+/// → light snapshot → save fb → grab touch. `volumd` is never stopped (USB drive mode needs it running).
+/// Stops at the first failure and returns it (the caller then restores); a failed light snapshot is not a
+/// failure. `Ok(light_ok)`.
 pub fn takeover(ops: &mut dyn SystemOps) -> Result<bool, String> {
     // E2: a snapshot left by an earlier session must never be restored by this one.
     step("remove stale light snapshot", ops.light_snapshot_remove());
     let r = ops.lipc_set(PILLOW, "disableEnablePillow", "disable");
     step("pillow disable", r.clone());
     r?;
-    for name in ["awesome", "volumd"] {
-        let r = ops.killall("STOP", name);
-        step(&format!("STOP {name}"), r.clone());
-        r?;
-    }
+    let r = ops.killall("STOP", "awesome");
+    step("STOP awesome", r.clone());
+    r?;
     let r = ops.lipc_set(POWERD, "preventScreenSaver", "1");
     step("preventScreenSaver 1", r.clone());
     r?;
@@ -438,7 +437,6 @@ pub(crate) mod tests {
                 "snapshot remove",
                 "set com.lab126.pillow disableEnablePillow disable",
                 "killall -STOP awesome",
-                "killall -STOP volumd",
                 "set com.lab126.powerd preventScreenSaver 1",
                 "get com.lab126.powerd flIntensity",
                 "snapshot write 7",
@@ -451,11 +449,15 @@ pub(crate) mod tests {
     #[test]
     fn takeover_stops_at_first_failure() {
         let mut f = Fake {
-            fail: vec!["killall -STOP volumd".into()],
+            fail: vec!["set com.lab126.powerd preventScreenSaver 1".into()],
             ..Fake::default()
         };
         assert!(takeover(&mut f).is_err());
         assert_eq!(f.calls.len(), 4);
+        assert!(
+            !f.calls.iter().any(|c| c.contains("volumd")),
+            "volumd never stopped"
+        );
     }
 
     #[test]

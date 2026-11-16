@@ -337,6 +337,7 @@ impl Session {
             away_next: self.away_next,
             away_mode: self.away_mode,
         };
+        // State::save itself is silent once storage was handed back to USB.
         match st.save(Path::new(&self.state_path)) {
             Ok(()) => logf!("state saved: {st:?}"),
             Err(e) => logf!("state save: {e}"),

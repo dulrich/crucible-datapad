@@ -404,14 +404,11 @@ pub struct Ctx {
 impl Ctx {
     pub fn new(gallery: PathBuf, bound: SocketAddr, token: String, o: &AnnotateOpts) -> Ctx {
         let p = bound.port();
-        let ip = if bound.is_ipv6() {
-            "[::1]"
-        } else {
-            "127.0.0.1"
-        };
+        // The actual bound loopback host (any 127.0.0.0/8 address, or [::1]) plus `localhost`.
+        // `SocketAddr` displays v6 bracketed (`[::1]:p`).
         Ctx {
             gallery,
-            hosts: vec![format!("{ip}:{p}"), format!("localhost:{p}")],
+            hosts: vec![bound.to_string(), format!("localhost:{p}")],
             token,
             llm_url: o.llm_url.clone(),
             llm_model: o.llm_model.clone(),
@@ -869,6 +866,43 @@ mod tests {
             "tok".into(),
             &opts(llm),
         )
+    }
+
+    #[test]
+    fn host_allowlist_follows_a_non_dot_one_loopback_bind() {
+        let Ok(l) = TcpListener::bind("127.0.0.2:0") else {
+            eprintln!("skipped: 127.0.0.2 cannot be bound on this host");
+            return;
+        };
+        let bound = l.local_addr().unwrap();
+        let c = Ctx::new(
+            PathBuf::from("/nonexistent"),
+            bound,
+            "tok".into(),
+            &opts("x"),
+        );
+        let get = |host: &str, origin: Option<&str>| {
+            let mut headers = vec![("Host".to_string(), host.to_string())];
+            if let Some(o) = origin {
+                headers.push(("Origin".to_string(), o.to_string()));
+                headers.push(("X-Annotate-Token".to_string(), "tok".to_string()));
+            }
+            Req {
+                method: if origin.is_some() { "POST" } else { "GET" }.into(),
+                path: "/".into(),
+                query: None,
+                headers,
+                body: Vec::new(),
+            }
+        };
+        let p = bound.port();
+        for h in [format!("127.0.0.2:{p}"), format!("localhost:{p}")] {
+            assert!(boundary(&c, &get(&h, None)).is_none(), "{h}");
+        }
+        let o = format!("http://127.0.0.2:{p}");
+        assert!(boundary(&c, &get(&format!("127.0.0.2:{p}"), Some(&o))).is_none());
+        assert!(boundary(&c, &get(&format!("127.0.0.1:{p}"), None)).is_some());
+        assert!(boundary(&c, &get(&format!("127.0.0.2:{}", p ^ 1), None)).is_some());
     }
 
     fn req(method: &str, path: &str, extra: &[(&str, &str)], body: &[u8]) -> Req {

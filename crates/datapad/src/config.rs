@@ -503,6 +503,9 @@ impl State {
 
     /// Atomic save (tmp + fsync + rename).
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        if crate::lifecycle::handed_back() {
+            return Ok(());
+        }
         feeds::cache::write_atomic(path, self.to_json().as_bytes())
             .map_err(|e| format!("write {}: {e}", path.display()))
     }

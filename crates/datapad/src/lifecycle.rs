@@ -17,6 +17,65 @@ use crate::sysops::{self, RealOps};
 use crate::watchdog::{clean_marker_path, signal_pid, SIGTERM};
 
 pub const HEARTBEAT: &str = "/tmp/datapad.heartbeat";
+/// The USB hand-back marker (in `/tmp`, so both processes see it): once it exists neither the primary
+/// nor the watchdog writes, creates, renames or deletes anything under `/mnt/us`. Only the next
+/// session's start removes it.
+pub const USB_MARKER: &str = "/tmp/datapad.usb-handback";
+/// Live hand-back log (`/tmp`: the logs under `/mnt/us` are silent from the hand-back on).
+pub const USB_LOG: &str = "/tmp/datapad-usb.log";
+
+#[cfg(test)]
+thread_local! {
+    static MARKER_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test hook: point this thread's marker at a temp path (never the real `/tmp` marker).
+#[cfg(test)]
+pub fn test_marker(p: &Path) {
+    MARKER_OVERRIDE.with(|m| *m.borrow_mut() = Some(p.to_path_buf()));
+}
+
+fn marker_path() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(p) = MARKER_OVERRIDE.with(|m| m.borrow().clone()) {
+        return p;
+    }
+    std::path::PathBuf::from(USB_MARKER)
+}
+
+/// True once storage was handed back to USB. The shared predicate checked at every `/mnt/us` writer
+/// in both processes (a file check: the watchdog is a separate process).
+pub fn handed_back() -> bool {
+    marker_path().exists()
+}
+
+/// [`handed_back`] inverted, as a plain `fn` for `feeds::cache::Cache::with_write_guard`.
+pub fn writes_allowed() -> bool {
+    !handed_back()
+}
+
+/// Create the hand-back marker (before anything else on the USB exit).
+pub fn mark_handback() -> std::io::Result<()> {
+    std::fs::write(marker_path(), b"usb\n")
+}
+
+/// Remove a marker left by an earlier session: the only deletion of it. Runs first in `run()`.
+pub fn clear_stale_marker() {
+    let _ = std::fs::remove_file(marker_path());
+}
+
+/// One line to [`USB_LOG`] (append, best effort).
+pub fn usb_log(msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(USB_LOG)
+    {
+        let _ = writeln!(f, "{} [{}] {msg}", clock::stamp(), std::process::id());
+    }
+}
 
 /// Process-wide restore state: the panic hook, signal path and normal exit share one flag.
 static RESTORED: AtomicBool = AtomicBool::new(false);
@@ -124,6 +183,8 @@ fn apply_tz(tz: Option<&str>) {
 }
 
 pub fn run() -> i32 {
+    // First thing: a stale marker would silence this session's own log and storage.
+    clear_stale_marker();
     crate::log::init("datapad");
     logf!("datapad {} starting", env!("FLEET_BUILD_ID"));
     let (cfg, err) = Config::load(config::DEFAULT_PATH);
@@ -209,4 +270,62 @@ pub fn run() -> i32 {
     finish();
     logf!("datapad exiting ({code})");
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_predicate_follows_the_file() {
+        let d = std::env::temp_dir().join(format!("datapad-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        test_marker(&d.join("m"));
+        assert!(!handed_back() && writes_allowed());
+        mark_handback().unwrap();
+        assert!(handed_back() && !writes_allowed());
+        clear_stale_marker();
+        assert!(!handed_back());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn marker_silences_outbox_state_cache_and_image_writes() {
+        let d = std::env::temp_dir().join(format!("datapad-silence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        test_marker(&d.join("m"));
+        mark_handback().unwrap();
+
+        let (mut o, _) = crate::net::Outbox::load(&d.join("outbox.json"));
+        o.toggle("a");
+        assert!(o.save().is_ok());
+        assert!(!d.join("outbox.json").exists(), "outbox not saved");
+
+        let st = State {
+            orientation: Orientation::Portrait,
+            light: 1,
+            away_next: 0,
+            away_mode: None,
+        };
+        assert!(st.save(&d.join("state.json")).is_ok());
+        assert!(!d.join("state.json").exists(), "state not saved");
+
+        let cache = feeds::cache::Cache::new(d.join("cache")).with_write_guard(writes_allowed);
+        assert!(cache.write("k", "{}").is_err());
+        assert!(!d.join("cache").exists(), "cache dir not created");
+
+        assert!(crate::store::write_image_file(&d.join("img/x/0.pgm"), b"x").is_err());
+        assert!(!d.join("img").exists(), "image dir not created");
+
+        // The watchdog is another process: it sees the same file (here: the same path check).
+        assert!(handed_back());
+        clear_stale_marker();
+        assert!(
+            o.save().is_ok() && d.join("outbox.json").exists(),
+            "writes resume"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

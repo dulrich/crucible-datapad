@@ -16,6 +16,7 @@ mod session;
 mod store;
 mod suspend;
 mod sysops;
+mod uevent;
 mod view;
 mod watchdog;
 

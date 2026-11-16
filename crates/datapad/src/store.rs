@@ -286,6 +286,16 @@ fn item_images(item: &ReadingItem) -> Vec<(String, u32)> {
     v
 }
 
+/// Write an image file (parent dir, tmp + rename): refused once storage was handed back to USB.
+pub fn write_image_file(path: &Path, body: &[u8]) -> Result<(), String> {
+    if crate::lifecycle::handed_back() {
+        return Err("storage handed back to USB".to_string());
+    }
+    let dir = path.parent().ok_or("no parent")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    feeds::cache::write_atomic(path, body).map_err(|e| e.to_string())
+}
+
 /// Fetch one image to `path` (tmp + rename); a failed or non-PGM response is logged and skipped.
 fn fetch_image(url: &str, bearer: Option<&str>, path: &Path) -> bool {
     let r = get_with(url, FETCH_TIMEOUT, bearer)
@@ -294,9 +304,7 @@ fn fetch_image(url: &str, bearer: Option<&str>, path: &Path) -> bool {
             if ui::parse_pgm(&resp.body).is_none() {
                 return Err("not a PGM".to_string());
             }
-            let dir = path.parent().ok_or("no parent")?;
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            feeds::cache::write_atomic(path, &resp.body).map_err(|e| e.to_string())
+            write_image_file(path, &resp.body)
         });
     let ok = r.is_ok();
     match r {
@@ -353,6 +361,9 @@ pub fn stale_image_dirs(present: &[String], keep: &[String]) -> Vec<String> {
 /// Policy: after every finished refresh (success or failure), remove `cache/img/<id>/` for every
 /// id not in the cached reading index (the caller runs this whenever that index is readable). Only real (non-symlink) directories directly under `cache/img/` are removed.
 pub fn evict_images(cache_dir: &Path, keep: &[String]) {
+    if crate::lifecycle::handed_back() {
+        return;
+    }
     let root = cache_dir.join(IMG_DIR);
     let Ok(rd) = std::fs::read_dir(&root) else {
         return;
@@ -429,6 +440,13 @@ mod tests {
         }
         std::fs::write(d.join("reading-item-a.json"), b"{}").unwrap();
         std::fs::write(d.join("img").join("stray-file"), b"x").unwrap();
+        // Storage handed back to USB: no eviction at all.
+        let marker = d.join("usb-marker");
+        crate::lifecycle::test_marker(&marker);
+        crate::lifecycle::mark_handback().unwrap();
+        evict_images(&d, &["b".to_string()]);
+        assert!(d.join("img/a").exists(), "marker: no eviction");
+        crate::lifecycle::clear_stale_marker();
         evict_images(&d, &["b".to_string()]);
         assert!(!d.join("img/a").exists());
         assert!(d.join("img/b/0.pgm").exists());

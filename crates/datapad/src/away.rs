@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use feeds::cache::{write_atomic, Cache};
+use feeds::cache::Cache;
 use feeds::http::get_with;
 use feeds::models::{
     away_image_src, valid_item_id, AwayIndex, GalleryEntry, Orientation as Wire, QuoteAnchor,
@@ -116,9 +116,7 @@ fn fetch_image(url: &str, bearer: Option<&str>, path: &Path, o: Wire) -> bool {
                 Some((w, h, _)) if (w, h) == o.size() => {}
                 _ => return Err(format!("not a {:?} P5", o.size())),
             }
-            let dir = path.parent().ok_or("no parent")?;
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            write_atomic(path, &resp.body).map_err(|e| e.to_string())
+            crate::store::write_image_file(path, &resp.body)
         });
     beat();
     match r {
@@ -199,7 +197,7 @@ pub fn stale_away_files(present: &[String], keep: &HashSet<String>) -> Vec<Strin
 /// empty one is a bad round, never a reason to evict); only regular files directly under the
 /// directory, never following symlinks.
 pub fn evict_away(cache_dir: &Path, index: &AwayIndex) {
-    if index.gallery.is_empty() {
+    if index.gallery.is_empty() || crate::lifecycle::handed_back() {
         return;
     }
     let root = cache_dir.join(AWAY_DIR);
@@ -955,6 +953,16 @@ mod tests {
             gallery: vec![entry("a", true, false)],
             quotes: vec![],
         };
+        // Storage handed back to USB: no eviction at all.
+        let marker = d.join("usb-marker");
+        crate::lifecycle::test_marker(&marker);
+        crate::lifecycle::mark_handback().unwrap();
+        evict_away(&d, &idx);
+        assert!(
+            dir.join("gone-portrait.pgm").exists(),
+            "marker: no eviction"
+        );
+        crate::lifecycle::clear_stale_marker();
         evict_away(&d, &idx);
         assert!(dir.join("a-portrait.pgm").exists());
         assert!(!dir.join("gone-portrait.pgm").exists());

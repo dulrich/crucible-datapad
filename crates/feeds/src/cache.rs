@@ -92,11 +92,28 @@ pub const MAX_KEY_LEN: usize = 64;
 
 pub struct Cache {
     dir: PathBuf,
+    /// "Writes allowed" check (false once storage was handed to USB); `None` = always allowed.
+    guard: Option<fn() -> bool>,
 }
 
 impl Cache {
     pub fn new(dir: impl Into<PathBuf>) -> Cache {
-        Cache { dir: dir.into() }
+        Cache {
+            dir: dir.into(),
+            guard: None,
+        }
+    }
+
+    /// Refuse every write while `guard()` is false (the write fails with `PermissionDenied`).
+    #[must_use]
+    pub fn with_write_guard(mut self, guard: fn() -> bool) -> Cache {
+        self.guard = Some(guard);
+        self
+    }
+
+    /// Whether the guard (if any) currently allows writes.
+    pub fn writes_allowed(&self) -> bool {
+        self.guard.is_none_or(|g| g())
     }
 
     pub fn dir(&self) -> &Path {
@@ -122,6 +139,12 @@ impl Cache {
 
     pub fn write_at(&self, key: &str, raw_body: &str, fetched_at: u64) -> Result<(), CacheError> {
         let real = self.path(key)?;
+        if !self.writes_allowed() {
+            return Err(CacheError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "writes suspended",
+            )));
+        }
         let body: Value =
             serde_json::from_str(raw_body).map_err(|e| CacheError::Corrupt(e.to_string()))?;
         let env = serde_json::json!({ "fetchedAt": fetched_at, "body": body });
@@ -192,6 +215,17 @@ mod tests {
             c.read_at::<Status>("status", 5).unwrap().unwrap().age_secs,
             0
         );
+    }
+
+    #[test]
+    fn write_guard_refuses_writes_and_creates_nothing() {
+        let dir = tmp("guard");
+        let c = Cache::new(dir.clone()).with_write_guard(|| false);
+        assert!(matches!(c.write_at("k", "{}", 1), Err(CacheError::Io(_))));
+        assert!(!dir.exists(), "no directory or file created");
+        let c = Cache::new(dir.clone()).with_write_guard(|| true);
+        c.write_at("k", "{}", 1).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
