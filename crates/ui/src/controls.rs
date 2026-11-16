@@ -219,6 +219,9 @@ pub(crate) fn mode_strip(
 pub(crate) const USB_W: i32 = 62;
 const USB_PX: f32 = 18.0;
 const USB_BTN_PX: f32 = 20.0;
+const USB_BTN_HINT_PX: f32 = 16.0;
+/// Under the button's "USB": tap, then replug only if the drive did not mount.
+const USB_BTN_HINT: [&str; 2] = ["then", "replug"];
 
 /// The USB control with its top-left at (x, y), `STRIP_H` tall and `USB_W` wide. The hint is plain
 /// grey text (`replug / for / USB`) with no target; the button is a framed "USB" label that returns
@@ -257,9 +260,21 @@ pub(crate) fn usb_control(
                 "USB",
                 USB_BTN_PX,
                 x + (USB_W - tw) / 2,
-                y + STRIP_H / 2 + 7,
+                y + 22,
                 0,
             );
+            for (i, line) in USB_BTN_HINT.into_iter().enumerate() {
+                let tw = fonts.measure(Weight::Medium, line, USB_BTN_HINT_PX);
+                fonts.draw(
+                    s,
+                    Weight::Medium,
+                    line,
+                    USB_BTN_HINT_PX,
+                    x + (USB_W - tw) / 2,
+                    y + 50 + i as i32 * 20,
+                    0x50,
+                );
+            }
             vec![(r, Target::Usb)]
         }
     }
@@ -276,6 +291,12 @@ mod tests {
             assert!(f.measure(Weight::Medium, l, USB_PX) <= USB_W - 4, "{l}");
         }
         assert!(f.measure(Weight::Bold, "USB", USB_BTN_PX) <= USB_W - 12);
+        for l in USB_BTN_HINT {
+            assert!(
+                f.measure(Weight::Medium, l, USB_BTN_HINT_PX) <= USB_W - 12,
+                "{l}"
+            );
+        }
     }
 
     #[test]

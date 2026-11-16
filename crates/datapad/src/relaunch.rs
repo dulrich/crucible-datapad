@@ -16,7 +16,7 @@ pub const PIDFILE: &str = "/tmp/datapad-relaunch.pid";
 pub const LAUNCHER: &str = "/mnt/us/documents/datapad.sh";
 pub const POLL: Duration = Duration::from_secs(2);
 /// Phase 1 cap: no export within this → the host never took the drive; exit without relaunch.
-pub const EXPORT_WAIT_MS: u64 = 60_000;
+pub const EXPORT_WAIT_MS: u64 = 300_000;
 pub const SETTLE_MS: u64 = 5_000;
 
 /// One poll of volumd.
@@ -102,7 +102,10 @@ pub fn wait(
         let obs = observe(ops, log);
         match decide(phase, obs, now_ms().saturating_sub(since)) {
             Next::Exit => {
-                log("relaunch: no export within 60 s; not relaunching");
+                log(&format!(
+                    "relaunch: no export within {} s; not relaunching",
+                    EXPORT_WAIT_MS / 1000
+                ));
                 return false;
             }
             Next::Launch => {
@@ -248,7 +251,7 @@ mod tests {
     #[test]
     fn no_export_exits_without_launch() {
         // "0" with the userstore available is back, but never exported first.
-        assert_eq!(sim(&[Ok("0")], 1000), Some((false, 30)));
+        assert_eq!(sim(&[Ok("0")], 1000), Some((false, 150)));
     }
 
     #[test]
