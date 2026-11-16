@@ -25,6 +25,7 @@ use crate::store::DeviceNet;
 use crate::suspend::Suspender;
 use crate::sysops::{self, RealOps};
 use crate::uevent;
+use crate::usb;
 use crate::view::{drain_step, is_stale, resolve, View};
 use evdev::{decode_event, RawEvent, EVENT_SIZE};
 
@@ -37,8 +38,8 @@ enum In {
     Power,
     /// A network worker result.
     Net(NetDone),
-    /// The kernel reported a USB host connection (UDC `online`): hand storage back.
-    UsbHost,
+    /// A UDC link edge (`online` true, `offline` false).
+    UsbLink(bool),
 }
 
 fn input_thread(tx: mpsc::Sender<(Instant, In)>) {
@@ -95,7 +96,7 @@ enum Held {
     Gesture(Gesture, Instant),
     Power(Instant),
     Net(NetDone),
-    UsbHost,
+    UsbLink(bool),
 }
 
 /// A power press made before the last whole-frame redraw finished is stale and dropped.
@@ -253,7 +254,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
     {
         // A stale marker was cleared at the start of run(), before this thread exists.
         let utx = tx.clone();
-        uevent::spawn(move || utx.send((Instant::now(), In::UsbHost)).is_ok());
+        uevent::spawn(move |online| utx.send((Instant::now(), In::UsbLink(online))).is_ok());
     }
     let (outbox, err) = Outbox::load(Path::new(config::OUTBOX_PATH));
     if let Some(e) = err {
@@ -321,7 +322,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         let mut gesture = None;
         let mut power = false;
         let mut net_done = None;
-        let mut usb = false;
+        let mut usb_edge = None;
         let mut ev_at = Instant::now();
         // The receive timed out with nothing pending: the only state the suspend point accepts.
         let mut timed_out = false;
@@ -333,7 +334,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                 }
                 Held::Power(t) => power = fresh_power(&s, t),
                 Held::Net(d) => net_done = Some(d),
-                Held::UsbHost => usb = true,
+                Held::UsbLink(o) => usb_edge = Some(o),
             }
         } else if input_alive {
             match rx.recv_timeout(timeout) {
@@ -344,7 +345,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                 Ok((t, In::Power)) => power = fresh_power(&s, t),
                 Ok((_, In::Net(d))) => net_done = Some(d),
                 // Returns below before the suspend point, so it also pre-empts a re-suspend.
-                Ok((_, In::UsbHost)) => usb = true,
+                Ok((_, In::UsbLink(o))) => usb_edge = Some(o),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     timed_out = true;
                 }
@@ -356,8 +357,26 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         } else {
             std::thread::sleep(timeout);
         }
-        if usb {
-            return usb_hand_back(&mut s, &mut net);
+        if let Some(online) = usb_edge {
+            match usb::edge_action(s.cfg.usb, online) {
+                usb::EdgeAction::HandBack => return usb_hand_back(&mut s, &mut net),
+                usb::EdgeAction::Ignore => {}
+                usb::EdgeAction::SetLink(l) => {
+                    usb::set_link(l);
+                    lifecycle::usb_log(&format!("usb link: {l:?}"));
+                    if matches!(s.view, View::Dashboard) && !s.light.away() {
+                        let req = Req {
+                            draws: vec![Draw::Whole {
+                                wave: Wave::Nav,
+                                turned: false,
+                                prefetch_index: false,
+                            }],
+                            ..Req::default()
+                        };
+                        apply(&mut s, &mut disp, &net, req);
+                    }
+                }
+            }
         }
         let gesture = gesture.or_else(|| rec.poll(ms(Instant::now())));
         let now = now_secs();
@@ -406,7 +425,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                             ),
                             In::Power => coalesce::Step::Barrier(Held::Power(at)),
                             In::Net(d) => coalesce::Step::Barrier(Held::Net(d)),
-                            In::UsbHost => coalesce::Step::Barrier(Held::UsbHost),
+                            In::UsbLink(o) => coalesce::Step::Barrier(Held::UsbLink(o)),
                         },
                     );
                     held = dr.barrier;
@@ -414,6 +433,11 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                 });
                 if s.orientation != orientation {
                     rec.set_orientation(s.orientation);
+                }
+                if std::mem::take(&mut s.usb_requested) {
+                    lifecycle::usb_log("usb button: hand-back and relaunch");
+                    usb::request_relaunch();
+                    return usb_hand_back(&mut s, &mut net);
                 }
                 let shown = apply(&mut s, &mut disp, &net, req);
                 logf!(

@@ -14,6 +14,7 @@ use crate::display::Display;
 use crate::event_loop::session;
 use crate::logf;
 use crate::sysops::{self, RealOps};
+use crate::usb;
 use crate::watchdog::{clean_marker_path, signal_pid, SIGTERM};
 
 pub const HEARTBEAT: &str = "/tmp/datapad.heartbeat";
@@ -105,6 +106,13 @@ fn install_signals() {
 
 /// Restore (once), then write the clean marker and stop the watchdog. Safe from the panic hook.
 pub fn finish() {
+    // Storage-silent restore: in button mode with a host online the restore CONTs a frozen volumd that
+    // exports the drive at once, so the marker goes first (button, exit gesture, signal, panic alike).
+    if usb::marker_before_restore(usb::mode(), usb::link()) {
+        if let Err(e) = mark_handback() {
+            usb_log(&format!("finish: marker FAILED: {e}"));
+        }
+    }
     if TOOK_OVER.get().is_some() {
         sysops::restore(&mut RealOps, &RESTORED);
     }
@@ -155,6 +163,35 @@ fn spawn_watchdog() -> Result<(), String> {
     Ok(())
 }
 
+/// The USB button's waiter, spawned after the restore: detached (own session, cwd `/`, null stdio);
+/// `run()` exits right after, so no reaper.
+fn spawn_relaunch_waiter() -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| format!("relaunch: current_exe: {e}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("relaunch-wait")
+        .current_dir("/")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: as in `spawn_watchdog`: only the async-signal-safe setsid(2) runs in the child.
+    unsafe {
+        cmd.pre_exec(|| {
+            setsid();
+            Ok(())
+        });
+    }
+    #[allow(
+        clippy::zombie_processes,
+        reason = "run() exits right after; init reaps it"
+    )]
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("relaunch: spawn waiter: {e}"))?;
+    usb_log(&format!("relaunch: waiter pid {}", child.id()));
+    Ok(())
+}
+
 /// Logs what the device offers for local time, then applies the configured `TZ` override. Runs before
 /// any thread or child is spawned (the watchdog inherits the environment).
 fn apply_tz(tz: Option<&str>) {
@@ -191,6 +228,9 @@ pub fn run() -> i32 {
     if let Some(e) = err {
         logf!("config: {e}; running on defaults");
     }
+    usb::set_mode(cfg.usb);
+    usb::set_link(usb::start_link(usb::charger_present()));
+    logf!("usb: mode {:?}, link {:?}", usb::mode(), usb::link());
     apply_tz(cfg.tz.as_deref());
     let _ = std::fs::remove_file(clean_marker_path(HEARTBEAT));
     beat();
@@ -228,7 +268,7 @@ pub fn run() -> i32 {
         return 1;
     }
     let _ = TOOK_OVER.set(());
-    let light_ok = match sysops::takeover(&mut RealOps) {
+    let light_ok = match sysops::takeover(&mut RealOps, usb::mode()) {
         Ok(l) => l,
         Err(e) => {
             logf!("takeover failed: {e}; restoring");
@@ -269,6 +309,11 @@ pub fn run() -> i32 {
     );
     finish();
     logf!("datapad exiting ({code})");
+    if usb::relaunch_requested() {
+        if let Err(e) = spawn_relaunch_waiter() {
+            usb_log(&e);
+        }
+    }
     code
 }
 
@@ -287,6 +332,27 @@ mod tests {
         assert!(handed_back() && !writes_allowed());
         clear_stale_marker();
         assert!(!handed_back());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn button_path_marks_and_requests_relaunch_watchdog_marks_on_charger() {
+        use crate::config::UsbMode;
+        let d = std::env::temp_dir().join(format!("datapad-usbbtn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        test_marker(&d.join("m"));
+        // The event loop's button branch: gated, then relaunch flag + the hand-back marker.
+        assert!(usb::button_acts(UsbMode::Button, usb::Link::Button));
+        usb::request_relaunch();
+        mark_handback().unwrap();
+        assert!(usb::relaunch_requested() && handed_back());
+        // The watchdog marks when the charger file reads 1, not otherwise.
+        let c = d.join("present");
+        std::fs::write(&c, "1\n").unwrap();
+        assert!(usb::charger_present_at(&c));
+        std::fs::write(&c, "0\n").unwrap();
+        assert!(!usb::charger_present_at(&c));
         let _ = std::fs::remove_dir_all(&d);
     }
 

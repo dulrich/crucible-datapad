@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
+use crate::config::UsbMode;
 use crate::logf;
 
 pub const PILLOW: &str = "com.lab126.pillow";
@@ -117,11 +118,13 @@ pub fn apply_away_light(ops: &mut dyn SystemOps, ok: bool, away: bool, level: u8
     }
 }
 
-/// Takeover, pinned order: remove any stale light snapshot → pillow disable → STOP awesome → preventScreenSaver 1
-/// → light snapshot → save fb → grab touch. `volumd` is never stopped (USB drive mode needs it running).
+/// Takeover, pinned order: remove any stale light snapshot → pillow disable → STOP awesome → [STOP volumd]
+/// → preventScreenSaver 1 → light snapshot → save fb → grab touch. `volumd` is stopped only in
+/// [`UsbMode::Button`] (frozen, it cannot export the drive while a host is plugged; restore CONTs it);
+/// in [`UsbMode::Handback`] it stays live.
 /// Stops at the first failure and returns it (the caller then restores); a failed light snapshot is not a
 /// failure. `Ok(light_ok)`.
-pub fn takeover(ops: &mut dyn SystemOps) -> Result<bool, String> {
+pub fn takeover(ops: &mut dyn SystemOps, mode: UsbMode) -> Result<bool, String> {
     // E2: a snapshot left by an earlier session must never be restored by this one.
     step("remove stale light snapshot", ops.light_snapshot_remove());
     let r = ops.lipc_set(PILLOW, "disableEnablePillow", "disable");
@@ -130,6 +133,11 @@ pub fn takeover(ops: &mut dyn SystemOps) -> Result<bool, String> {
     let r = ops.killall("STOP", "awesome");
     step("STOP awesome", r.clone());
     r?;
+    if mode == UsbMode::Button {
+        let r = ops.killall("STOP", "volumd");
+        step("STOP volumd", r.clone());
+        r?;
+    }
     let r = ops.lipc_set(POWERD, "preventScreenSaver", "1");
     step("preventScreenSaver 1", r.clone());
     r?;
@@ -430,7 +438,7 @@ pub(crate) mod tests {
     #[test]
     fn takeover_order() {
         let mut f = Fake::lit("7");
-        assert_eq!(takeover(&mut f), Ok(true));
+        assert_eq!(takeover(&mut f, UsbMode::Handback), Ok(true));
         assert_eq!(
             f.calls,
             [
@@ -452,12 +460,40 @@ pub(crate) mod tests {
             fail: vec!["set com.lab126.powerd preventScreenSaver 1".into()],
             ..Fake::default()
         };
-        assert!(takeover(&mut f).is_err());
+        assert!(takeover(&mut f, UsbMode::Handback).is_err());
         assert_eq!(f.calls.len(), 4);
         assert!(
             !f.calls.iter().any(|c| c.contains("volumd")),
             "volumd never stopped"
         );
+    }
+
+    #[test]
+    fn button_mode_stops_volumd_after_awesome_and_restore_conts_it() {
+        let mut f = Fake::lit("7");
+        assert_eq!(takeover(&mut f, UsbMode::Button), Ok(true));
+        assert_eq!(
+            f.calls[2..4],
+            ["killall -STOP awesome", "killall -STOP volumd"]
+        );
+        assert_eq!(f.calls.len(), 9);
+        // A failure after the STOP: the caller restores, which CONTs volumd.
+        let mut f = Fake {
+            fail: vec!["fb save".into()],
+            ..Fake::lit("7")
+        };
+        assert!(takeover(&mut f, UsbMode::Button).is_err());
+        assert!(f.calls.contains(&"killall -STOP volumd".to_string()));
+        f.calls.clear();
+        restore(&mut f, &AtomicBool::new(false));
+        assert!(f.calls.contains(&"killall -CONT volumd".to_string()));
+        // STOP volumd failing fails the takeover like STOP awesome.
+        let mut f = Fake {
+            fail: vec!["killall -STOP volumd".into()],
+            ..Fake::default()
+        };
+        assert!(takeover(&mut f, UsbMode::Button).is_err());
+        assert_eq!(f.calls.len(), 4);
     }
 
     #[test]
@@ -487,7 +523,7 @@ pub(crate) mod tests {
             fail: vec!["set com.lab126.pillow disableEnablePillow disable".into()],
             ..Fake::lit("7")
         };
-        assert!(takeover(&mut f).is_err());
+        assert!(takeover(&mut f, UsbMode::Handback).is_err());
         assert_eq!(
             f.calls[0], "snapshot remove",
             "stale removal is the first action"
@@ -508,7 +544,11 @@ pub(crate) mod tests {
                 ..Fake::default()
             },
         ] {
-            assert_eq!(takeover(&mut f), Ok(false), "session continues");
+            assert_eq!(
+                takeover(&mut f, UsbMode::Handback),
+                Ok(false),
+                "session continues"
+            );
             assert!(!f.calls.iter().any(|c| c.starts_with("snapshot write")));
             assert_eq!(f.calls.last().map(String::as_str), Some("grab true"));
             f.calls.clear();
@@ -523,7 +563,7 @@ pub(crate) mod tests {
             fail: vec!["fb save".into()],
             ..Fake::lit("12")
         };
-        assert!(takeover(&mut f).is_err());
+        assert!(takeover(&mut f, UsbMode::Handback).is_err());
         f.calls.clear();
         restore(&mut f, &AtomicBool::new(false));
         assert_eq!(f.calls, restore_with_light(12));
@@ -532,7 +572,7 @@ pub(crate) mod tests {
     #[test]
     fn e2d_normal_restore_then_watchdog_restore_skips_light() {
         let mut f = Fake::lit("3");
-        assert_eq!(takeover(&mut f), Ok(true));
+        assert_eq!(takeover(&mut f, UsbMode::Handback), Ok(true));
         f.calls.clear();
         assert!(restore(&mut f, &AtomicBool::new(false)));
         assert_eq!(f.calls, restore_with_light(3));
@@ -594,7 +634,7 @@ pub(crate) mod tests {
     #[test]
     fn restore_after_away_undoes_dark_via_snapshot() {
         let mut f = Fake::lit("5");
-        assert_eq!(takeover(&mut f), Ok(true));
+        assert_eq!(takeover(&mut f, UsbMode::Handback), Ok(true));
         apply_away_light(&mut f, true, true, 0);
         f.calls.clear();
         assert!(restore(&mut f, &AtomicBool::new(false)));

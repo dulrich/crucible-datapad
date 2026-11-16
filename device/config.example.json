@@ -15,6 +15,7 @@
   "net_linger_secs": 20,
   "unsupported_glyphs": "strip",
   "away": { "mode": "none", "suspend": true },
+  "usb": { "mode": "button" },
   "waveforms": {
     "nav": "REAGL",
     "page_turn": "REAGL",

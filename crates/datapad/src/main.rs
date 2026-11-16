@@ -11,12 +11,14 @@ mod lifecycle;
 mod light;
 mod log;
 mod net;
+mod relaunch;
 mod sched;
 mod session;
 mod store;
 mod suspend;
 mod sysops;
 mod uevent;
+mod usb;
 mod view;
 mod watchdog;
 
@@ -33,12 +35,14 @@ fn version_line() -> String {
 
 const USAGE: &str = "usage: datapad run\n\
        datapad watchdog --pid <primary> --heartbeat <file>\n\
+       datapad relaunch-wait\n\
        datapad [--help | --build | --version]\n\
 \n\
 Kindle PW3 desk dashboard.\n\
 \n\
   run          freeze the stock UI, show the dashboard until the exit long-press, restore\n\
   watchdog     (internal) restore the stock UI if the primary hangs or dies\n\
+  relaunch-wait (internal) after the USB button: relaunch once the host ejects the drive\n\
   --help       print this usage and exit\n\
   --build      print the tool-scoped build id and exit\n\
   --version    print the name, semver and build id and exit\n\
@@ -52,6 +56,7 @@ enum Action {
     Version,
     Run,
     Watchdog { pid: i32, heartbeat: String },
+    RelaunchWait,
     Usage(String),
 }
 
@@ -69,6 +74,7 @@ fn decide(args: &[String]) -> Action {
     }
     match args.first().map(String::as_str) {
         Some("run") if args.len() == 1 => Action::Run,
+        Some("relaunch-wait") if args.len() == 1 => Action::RelaunchWait,
         Some("watchdog") => {
             let val = |f: &str| {
                 args.iter()
@@ -99,6 +105,7 @@ fn main() -> ExitCode {
         Action::Watchdog { pid, heartbeat } => {
             return ExitCode::from(watchdog::run(pid, &heartbeat) as u8)
         }
+        Action::RelaunchWait => return ExitCode::from(relaunch::run() as u8),
         Action::Usage(m) => {
             eprint!("datapad: {m}\n{USAGE}");
             return ExitCode::from(2);
@@ -131,6 +138,8 @@ mod tests {
         assert_eq!(decide(&v(&["--build"])), Action::Build);
         assert_eq!(decide(&v(&["--version"])), Action::Version);
         assert_eq!(decide(&v(&["run"])), Action::Run);
+        assert_eq!(decide(&v(&["relaunch-wait"])), Action::RelaunchWait);
+        assert_eq!(decide(&v(&["relaunch-wait", "--help"])), Action::Help);
         assert!(matches!(decide(&v(&[])), Action::Usage(_)));
         assert!(matches!(decide(&v(&["run", "x"])), Action::Usage(_)));
         assert_eq!(

@@ -138,6 +138,39 @@ impl Default for RawAway {
     }
 }
 
+/// How a USB host connection is handled (`usb.mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbMode {
+    /// volumd frozen for the session; an online host shows the dashboard USB button (default).
+    Button,
+    /// volumd live; an online host hands storage back at once (0.5.x).
+    Handback,
+}
+
+impl UsbMode {
+    pub fn parse(s: &str) -> Option<UsbMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "button" => Some(UsbMode::Button),
+            "handback" => Some(UsbMode::Handback),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawUsb {
+    mode: String,
+}
+
+impl Default for RawUsb {
+    fn default() -> Self {
+        RawUsb {
+            mode: "button".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Reading {
@@ -174,6 +207,8 @@ pub struct Config {
     pub net_linger_secs: u64,
     /// The away screen content (`mode` none keeps the plain frame and fetches nothing).
     pub away: Away,
+    /// The `usb` block: `{ "mode": "button" }` (default) or `"handback"` (the 0.5.x behaviour).
+    pub usb: UsbMode,
     /// Fallback messages from resolving the values (unknown waveform / mode / glyph policy), in order.
     pub warnings: Vec<String>,
 }
@@ -221,6 +256,7 @@ struct RawConfig {
     prefetch_top: usize,
     net_linger_secs: u64,
     away: RawAway,
+    usb: RawUsb,
 }
 
 impl Default for RawConfig {
@@ -240,6 +276,7 @@ impl Default for RawConfig {
             prefetch_top: 10,
             net_linger_secs: 20,
             away: RawAway::default(),
+            usb: RawUsb::default(),
         }
     }
 }
@@ -334,6 +371,13 @@ impl RawConfig {
                 }
             },
         };
+        let usb = UsbMode::parse(&self.usb.mode).unwrap_or_else(|| {
+            warnings.push(format!(
+                "usb.mode: unknown {:?}, using button",
+                self.usb.mode
+            ));
+            UsbMode::Button
+        });
         Config {
             weather_url: self.weather_url,
             rate_limits_url: self.rate_limits_url,
@@ -349,6 +393,7 @@ impl RawConfig {
             prefetch_top: self.prefetch_top.min(50),
             net_linger_secs: self.net_linger_secs.min(120),
             away,
+            usb,
             warnings,
         }
     }
@@ -696,6 +741,24 @@ mod tests {
         assert_eq!(sus(r#"{"away":{"mode":"none"}}"#), (true, 0));
         assert_eq!(sus(r#"{"away":{"suspend":false}}"#), (false, 0));
         assert_eq!(sus(r#"{"away":{"suspend":"no"}}"#), (true, 1));
+    }
+
+    #[test]
+    fn usb_mode_default_handback_and_unknown() {
+        let m = |j: &str| {
+            let c = Config::parse(j).0;
+            (c.usb, c.warnings)
+        };
+        assert_eq!(Config::default().usb, UsbMode::Button);
+        assert_eq!(m("{}"), (UsbMode::Button, vec![]));
+        assert_eq!(
+            m(r#"{"usb":{"mode":"handback"}}"#),
+            (UsbMode::Handback, vec![])
+        );
+        assert_eq!(m(r#"{"usb":{"mode":"Button"}}"#).0, UsbMode::Button);
+        let (u, w) = m(r#"{"usb":{"mode":"eject"}}"#);
+        assert_eq!(u, UsbMode::Button);
+        assert!(w.len() == 1 && w[0].contains("usb.mode"));
     }
 
     #[test]

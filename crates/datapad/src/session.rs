@@ -94,6 +94,8 @@ pub struct Session {
     pub busy: bool,
     /// An uncached open waiting on its `Fetch` (index row drawn busy).
     pub pending: Option<String>,
+    /// The USB button was tapped (button mode, host online): the event loop hands back and relaunches.
+    pub usb_requested: bool,
     pub sched: Scheduler,
     /// Every redraw's waveform and mode (nav, page-turn and minute cadences).
     pub policy: RedrawPolicy,
@@ -142,6 +144,7 @@ impl Session {
             outbox,
             busy: false,
             pending: None,
+            usb_requested: false,
             highlighted: None,
             turn_quiet: None,
             power_quiet: None,
@@ -200,7 +203,7 @@ impl Session {
             light: self.light.selected(),
             away_mode: self.effective_mode().index(),
             busy: self.busy,
-            usb: ui::UsbControl::Hidden,
+            usb: crate::usb::link().control(self.cfg.usb),
         }
     }
 
@@ -521,6 +524,17 @@ impl Session {
                     draw = Some(Wave::Nav);
                 } else {
                     logf!("item {id}: not cached and reading not configured");
+                }
+            }
+            Some(Target::Usb) => {
+                if crate::usb::button_acts(self.cfg.usb, crate::usb::link()) {
+                    self.usb_requested = true;
+                } else {
+                    logf!(
+                        "usb button: ignored (mode {:?}, link {:?})",
+                        self.cfg.usb,
+                        crate::usb::link()
+                    );
                 }
             }
             Some(t) => {

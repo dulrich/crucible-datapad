@@ -1,5 +1,6 @@
-//! Kernel uevent listener: a USB host connection (the `fsl-usb2-udc` platform device going `online`)
-//! becomes `In::UsbHost`, so the session hands storage back to the host. A wall charger produces no
+//! Kernel uevent listener: a USB host connection (the `fsl-usb2-udc` platform device going `online`, and
+//! back `offline`) becomes `In::UsbLink(online)`: in handback mode `online` hands storage back, in
+//! button mode the edge updates the dashboard USB control. A wall charger produces no
 //! UDC `online` (measured, `references/device-logs/2026-11-15/usb-live*.log`), so it changes nothing.
 //! The socket code is a std-only copy of `crates/probe/src/usb.rs` (datapad does not depend on probe),
 //! blocking because it runs on its own thread.
@@ -65,23 +66,28 @@ fn uevent_socket() -> Result<File, String> {
     Ok(File::from(owned))
 }
 
-/// True for exactly the host-connection uevent: `online@/devices/platform/fsl-usb2-udc` (the
-/// datagram header is `action@devpath`; `offline`, other devpaths and garbage never match).
-pub fn is_usb_host_online(buf: &[u8]) -> bool {
-    let Some(header) = buf.split(|&b| b == 0).next() else {
-        return false;
-    };
-    let Ok(header) = std::str::from_utf8(header) else {
-        return false;
-    };
-    header
-        .split_once('@')
-        .is_some_and(|(action, devpath)| action == "online" && devpath == UDC_DEVPATH)
+/// The UDC link edge in a uevent datagram: `Some(true)` for `online@/devices/platform/fsl-usb2-udc`,
+/// `Some(false)` for `offline@` the same devpath (the header is `action@devpath`); other actions,
+/// devpaths and garbage are `None`.
+pub fn udc_edge(buf: &[u8]) -> Option<bool> {
+    let header = buf.split(|&b| b == 0).next()?;
+    let header = std::str::from_utf8(header).ok()?;
+    match header.split_once('@')? {
+        ("online", d) if d == UDC_DEVPATH => Some(true),
+        ("offline", d) if d == UDC_DEVPATH => Some(false),
+        _ => None,
+    }
 }
 
-/// Bind the socket and call `on_host` for every host-connection event until it returns `false` or the
+/// True for exactly the host-connection uevent (`online`).
+#[cfg(test)]
+pub fn is_usb_host_online(buf: &[u8]) -> bool {
+    udc_edge(buf) == Some(true)
+}
+
+/// Bind the socket and call `on_edge(online)` for every UDC `online`/`offline` event until it returns `false` or the
 /// socket fails. A bind failure is logged once and the thread ends (no USB hand-back this session).
-pub fn spawn(on_host: impl Fn() -> bool + Send + 'static) {
+pub fn spawn(on_edge: impl Fn(bool) -> bool + Send + 'static) {
     let mut sock = match uevent_socket() {
         Ok(s) => s,
         Err(e) => {
@@ -89,14 +95,16 @@ pub fn spawn(on_host: impl Fn() -> bool + Send + 'static) {
             return;
         }
     };
-    crate::logf!("uevent: listening for {UDC_DEVPATH} online");
+    crate::logf!("uevent: listening for {UDC_DEVPATH} online/offline");
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
             match sock.read(&mut buf) {
                 Ok(n) => {
-                    if is_usb_host_online(&buf[..n]) && !on_host() {
-                        return;
+                    if let Some(online) = udc_edge(&buf[..n]) {
+                        if !on_edge(online) {
+                            return;
+                        }
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -111,13 +119,18 @@ pub fn spawn(on_host: impl Fn() -> bool + Send + 'static) {
 
 #[cfg(test)]
 mod tests {
-    use super::is_usb_host_online;
+    use super::{is_usb_host_online, udc_edge};
 
     const ONLINE: &[u8] = b"online@/devices/platform/fsl-usb2-udc\0ACTION=online\0DEVPATH=/devices/platform/fsl-usb2-udc\0SUBSYSTEM=platform\0DRIVER=fsl-usb2-udc\0";
 
     #[test]
     fn udc_online_is_a_host() {
         assert!(is_usb_host_online(ONLINE));
+        assert_eq!(udc_edge(ONLINE), Some(true));
+        let offline = b"offline@/devices/platform/fsl-usb2-udc\0ACTION=offline\0";
+        assert_eq!(udc_edge(offline), Some(false));
+        assert_eq!(udc_edge(b"offline@/devices/platform/other\0"), None);
+        assert_eq!(udc_edge(b"bind@/devices/platform/fsl-usb2-udc\0"), None);
     }
 
     #[test]

@@ -93,6 +93,13 @@ pub fn run(pid: i32, heartbeat: &str) -> i32 {
             }
             Decision::Restore => logf!("watchdog: primary {pid} gone without clean marker"),
         }
+        // The restore CONTs volumd; with a cable in it may export the drive at once, so nothing under
+        // /mnt/us may be written after it. The watchdog knows neither mode nor link: the charger decides.
+        if crate::usb::charger_present() {
+            if let Err(e) = crate::lifecycle::mark_handback() {
+                crate::lifecycle::usb_log(&format!("watchdog: marker FAILED: {e}"));
+            }
+        }
         restore(&mut RealOps, &AtomicBool::new(false));
         logf!("watchdog: restored, exiting");
         return 0;
