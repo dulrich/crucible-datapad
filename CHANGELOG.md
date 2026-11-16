@@ -4,6 +4,13 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.5.0 — 2026-11-15
+
+- datapad: away now suspends the Kindle: about 5 s after the away screen is drawn, with no Wi-Fi window open and the radio off, the session suspends to RAM and the away frame stays on the e-ink; the power key wakes it straight back to the dashboard. A wake without a press suspends again after 3 s. Battery level and time asleep are logged (`suspend:` lines) so a night's drain can be read back. `away.suspend: false` in `config.json` turns it off.
+- datapad: plugging the Kindle into a computer hands it to the stock USB drive mode within seconds, with no replug: datapad stops writing to its storage immediately, then restores the stock UI and exits. Relaunch `datapad.sh` after ejecting. A wall charger changes nothing.
+- datapad: the storage service (`volumd`) is no longer frozen during a session.
+- datapad-feed: the annotator accepts requests addressed to whatever loopback address it is bound to (e.g. `127.0.0.2`), not only `127.0.0.1`.
+
 ## 0.4.1 — 2026-11-14
 
 - datapad: quotiness is per orientation, so an image can be good under a quote in portrait and poor in landscape (or the reverse).
