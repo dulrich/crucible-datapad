@@ -4,6 +4,10 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.5.1 — 2026-11-15
+
+- datapad: plugging into a computer while a feed refresh is still connecting to Wi-Fi no longer leaves Wi-Fi switched on: the connect wait stops at once and the radio goes back to how it was. When datapad has to force Wi-Fi off, it checks that it went off, retries once, and logs each reading to `/tmp/datapad-usb.log`. (0.5.0 could leave Wi-Fi on, and a Kindle left that way never suspended while away.)
+
 ## 0.5.0 — 2026-11-15
 
 - datapad: away now suspends the Kindle: about 5 s after the away screen is drawn, with no Wi-Fi window open and the radio off, the session suspends to RAM and the away frame stays on the e-ink; the power key wakes it straight back to the dashboard. A wake without a press suspends again after 3 s. Battery level and time asleep are logged (`suspend:` lines) so a night's drain can be read back. `away.suspend: false` in `config.json` turns it off.
