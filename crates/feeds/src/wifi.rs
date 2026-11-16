@@ -4,6 +4,7 @@
 use crate::ota::ota_check;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,8 @@ pub enum WifiError {
     UnexpectedPrior(String),
     /// Never reached CONNECTED within the timeout.
     ConnectTimeout,
+    /// The caller's cancel signal fired (before enabling, or during the connect wait).
+    Cancelled,
 }
 
 impl std::fmt::Display for WifiError {
@@ -73,6 +76,7 @@ impl std::fmt::Display for WifiError {
             WifiError::Lipc(s) => write!(f, "lipc: {s}"),
             WifiError::UnexpectedPrior(v) => write!(f, "unexpected wirelessEnable value {v:?}"),
             WifiError::ConnectTimeout => write!(f, "timed out waiting for CONNECTED"),
+            WifiError::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -80,16 +84,25 @@ impl std::fmt::Display for WifiError {
 impl std::error::Error for WifiError {}
 
 #[derive(Debug, Clone, Copy)]
-pub struct WifiOpts {
+pub struct WifiOpts<'a> {
     pub timeout: Duration,
     pub poll: Duration,
+    /// Checked before enabling the radio and around every connect poll; `None` = never cancelled.
+    pub cancel: Option<&'a AtomicBool>,
 }
 
-impl Default for WifiOpts {
+impl WifiOpts<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::SeqCst))
+    }
+}
+
+impl Default for WifiOpts<'_> {
     fn default() -> Self {
         WifiOpts {
             timeout: DEFAULT_TIMEOUT,
             poll: DEFAULT_POLL,
+            cancel: None,
         }
     }
 }
@@ -113,7 +126,7 @@ impl<L: Lipc> Drop for Restore<'_, L> {
 pub fn with_wifi<L: Lipc, T>(
     lipc: &L,
     ota_root: &Path,
-    opts: WifiOpts,
+    opts: WifiOpts<'_>,
     f: impl FnOnce() -> T,
 ) -> Result<T, WifiError> {
     ota_check(ota_root).map_err(WifiError::OtaNotBlocked)?;
@@ -123,6 +136,9 @@ pub fn with_wifi<L: Lipc, T>(
     let prior = prior.trim().to_string();
     if prior != "0" && prior != "1" {
         return Err(WifiError::UnexpectedPrior(prior));
+    }
+    if opts.cancelled() {
+        return Err(WifiError::Cancelled);
     }
     let _guard = if prior == "0" {
         // Arm the restore before enabling: a failed or partial set is still undone.
@@ -140,9 +156,12 @@ pub fn with_wifi<L: Lipc, T>(
     Ok(f())
 }
 
-fn wait_connected<L: Lipc>(lipc: &L, opts: WifiOpts) -> Result<(), WifiError> {
+fn wait_connected<L: Lipc>(lipc: &L, opts: WifiOpts<'_>) -> Result<(), WifiError> {
     let start = Instant::now();
     loop {
+        if opts.cancelled() {
+            return Err(WifiError::Cancelled);
+        }
         let st = lipc
             .get_prop(WIFID_PUBLISHER, CM_STATE)
             .map_err(WifiError::Lipc)?;
@@ -153,6 +172,9 @@ fn wait_connected<L: Lipc>(lipc: &L, opts: WifiOpts) -> Result<(), WifiError> {
             return Err(WifiError::ConnectTimeout);
         }
         sleep(opts.poll);
+        if opts.cancelled() {
+            return Err(WifiError::Cancelled);
+        }
     }
 }
 
@@ -202,9 +224,10 @@ mod tests {
         }
     }
 
-    const FAST: WifiOpts = WifiOpts {
+    const FAST: WifiOpts<'static> = WifiOpts {
         timeout: Duration::from_millis(30),
         poll: Duration::from_millis(2),
+        cancel: None,
     };
 
     fn ok_root(tag: &str) -> std::path::PathBuf {
@@ -285,5 +308,50 @@ mod tests {
         let r = with_wifi(&l, &ok_root("wifi-f"), FAST, || ());
         assert_eq!(r, Err(WifiError::UnexpectedPrior("maybe".into())));
         assert!(l.sets().is_empty());
+    }
+
+    #[test]
+    fn cancel_during_connect_wait_returns_promptly_and_restores_prior() {
+        let l = Fake::new("0", "CONNECTING");
+        let cancel = AtomicBool::new(false);
+        let opts = WifiOpts {
+            timeout: Duration::from_secs(30),
+            poll: Duration::from_millis(5),
+            cancel: Some(&cancel),
+        };
+        let t = Instant::now();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                sleep(Duration::from_millis(40));
+                cancel.store(true, Ordering::SeqCst);
+            });
+            with_wifi(&l, &ok_root("wifi-x"), opts, || panic!("must not run"))
+        });
+        assert_eq!(r, Err(WifiError::Cancelled));
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "well under the 30 s timeout"
+        );
+        assert_eq!(
+            l.sets(),
+            [
+                "set com.lab126.cmd wirelessEnable 1",
+                "set com.lab126.cmd wirelessEnable 0"
+            ]
+        );
+        assert_eq!(*l.enable.borrow(), "0");
+    }
+
+    #[test]
+    fn cancel_before_enabling_never_writes() {
+        let l = Fake::new("0", "CONNECTED");
+        let cancel = AtomicBool::new(true);
+        let opts = WifiOpts {
+            cancel: Some(&cancel),
+            ..FAST
+        };
+        let r = with_wifi(&l, &ok_root("wifi-y"), opts, || panic!("must not run"));
+        assert_eq!(r, Err(WifiError::Cancelled));
+        assert!(l.sets().is_empty(), "no set at all, in particular no 1");
     }
 }

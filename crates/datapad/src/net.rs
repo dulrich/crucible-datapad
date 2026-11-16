@@ -399,7 +399,9 @@ pub trait Net {
 
 /// One Wi-Fi window around `f`, restoring the prior state afterwards.
 pub trait Wifi {
-    fn window(&self, f: &mut dyn FnMut()) -> Result<(), String>;
+    /// `stop` is the worker's cancel flag: a connect wait in progress gives up (restoring the prior
+    /// radio state) when it is set.
+    fn window(&self, stop: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String>;
 }
 
 /// The device: `with_wifi` (OTA check, enable, wait for CONNECTED, restore on drop).
@@ -416,14 +418,18 @@ pub fn radio_on_by_window() -> bool {
 }
 
 impl Wifi for RealWifi {
-    fn window(&self, f: &mut dyn FnMut()) -> Result<(), String> {
+    fn window(&self, stop: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String> {
         // Record the prior before `with_wifi` can enable (a failed read counts as "off": a spurious
         // `wirelessEnable 0` write on the exit path is harmless, a radio left on is not).
         let was_off = RealLipc
             .get_prop("com.lab126.cmd", "wirelessEnable")
             .map_or(true, |v| v.trim() == "0");
         RADIO_ON_BY_WINDOW.store(was_off, Ordering::SeqCst);
-        let r = with_wifi(&RealLipc, Path::new("/"), WifiOpts::default(), f);
+        let opts = WifiOpts {
+            cancel: Some(stop),
+            ..WifiOpts::default()
+        };
+        let r = with_wifi(&RealLipc, Path::new("/"), opts, f);
         // `with_wifi` has restored the prior value on every path by now.
         RADIO_ON_BY_WINDOW.store(false, Ordering::SeqCst);
         r.map_err(|e| e.to_string())
@@ -453,12 +459,65 @@ pub fn bounded_exit(
         bound.as_millis()
     ));
     if radio_on() {
-        let r = ops.lipc_set("com.lab126.cmd", "wirelessEnable", "0");
-        log(&format!(
-            "radio left on by a window: wirelessEnable 0 -> {r:?}"
-        ));
+        force_radio_off(
+            &mut |v| match v {
+                Some(v) => ops
+                    .lipc_set("com.lab126.cmd", "wirelessEnable", v)
+                    .map(|()| String::new()),
+                None => ops.lipc_get("com.lab126.cmd", "wirelessEnable"),
+            },
+            READBACK_POLL,
+            READBACK_RETRY_AFTER,
+            READBACK_DEADLINE,
+            log,
+        );
     }
     false
+}
+
+/// Read-back cadence of the forced-off fallback: poll every 250 ms, re-issue the set once if the
+/// radio still reads on after 1 s, give up reporting after 2 s.
+const READBACK_POLL: Duration = Duration::from_millis(250);
+const READBACK_RETRY_AFTER: Duration = Duration::from_millis(1000);
+const READBACK_DEADLINE: Duration = Duration::from_millis(2000);
+
+/// Set `wirelessEnable 0`, then read it back until it trims to `0` (see the `READBACK_*` consts).
+/// Every reading, with elapsed ms, and the outcome go to `log`. Returns whether it read `0`.
+fn force_radio_off(
+    io: &mut dyn FnMut(Option<&str>) -> Result<String, String>,
+    poll: Duration,
+    retry_after: Duration,
+    deadline: Duration,
+    log: &dyn Fn(&str),
+) -> bool {
+    let t = Instant::now();
+    log(&format!(
+        "radio left on by a window: wirelessEnable 0 -> {:?}",
+        io(Some("0")).map(|_| ())
+    ));
+    let mut retried = false;
+    loop {
+        std::thread::sleep(poll);
+        let ms = t.elapsed().as_millis();
+        let r = io(None);
+        log(&format!("wirelessEnable read-back at {ms} ms: {r:?}"));
+        if r.as_ref().is_ok_and(|v| v.trim() == "0") {
+            log(&format!("radio confirmed off after {ms} ms"));
+            return true;
+        }
+        let el = t.elapsed();
+        if el >= deadline {
+            log(&format!("radio still on after {ms} ms: giving up"));
+            return false;
+        }
+        if !retried && el >= retry_after {
+            retried = true;
+            log(&format!(
+                "wirelessEnable re-issued at {ms} ms: 0 -> {:?}",
+                io(Some("0")).map(|_| ())
+            ));
+        }
+    }
 }
 
 /// Results for the main loop (sent as `In::Net`).
@@ -619,7 +678,7 @@ fn worker_loop<N: Net, W: Wifi>(
         }
         let t = Instant::now();
         let mut jobs = 0usize;
-        let r = wifi.window(&mut || {
+        let r = wifi.window(stop, &mut || {
             if lock(outbox).pending() {
                 flush(outbox, &mut |id, v| net.post_read(id, v), stop);
             }
@@ -918,7 +977,7 @@ mod tests {
     }
 
     impl Wifi for FakeWifi {
-        fn window(&self, f: &mut dyn FnMut()) -> Result<(), String> {
+        fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String> {
             self.opened.fetch_add(1, Ordering::SeqCst);
             struct Restore<'a>(&'a AtomicUsize);
             impl Drop for Restore<'_> {
@@ -1021,7 +1080,7 @@ mod tests {
         /// Holds the teardown (after the jobs, before `window` returns) until released.
         struct SlowTeardown(Mutex<mpsc::Receiver<()>>);
         impl Wifi for SlowTeardown {
-            fn window(&self, f: &mut dyn FnMut()) -> Result<(), String> {
+            fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String> {
                 f();
                 let _ = lock(&self.0).recv();
                 Ok(())
@@ -1068,7 +1127,7 @@ mod tests {
         /// A window stuck inside its jobs (e.g. a connect wait) until released.
         struct Stuck(Mutex<mpsc::Receiver<()>>);
         impl Wifi for Stuck {
-            fn window(&self, f: &mut dyn FnMut()) -> Result<(), String> {
+            fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String> {
                 f();
                 let _ = lock(&self.0).recv();
                 Ok(())
@@ -1092,7 +1151,10 @@ mod tests {
         }
         let lines = Mutex::new(Vec::new());
         let log = |m: &str| lock(&lines).push(m.to_string());
-        let mut ops = crate::sysops::tests::Fake::default();
+        let mut ops = crate::sysops::tests::Fake {
+            values: vec![("wirelessEnable", "0")],
+            ..Default::default()
+        };
         let t = Instant::now();
         let joined = bounded_exit(&mut h, Duration::from_millis(200), &|| true, &mut ops, &log);
         assert!(!joined);
@@ -1100,7 +1162,13 @@ mod tests {
             t.elapsed() < Duration::from_secs(3),
             "returned within the bound"
         );
-        assert_eq!(ops.calls, ["set com.lab126.cmd wirelessEnable 0"]);
+        assert_eq!(
+            ops.calls,
+            [
+                "set com.lab126.cmd wirelessEnable 0",
+                "get com.lab126.cmd wirelessEnable"
+            ]
+        );
         assert!(lock(&lines).iter().any(|l| l.contains("giving up")));
         // A window that did not enable the radio is left alone.
         let mut ops2 = crate::sysops::tests::Fake::default();
@@ -1127,7 +1195,7 @@ mod tests {
     fn refused_window_fails_queued_jobs() {
         struct NoWifi;
         impl Wifi for NoWifi {
-            fn window(&self, _: &mut dyn FnMut()) -> Result<(), String> {
+            fn window(&self, _: &AtomicBool, _: &mut dyn FnMut()) -> Result<(), String> {
                 Err("OTA not blocked".into())
             }
         }
@@ -1152,5 +1220,87 @@ mod tests {
         assert!(h.enqueue(Job::Refresh), "a failed refresh is not 'running'");
         drop(h);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stop_cancels_a_stuck_connect_wait_within_the_bound() {
+        /// A window whose connect wait only ends when the stop flag fires, as `with_wifi` does.
+        struct Connecting(Arc<AtomicBool>);
+        impl Wifi for Connecting {
+            fn window(&self, stop: &AtomicBool, _: &mut dyn FnMut()) -> Result<(), String> {
+                self.0.store(true, Ordering::SeqCst);
+                while !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err("cancelled".into())
+            }
+        }
+        let d = tmp("cancelwait");
+        let outbox = Arc::new(Mutex::new(Outbox::empty(&d.join("o.json"))));
+        let entered = Arc::new(AtomicBool::new(false));
+        let mut h = NetHandle::spawn(
+            FakeNet::default(),
+            Connecting(Arc::clone(&entered)),
+            outbox,
+            Duration::ZERO,
+            |_| {},
+        );
+        h.enqueue(Job::Refresh);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut ops = crate::sysops::tests::Fake::default();
+        let t = Instant::now();
+        let joined = bounded_exit(&mut h, Duration::from_secs(3), &|| true, &mut ops, &|_| {});
+        assert!(joined, "the cancelled wait lets the worker join");
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(ops.calls.is_empty(), "no forced-off needed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn run_force(reads: &[&str]) -> (bool, Vec<String>, usize) {
+        let lines = Mutex::new(Vec::new());
+        let log = |m: &str| lock(&lines).push(m.to_string());
+        let mut sets = 0usize;
+        let mut it = reads.iter().map(|s| s.to_string()).collect::<VecDeque<_>>();
+        let last = reads.last().map(|s| s.to_string()).unwrap_or_default();
+        let ok = force_radio_off(
+            &mut |v| {
+                if v.is_some() {
+                    sets += 1;
+                    Ok(String::new())
+                } else {
+                    Ok(it.pop_front().unwrap_or_else(|| last.clone()))
+                }
+            },
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+            &log,
+        );
+        let l = lock(&lines).clone();
+        (ok, l, sets)
+    }
+
+    #[test]
+    fn readback_logs_readings_and_needs_no_retry_when_it_reads_off() {
+        let (ok, lines, sets) = run_force(&["1\n", "0\n"]);
+        assert!(ok);
+        assert_eq!(sets, 1, "no retry");
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("read-back at")).count(),
+            2
+        );
+        assert!(lines.last().unwrap().contains("confirmed off"));
+    }
+
+    #[test]
+    fn readback_reissues_once_and_reports_still_on() {
+        let (ok, lines, sets) = run_force(&["1"]);
+        assert!(!ok);
+        assert_eq!(sets, 2, "one re-issue");
+        assert!(lines.iter().any(|l| l.contains("re-issued")));
+        assert!(lines.last().unwrap().contains("still on"));
     }
 }
