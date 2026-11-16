@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "datapad"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "evdev",
  "feeds",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "datapad-feed"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "feeds",
  "image",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "datapad-probe"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "evdev",
  "feeds",
@@ -108,7 +108,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "evdev"
-version = "0.5.2"
+version = "0.6.0"
 
 [[package]]
 name = "fdeflate"
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "feeds"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "screen"
-version = "0.5.2"
+version = "0.6.0"
 
 [[package]]
 name = "serde"
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "ui"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "feeds",
  "fontdue",
