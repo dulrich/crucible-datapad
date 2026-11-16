@@ -4,6 +4,11 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.5.2 — 2026-11-15
+
+- datapad: a quote annotated near the bottom of a wallpaper is now drawn inside its region; the "Left at" chip moves to the top edge for it (the side that costs the region less height). Before, such a quote was lifted up to 180 px out of its region, and a region near the top was pushed down about 18 px. The fit check uses the same area, so a quote that does not fit the region is skipped rather than drawn outside it; a short region may now fit fewer quotes (a landscape band in the bottom quarter fits only a quote without a source line).
+- datapad-feed: the annotator shades the two bands the chip can take and marks, per region, which edge its chip goes to.
+
 ## 0.5.1 — 2026-11-15
 
 - datapad: plugging into a computer while a feed refresh is still connecting to Wi-Fi no longer leaves Wi-Fi switched on: the connect wait stops at once and the radio goes back to how it was. When datapad has to force Wi-Fi off, it checks that it went off, retries once, and logs each reading to `/tmp/datapad-usb.log`. (0.5.0 could leave Wi-Fi on, and a Kindle left that way never suspended while away.)
