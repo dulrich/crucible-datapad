@@ -199,7 +199,8 @@ fn spawn_detached(args: &[&str]) -> Result<u32, String> {
 }
 
 /// The session has returned (its net worker joined): restore via `finish`, then, for a Bookshelf
-/// open request, start the reader and spawn `book-wait`. The open is attempted even if the restore
+/// open request, spawn `book-wait` (it starts the reader once Home settles; a failed spawn starts
+/// it directly). The open is attempted even if the restore
 /// logged failures: the stock UI is what the user needs.
 pub fn close_out(
     book: Option<String>,
@@ -392,12 +393,8 @@ mod tests {
             },
             &|_| {},
         );
-        // The appmgrd start sits between the restore and the spawn.
-        let calls = fake.calls.clone();
-        assert_eq!(
-            calls,
-            ["set com.lab126.appmgrd start app://com.lab126.booklet.reader/mnt/us/documents/A%20b.kfx"]
-        );
+        // The spawned waiter issues the appmgrd start (after Home settles), not close_out.
+        assert!(fake.calls.is_empty(), "{:?}", fake.calls);
         assert_eq!(
             *ops_log.borrow(),
             [
@@ -464,7 +461,7 @@ mod tests {
         );
         assert_eq!(
             *seq.borrow(),
-            ["restore", "com.lab126.appmgrd start", "spawn"]
+            ["restore", "spawn", "com.lab126.appmgrd start"]
         );
         // No request: only the restore.
         let mut f = Fake::default();
