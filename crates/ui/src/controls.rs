@@ -189,19 +189,91 @@ pub(crate) fn settings_button(
     x: i32,
     y: i32,
 ) -> Vec<(Rect, Target)> {
-    let r = Rect::new(x, y, SETTINGS_W as u32, STRIP_H as u32);
+    settings_button_sized(s, fonts, x, y, SETTINGS_W, STRIP_H)
+}
+
+/// The Settings button at any size (the reader bar's is shorter); the gear and label follow the
+/// vertical centre.
+pub(crate) fn settings_button_sized(
+    s: &mut Surface,
+    fonts: &Fonts,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> Vec<(Rect, Target)> {
+    let r = Rect::new(x, y, w as u32, h as u32);
     frame_rect(s, r, 3, 0);
-    gear(s, x + 42, y + STRIP_H / 2, 15);
+    gear(s, x + 42, y + h / 2, 15);
+    fonts.draw(s, Weight::Bold, "Settings", 26.0, x + 78, y + h / 2 + 9, 0);
+    vec![(r, Target::Settings)]
+}
+
+/// Outlined text button; `target` is `None` for a disabled one, drawn grey with no target.
+pub(crate) fn outline_button(
+    s: &mut Surface,
+    fonts: &Fonts,
+    r: Rect,
+    label: &str,
+    px: f32,
+    target: Option<Target>,
+) -> Vec<(Rect, Target)> {
+    let g = if target.is_some() { 0 } else { 0xB0 };
+    frame_rect(s, r, 3, g);
+    let tw = fonts.measure(Weight::Bold, label, px);
     fonts.draw(
         s,
         Weight::Bold,
-        "Settings",
-        26.0,
-        x + 78,
-        y + STRIP_H / 2 + 9,
-        0,
+        label,
+        px,
+        r.x + (r.w as i32 - tw) / 2,
+        r.y + r.h as i32 / 2 + (px * 0.36) as i32,
+        g,
     );
-    vec![(r, Target::Settings)]
+    target.map(|t| (r, t)).into_iter().collect()
+}
+
+/// A segmented control filling `r`: one segment per label (`px[i]` its label size), the selected
+/// one inverted; a `sel` out of range selects none. `target(i)` is each segment's target.
+pub(crate) fn seg_control(
+    s: &mut Surface,
+    fonts: &Fonts,
+    r: Rect,
+    labels: &[&str],
+    px: &[f32],
+    sel: usize,
+    target: impl Fn(u8) -> Target,
+) -> Vec<(Rect, Target)> {
+    let n = labels.len() as i32;
+    let mut targets = Vec::new();
+    for (i, l) in labels.iter().enumerate() {
+        let sx = r.x + r.w as i32 * i as i32 / n;
+        let ex = r.x + r.w as i32 * (i as i32 + 1) / n;
+        let on = i == sel;
+        if on {
+            s.fill_rect(Rect::new(sx, r.y, (ex - sx) as u32, r.h), 0);
+        } else if i > 0 && i - 1 != sel {
+            s.fill_rect(Rect::new(sx - 1, r.y, 2, r.h), 0);
+        }
+        let (g, w) = if on {
+            (255, Weight::Bold)
+        } else {
+            (0, Weight::Medium)
+        };
+        let tw = fonts.measure(w, l, px[i]);
+        fonts.draw(
+            s,
+            w,
+            l,
+            px[i],
+            sx + (ex - sx - tw) / 2,
+            r.y + r.h as i32 / 2 + (px[i] * 0.36) as i32,
+            g,
+        );
+        targets.push((Rect::new(sx, r.y, (ex - sx) as u32, r.h), target(i as u8)));
+    }
+    frame_rect(s, r, 3, 0);
+    targets
 }
 
 /// Number of away-mode segments: none, gallery, quote, gallery+quote, mixed.

@@ -1,7 +1,11 @@
 //! Reading index (paginated list of items) and the item reader (paginated block model).
 
+use crate::controls::{outline_button, settings_button_sized};
 use crate::text::{Fonts, Weight};
-use crate::{frame_rect, size, Feed, Frame, Orientation, Target};
+use crate::{
+    frame_rect, queue_entries, size, BookEntry, Feed, Frame, Orientation, QueueId, Target,
+    READER_SIZES,
+};
 use feeds::models::{Block, BlockKind, ReadingEntry, ReadingIndex, ReadingItem};
 use screen::{Rect, Surface};
 use std::collections::HashSet;
@@ -103,8 +107,35 @@ fn draw_mark(f: &Fonts, s: &mut Surface, r: Rect, marked: bool) {
     f.draw(s, Weight::Bold, label, 30.0, x0 + icon_w, cy + 11, fg);
 }
 
+/// Which footer the chrome draws.
+enum Footer<'a> {
+    /// The index footer: "n / N" and page arrows.
+    Pager,
+    /// The item control bar (inside the same `BODY_FOOT` band).
+    Bar(&'a ItemNav),
+}
+
+/// Item navigation state for the reader control bar: which neighbours exist, and where the open
+/// item sits in its queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ItemNav {
+    /// A previous item exists (`Prev item` is enabled).
+    pub prev: bool,
+    /// A next item exists (`Next item` is enabled).
+    pub next: bool,
+    /// (1-based index, total), shown as "item 3 of 98" beside the title.
+    pub position: Option<(usize, usize)>,
+}
+
+/// Bar geometry: buttons are 76 px tall, 16 px below the band's top edge.
+const BAR_BTN_H: i32 = 76;
+const BAR_NAV_W: i32 = 230;
+const BAR_SETTINGS_W: i32 = 200;
+
 /// Back button, optional header text, optional mark-read button (`mark` = its marked state),
-/// "n / N" footer, page arrows, and the page-zone targets.
+/// the footer, and the page-zone targets. Footer-bar targets come before the page zones (first
+/// match wins).
+#[allow(clippy::too_many_arguments)]
 fn chrome(
     g: Geo,
     f: &Fonts,
@@ -113,6 +144,7 @@ fn chrome(
     page: usize,
     count: usize,
     mark: Option<bool>,
+    footer: Footer,
 ) -> Vec<(Rect, Target)> {
     let back = Rect::new(M, 40, 200, 80);
     frame_rect(s, back, 3, 0);
@@ -122,23 +154,77 @@ fn chrome(
         None => 600,
     };
     let t = f.ellipsize(Weight::Medium, header, 26.0, hdr_w);
-    f.draw(s, Weight::Medium, &t, 26.0, M + 230, 90, 0x50);
-    let label = format!("{} / {}", page + 1, count);
-    let w = f.measure(Weight::Medium, &label, 30.0);
-    f.draw(
-        s,
-        Weight::Medium,
-        &label,
-        30.0,
-        (g.w - w) / 2,
-        g.h - 38,
-        0x20,
-    );
-    if page > 0 {
-        f.draw(s, Weight::Bold, "‹", 64.0, M, g.h - 32, 0x40);
+    let position = match footer {
+        Footer::Bar(nav) => nav.position,
+        Footer::Pager => None,
+    };
+    if let Some((n, total)) = position {
+        f.draw(s, Weight::Medium, &t, 26.0, M + 230, 76, 0x50);
+        let pos = format!("item {n} of {total}");
+        f.draw(s, Weight::Regular, &pos, 22.0, M + 230, 108, 0x70);
+    } else {
+        f.draw(s, Weight::Medium, &t, 26.0, M + 230, 90, 0x50);
     }
-    if page + 1 < count {
-        f.draw_right(s, Weight::Bold, "›", 64.0, g.w - M, g.h - 32, 0x40);
+    let label = format!("{} / {}", page + 1, count);
+    let mut bar_targets = Vec::new();
+    match footer {
+        Footer::Pager => {
+            let w = f.measure(Weight::Medium, &label, 30.0);
+            f.draw(
+                s,
+                Weight::Medium,
+                &label,
+                30.0,
+                (g.w - w) / 2,
+                g.h - 38,
+                0x20,
+            );
+            if page > 0 {
+                f.draw(s, Weight::Bold, "‹", 64.0, M, g.h - 32, 0x40);
+            }
+            if page + 1 < count {
+                f.draw_right(s, Weight::Bold, "›", 64.0, g.w - M, g.h - 32, 0x40);
+            }
+        }
+        Footer::Bar(nav) => {
+            let by = g.h - BODY_FOOT;
+            s.fill_rect(Rect::new(M, by, (g.w - 2 * M) as u32, 2), 0xB0);
+            let y = by + 16;
+            bar_targets.extend(outline_button(
+                s,
+                f,
+                Rect::new(M, y, BAR_NAV_W as u32, BAR_BTN_H as u32),
+                "‹ Prev item",
+                26.0,
+                nav.prev.then_some(Target::PrevItem),
+            ));
+            bar_targets.extend(settings_button_sized(
+                s,
+                f,
+                M + BAR_NAV_W + 20,
+                y,
+                BAR_SETTINGS_W,
+                BAR_BTN_H,
+            ));
+            let w = f.measure(Weight::Medium, &label, 30.0);
+            f.draw(
+                s,
+                Weight::Medium,
+                &label,
+                30.0,
+                g.w / 2 + 60 - w / 2,
+                y + BAR_BTN_H / 2 + 10,
+                0,
+            );
+            bar_targets.extend(outline_button(
+                s,
+                f,
+                Rect::new(g.w - M - BAR_NAV_W, y, BAR_NAV_W as u32, BAR_BTN_H as u32),
+                "Next item ›",
+                26.0,
+                nav.next.then_some(Target::NextItem),
+            ));
+        }
     }
     let third = (g.w / 3) as u32;
     let body_h = (g.h - BODY_TOP) as u32;
@@ -148,6 +234,7 @@ fn chrome(
         draw_mark(f, s, r, m);
         t.push((r, Target::MarkRead));
     }
+    t.append(&mut bar_targets);
     t.push((Rect::new(0, BODY_TOP, third, body_h), Target::PrevPage));
     t.push((
         Rect::new(g.w - third as i32, BODY_TOP, third, body_h),
@@ -156,28 +243,38 @@ fn chrome(
     t
 }
 
-/// The reading index: one paginated list of items (title, publication, minutes).
-/// Items whose id is in `read` (locally marked read) are omitted from the list and the page count.
-/// The row of `pending` (an open waiting on a fetch) is drawn busy: filled black with inverted text
-/// and a `loading…` marker on its meta line.
-pub fn reading_index(
+/// One index row: a wrapped bold title, a meta line and the target a tap opens.
+struct IdxRow {
+    title: String,
+    meta: String,
+    target: Target,
+    /// Drawn busy (filled black, `loading…`).
+    busy: bool,
+}
+
+/// What an empty page says.
+enum Blank<'a> {
+    /// The feed itself is unavailable, with its reason.
+    Unavailable(Option<&'a str>),
+    /// Empty list, left-aligned note.
+    Left(&'a str),
+    /// Empty list, centred note.
+    Centre(&'a str),
+}
+
+/// The paginated index frame shared by the reading queues and the Bookshelf.
+fn index_frame(
     fonts: &Fonts,
-    feed: &Feed<ReadingIndex>,
-    page: usize,
     orientation: Orientation,
-    read: &HashSet<String>,
-    pending: Option<&str>,
+    header: &str,
+    rows_in: &[IdxRow],
+    page: usize,
+    blank: Blank,
 ) -> Frame {
     let g = Geo::new(orientation);
     let mut s = g.surface();
-    let entries: Vec<&ReadingEntry> = feed
-        .value()
-        .map_or(&[][..], |i| &i.items[..])
-        .iter()
-        .filter(|e| !read.contains(&e.id))
-        .collect();
     // Titles wrap once: their line count (1 or 2 shown) sets each row's height and the paging.
-    let titles: Vec<Vec<String>> = entries
+    let titles: Vec<Vec<String>> = rows_in
         .iter()
         .map(|e| fonts.wrap(Weight::Bold, &e.title, 34.0, TITLE_W))
         .collect();
@@ -188,28 +285,34 @@ pub fn reading_index(
     let starts = row_pages(g, &heights);
     let count = starts.len();
     let page = page.min(count - 1);
-    let end = starts.get(page + 1).copied().unwrap_or(entries.len());
-    let header = feed.note().map_or("Reading queue".to_string(), |n| {
-        format!("Reading queue · {n}")
-    });
-    let mut targets = chrome(g, fonts, &mut s, &header, page, count, None);
+    let end = starts.get(page + 1).copied().unwrap_or(rows_in.len());
+    let mut targets = chrome(g, fonts, &mut s, header, page, count, None, Footer::Pager);
     // Row targets are checked before the page zones (first match wins).
     let mut rows = Vec::new();
-    if feed.value().is_none() {
-        let t = "unavailable";
-        let w = fonts.measure(Weight::Bold, t, 44.0);
-        fonts.draw(&mut s, Weight::Bold, t, 44.0, (g.w - w) / 2, 600, 0x50);
-        if let Feed::Missing(Some(reason)) = feed {
-            let r = fonts.ellipsize(Weight::Regular, reason, 26.0, MEASURE);
-            fonts.draw(&mut s, Weight::Regular, &r, 26.0, g.tx, 660, 0x70);
+    match blank {
+        Blank::Unavailable(reason) => {
+            let t = "unavailable";
+            let w = fonts.measure(Weight::Bold, t, 44.0);
+            fonts.draw(&mut s, Weight::Bold, t, 44.0, (g.w - w) / 2, 600, 0x50);
+            if let Some(reason) = reason {
+                let r = fonts.ellipsize(Weight::Regular, reason, 26.0, MEASURE);
+                fonts.draw(&mut s, Weight::Regular, &r, 26.0, g.tx, 660, 0x70);
+            }
         }
-    } else if entries.is_empty() {
-        fonts.draw(&mut s, Weight::Medium, "queue empty", 36.0, g.tx, 600, 0x50);
+        Blank::Left(t) if rows_in.is_empty() => {
+            fonts.draw(&mut s, Weight::Medium, t, 36.0, g.tx, 600, 0x50);
+        }
+        Blank::Centre(t) if rows_in.is_empty() => {
+            let t = fonts.ellipsize(Weight::Medium, t, 36.0, MEASURE);
+            let w = fonts.measure(Weight::Medium, &t, 36.0);
+            fonts.draw(&mut s, Weight::Medium, &t, 36.0, (g.w - w) / 2, 600, 0x50);
+        }
+        _ => {}
     }
     let mut y = BODY_TOP;
     for k in starts[page]..end {
-        let (e, lines, row_h) = (entries[k], &titles[k], heights[k]);
-        let busy = pending == Some(e.id.as_str());
+        let (e, lines, row_h) = (&rows_in[k], &titles[k], heights[k]);
+        let busy = e.busy;
         // A busy row is filled black and its text inset 16 px, so it stays inside the measure.
         let (inset, ink, sub) = if busy { (16, 255, 0xD0) } else { (0, 0, 0x50) };
         if busy {
@@ -234,10 +337,9 @@ pub fn reading_index(
                 ink,
             );
         }
-        let meta = index_meta(e.publication.as_deref(), e.minutes, e.date.as_deref());
         let meta_y = y + 46 + 42 * (lines.len().clamp(1, 2) as i32 - 1) + 40;
         let meta_w = if busy { tw - 190 } else { tw };
-        let meta = fonts.ellipsize(Weight::Regular, &meta, 26.0, meta_w);
+        let meta = fonts.ellipsize(Weight::Regular, &e.meta, 26.0, meta_w);
         fonts.draw(&mut s, Weight::Regular, &meta, 26.0, tx, meta_y, sub);
         if busy {
             fonts.draw_right(
@@ -256,7 +358,7 @@ pub fn reading_index(
         } else {
             Rect::new(0, y, g.w as u32, row_h as u32)
         };
-        rows.push((row_rect, Target::ReadingRow(e.id.clone())));
+        rows.push((row_rect, e.target.clone()));
         y += row_h;
     }
     rows.append(&mut targets);
@@ -267,6 +369,89 @@ pub fn reading_index(
         targets: rows,
         pages: count,
     }
+}
+
+/// The reading index: one paginated list of items (title, publication, minutes).
+/// `queue` `None` lists every entry under "Reading queue"; `Some(q)` lists that queue's entries
+/// ([`queue_entries`]) under "<Queue> · N" (the Bookshelf has no index entries, so it renders an
+/// empty list). Items whose id is in `read` (locally marked read) are omitted from the list, the
+/// count and the page count.
+/// The row of `pending` (an open waiting on a fetch) is drawn busy: filled black with inverted text
+/// and a `loading…` marker on its meta line.
+pub fn reading_index(
+    fonts: &Fonts,
+    feed: &Feed<ReadingIndex>,
+    queue: Option<QueueId>,
+    page: usize,
+    orientation: Orientation,
+    read: &HashSet<String>,
+    pending: Option<&str>,
+) -> Frame {
+    let all: Vec<&ReadingEntry> = match (feed.value(), queue) {
+        (None, _) | (Some(_), Some(QueueId::Bookshelf)) => Vec::new(),
+        (Some(i), None) => i.items.iter().collect(),
+        (Some(i), Some(q)) => queue_entries(i, q),
+    };
+    let rows: Vec<IdxRow> = all
+        .into_iter()
+        .filter(|e| !read.contains(&e.id))
+        .map(|e| IdxRow {
+            title: e.title.clone(),
+            meta: index_meta(e.publication.as_deref(), e.minutes, e.date.as_deref()),
+            target: Target::ReadingRow(e.id.clone()),
+            busy: pending == Some(e.id.as_str()),
+        })
+        .collect();
+    let name = match queue {
+        None => "Reading queue".to_string(),
+        Some(q) => format!("{} · {}", q.label(), rows.len()),
+    };
+    let header = feed
+        .note()
+        .map_or(name.clone(), |n| format!("{name} · {n}"));
+    let blank = match feed {
+        Feed::Missing(r) => Blank::Unavailable(r.as_deref()),
+        _ => Blank::Left("queue empty"),
+    };
+    index_frame(fonts, orientation, &header, &rows, page, blank)
+}
+
+/// The Bookshelf list: one paginated list of books (title, "author · NN%"), each row a
+/// `Target::Book(path)`. An empty list draws `note` (default "No books found") centred.
+pub fn bookshelf_index(
+    fonts: &Fonts,
+    books: &[BookEntry],
+    page: usize,
+    orientation: Orientation,
+    note: Option<&str>,
+) -> Frame {
+    let rows: Vec<IdxRow> = books
+        .iter()
+        .map(|b| {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(a) = &b.author {
+                parts.push(a.clone());
+            }
+            if let Some(p) = b.percent {
+                parts.push(format!("{p}%"));
+            }
+            IdxRow {
+                title: b.title.clone(),
+                meta: parts.join(" · "),
+                target: Target::Book(b.path.clone()),
+                busy: false,
+            }
+        })
+        .collect();
+    let header = format!("{} · {}", QueueId::Bookshelf.label(), rows.len());
+    index_frame(
+        fonts,
+        orientation,
+        &header,
+        &rows,
+        page,
+        Blank::Centre(note.unwrap_or("No books found")),
+    )
 }
 
 /// `YYYY-MM-DD` as `Nov 11` (English 3-letter month, no leading zero, no year); `None` if malformed.
@@ -406,6 +591,9 @@ fn draw_bullet(s: &mut Surface, f: &Fonts, level: u8, x: i32, y: i32, l: &Line, 
     }
 }
 
+/// Text scale of each reader preset ([`READER_SIZES`] order; Medium is the base metrics).
+const PRESET_SCALE: [f32; 3] = [0.85, 1.0, 1.2];
+
 /// Line pitch of body text (30 px type), and the gaps before a paragraph/quote/callout and a list item.
 const PITCH: i32 = 40;
 const PARA_GAP: i32 = 14;
@@ -522,20 +710,26 @@ impl Style {
 }
 
 /// Wrap `runs` under `st` and push the lines (gap and bullet only on the first).
-fn push_lines(out: &mut Vec<Line>, f: &Fonts, runs: &[(&str, Weight)], st: &Style) {
+fn push_lines(out: &mut Vec<Line>, f: &Fonts, runs: &[(&str, Weight)], st: &Style, k: f32) {
+    // Preset scale: type size, line pitch and paragraph gap (exactly the base at 1.0).
+    let (px, h, gap) = (
+        st.px * k,
+        (st.h as f32 * k).round() as i32,
+        (st.gap as f32 * k).round() as i32,
+    );
     for (i, l) in f
-        .wrap_runs(runs, st.px, MEASURE - st.indent)
+        .wrap_runs(runs, px, MEASURE - st.indent)
         .into_iter()
         .enumerate()
     {
         out.push(Line {
             runs: l,
             weight: st.weight,
-            px: st.px,
+            px,
             gray: st.gray,
             indent: st.indent,
-            gap: if i == 0 { st.gap } else { 0 },
-            h: st.h,
+            gap: if i == 0 { gap } else { 0 },
+            h,
             bullet: if i == 0 { st.bullet } else { None },
             bar: st.bar,
             img: None,
@@ -546,6 +740,7 @@ fn push_lines(out: &mut Vec<Line>, f: &Fonts, runs: &[(&str, Weight)], st: &Styl
 fn build_lines<'a>(
     f: &Fonts,
     item: &ReadingItem,
+    k: f32,
     images: &dyn Fn(&str) -> Option<Gray<'a>>,
 ) -> Vec<Line> {
     let mut out = Vec::new();
@@ -556,7 +751,7 @@ fn build_lines<'a>(
         h: 58,
         ..Style::BODY
     };
-    push_lines(&mut out, f, &[(&item.title, Weight::Bold)], &title);
+    push_lines(&mut out, f, &[(&item.title, Weight::Bold)], &title, k);
     if let Some(p) = &item.publication {
         let publ = Style {
             weight: Weight::Medium,
@@ -566,7 +761,7 @@ fn build_lines<'a>(
             h: 40,
             ..Style::BODY
         };
-        push_lines(&mut out, f, &[(p, Weight::Medium)], &publ);
+        push_lines(&mut out, f, &[(p, Weight::Medium)], &publ, k);
     }
     for b in &item.blocks {
         if b.kind == BlockKind::Image {
@@ -583,7 +778,7 @@ fn build_lines<'a>(
             _ => block_runs(&b.text, &b.bold, st.weight),
         };
         let refs: Vec<(&str, Weight)> = runs.iter().map(|(t, w)| (t.as_str(), *w)).collect();
-        push_lines(&mut out, f, &refs, &st);
+        push_lines(&mut out, f, &refs, &st, k);
     }
     out
 }
@@ -655,6 +850,7 @@ fn paginate(g: Geo, lines: &[Line]) -> Vec<Vec<(usize, i32)>> {
 /// a new layout.
 pub struct ItemLayout {
     g: Geo,
+    preset: u8,
     title: String,
     lines: Vec<Line>,
     pages: Vec<Vec<(usize, i32)>>,
@@ -667,13 +863,16 @@ impl ItemLayout {
         fonts: &Fonts,
         item: &ReadingItem,
         orientation: Orientation,
+        preset: u8,
         images: &dyn Fn(&str) -> Option<Gray<'a>>,
     ) -> ItemLayout {
         let g = Geo::new(orientation);
-        let lines = build_lines(fonts, item, images);
+        let preset = preset.min(READER_SIZES.len() as u8 - 1);
+        let lines = build_lines(fonts, item, PRESET_SCALE[preset as usize], images);
         let pages = paginate(g, &lines);
         ItemLayout {
             g,
+            preset,
             title: item.title.clone(),
             lines,
             pages,
@@ -684,19 +883,35 @@ impl ItemLayout {
         self.g.o
     }
 
+    /// The reader text preset this layout was built for (an index into [`READER_SIZES`]; a larger
+    /// request is built as, and reports, the largest preset).
+    pub fn preset(&self) -> u8 {
+        self.preset
+    }
+
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
 
     /// One page (clamped to the last; title first on page 1). `marked` is the item's read mark:
     /// the chrome shows `Mark read` (false) or a checked `Read` (true) as `Target::MarkRead` on
-    /// every page. The frame carries the page count.
-    pub fn page_frame(&self, fonts: &Fonts, page: usize, marked: bool) -> Frame {
+    /// every page; the bottom bar draws `nav` (a disabled end has no target). The frame carries
+    /// the page count.
+    pub fn page_frame(&self, fonts: &Fonts, page: usize, marked: bool, nav: &ItemNav) -> Frame {
         let g = self.g;
         let count = self.pages.len();
         let page = page.min(count - 1);
         let mut s = g.surface();
-        let targets = chrome(g, fonts, &mut s, &self.title, page, count, Some(marked));
+        let targets = chrome(
+            g,
+            fonts,
+            &mut s,
+            &self.title,
+            page,
+            count,
+            Some(marked),
+            Footer::Bar(nav),
+        );
         for &(i, y) in &self.pages[page] {
             let l = &self.lines[i];
             if let Some(img) = &l.img {

@@ -5,6 +5,7 @@ mod away;
 mod controls;
 mod dashboard;
 mod reader;
+mod settings;
 mod text;
 
 use feeds::cache::Cached;
@@ -23,8 +24,16 @@ pub use feeds::models::{
     Astro, AstroDay, Astronomy, Daily, FleetSummary, Forecast, Host, MoonEvent, NameList,
     RateLimits, ReadingEntry, ReadingIndex, ReadingItem, Status,
 };
-pub use reader::{parse_pgm, reading_index, Gray, ItemLayout};
+pub use reader::{bookshelf_index, parse_pgm, reading_index, Gray, ItemLayout, ItemNav};
+pub use settings::{settings, SettingsInput};
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
+
+/// Reader text size presets, in `Target::SetReaderSize` order (default `1`, Medium).
+pub const READER_SIZES: [&str; 3] = ["Small", "Medium", "Large"];
+/// Dashboard list density presets, in `Target::SetDensity` order (default `1`, Comfortable).
+pub const DENSITIES: [&str; 2] = ["Compact", "Comfortable"];
+/// Refresh interval choices in minutes, in `Target::SetRefresh` order.
+pub const REFRESH_CHOICES_MIN: [u32; 3] = [15, 30, 60];
 
 pub const WIDTH: u32 = 1072;
 pub const HEIGHT: u32 = 1448;
@@ -110,6 +119,24 @@ pub enum Target {
     Usb,
     /// Toggle the open reading item's read mark (reader chrome).
     MarkRead,
+    /// A Bookshelf row: the book's absolute path.
+    Book(String),
+    /// Reader bar: the previous item of the open item's queue.
+    PrevItem,
+    /// Reader bar: the next item of the open item's queue.
+    NextItem,
+    /// Settings: orientation, 0 portrait / 1 landscape.
+    SetOrientation(u8),
+    /// Settings: reader text size, an index into [`READER_SIZES`].
+    SetReaderSize(u8),
+    /// Settings: dashboard list density, an index into [`DENSITIES`].
+    SetDensity(u8),
+    /// Settings: refresh interval, an index into [`REFRESH_CHOICES_MIN`].
+    SetRefresh(u8),
+    /// Settings: suspend while away.
+    SetSuspend(bool),
+    /// Settings: USB mode, 0 button / 1 handback.
+    SetUsbMode(u8),
 }
 
 pub struct Frame {

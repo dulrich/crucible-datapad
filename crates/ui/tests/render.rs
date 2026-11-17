@@ -4,8 +4,8 @@ use common::{busy_input, fixtures, ids, idx_feed, none, reading_item, tab_input,
 use screen::Rect;
 use std::collections::BTreeMap;
 use ui::{
-    away, busy_rects, dashboard, hit_test, reading_index, CardId, Feed, Fonts, Frame, ItemLayout,
-    QueueId, Target, UsbControl, HEIGHT, WIDTH,
+    away, bookshelf_index, busy_rects, dashboard, hit_test, reading_index, CardId, Feed, Fonts,
+    Frame, ItemLayout, ItemNav, QueueId, Target, UsbControl, HEIGHT, WIDTH,
 };
 
 fn fnv1a(data: &[u8]) -> u64 {
@@ -123,7 +123,7 @@ fn dashboard_hit_testing() {
 #[test]
 fn reading_index_hit_testing() {
     let f = Fonts::embedded();
-    let fr = reading_index(&f, &idx_feed(12), 0, P, &none(), None);
+    let fr = reading_index(&f, &idx_feed(12), None, 0, P, &none(), None);
     let pages = fr.pages;
     assert_eq!(pages, 2);
     let rows: Vec<_> = fr
@@ -142,7 +142,7 @@ fn reading_index_hit_testing() {
     assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
     assert_eq!(hit_test(&fr, 1000, 80), Some(Target::Exit));
     // Page 2 lists the rest; out-of-range pages clamp.
-    let fr2 = reading_index(&f, &idx_feed(12), 99, P, &none(), None);
+    let fr2 = reading_index(&f, &idx_feed(12), None, 99, P, &none(), None);
     let ids: Vec<_> = fr2
         .targets
         .iter()
@@ -155,14 +155,14 @@ fn reading_index_hit_testing() {
         })
         .collect();
     assert_eq!(ids, ["item-7", "item-8", "item-9", "item-10", "item-11"]);
-    let empty_pages = reading_index(&f, &Feed::Missing(None), 0, P, &none(), None).pages;
+    let empty_pages = reading_index(&f, &Feed::Missing(None), None, 0, P, &none(), None).pages;
     assert_eq!(empty_pages, 1);
 }
 
 #[test]
 fn reading_index_landscape_margins_turn_pages() {
     let f = Fonts::embedded();
-    let fr = reading_index(&f, &idx_feed(12), 0, L, &none(), None);
+    let fr = reading_index(&f, &idx_feed(12), None, 0, L, &none(), None);
     let row = fr
         .targets
         .iter()
@@ -412,7 +412,7 @@ fn landscape_reader_paginates() {
     assert_eq!(fr.size(), (1448, 1072));
     assert_eq!(hit_test(&fr, 100, 600), Some(Target::PrevPage));
     assert_eq!(hit_test(&fr, 1300, 600), Some(Target::NextPage));
-    let ix = reading_index(&f, &idx_feed(12), 0, L, &none(), None);
+    let ix = reading_index(&f, &idx_feed(12), None, 0, L, &none(), None);
     let ipages = ix.pages;
     assert_eq!(ipages, 3);
     let rows = ix
@@ -493,7 +493,12 @@ fn mark_read_target_and_states() {
         let mut hashes = Vec::new();
         for marked in [false, true] {
             for page in 0..pages {
-                let fr = ItemLayout::new(&f, &item, o, &|_| None).page_frame(&f, page, marked);
+                let fr = ItemLayout::new(&f, &item, o, 1, &|_| None).page_frame(
+                    &f,
+                    page,
+                    marked,
+                    &ItemNav::default(),
+                );
                 let (r, _) = fr
                     .targets
                     .iter()
@@ -516,9 +521,9 @@ fn mark_read_target_and_states() {
 fn read_set_filters_index_and_page_count() {
     let f = Fonts::embedded();
     // Portrait fits 7 rows per page: 8 items = 2 pages, minus one read = 1 page.
-    let full = reading_index(&f, &idx_feed(8), 0, P, &none(), None).pages;
+    let full = reading_index(&f, &idx_feed(8), None, 0, P, &none(), None).pages;
     assert_eq!(full, 2);
-    let fr = reading_index(&f, &idx_feed(8), 0, P, &ids(&["item-3"]), None);
+    let fr = reading_index(&f, &idx_feed(8), None, 0, P, &ids(&["item-3"]), None);
     let filtered = fr.pages;
     assert_eq!(filtered, 1);
     let rows: Vec<&Target> = fr
@@ -530,16 +535,16 @@ fn read_set_filters_index_and_page_count() {
     assert_eq!(rows.len(), 7);
     assert!(!rows.contains(&&Target::ReadingRow("item-3".into())));
     // Unknown ids in the read set are harmless.
-    let same = reading_index(&f, &idx_feed(8), 0, P, &ids(&["nope"]), None).pages;
+    let same = reading_index(&f, &idx_feed(8), None, 0, P, &ids(&["nope"]), None).pages;
     assert_eq!(same, 2);
 }
 
 #[test]
 fn pending_row_is_drawn_busy_only_for_that_row() {
     let f = Fonts::embedded();
-    let plain = reading_index(&f, &idx_feed(12), 0, P, &none(), None);
-    let pend = reading_index(&f, &idx_feed(12), 0, P, &none(), Some("item-1"));
-    let unknown = reading_index(&f, &idx_feed(12), 0, P, &none(), Some("nope"));
+    let plain = reading_index(&f, &idx_feed(12), None, 0, P, &none(), None);
+    let pend = reading_index(&f, &idx_feed(12), None, 0, P, &none(), Some("item-1"));
+    let unknown = reading_index(&f, &idx_feed(12), None, 0, P, &none(), Some("nope"));
     assert_ne!(hash(&plain), hash(&pend));
     assert_eq!(hash(&plain), hash(&unknown));
     let (row, _) = pend
@@ -570,7 +575,7 @@ fn index_short_titles_pack_tighter_rows() {
         fetched_at: 0,
         age_secs: 5,
     });
-    let fr = reading_index(&f, &feed, 0, P, &none(), None);
+    let fr = reading_index(&f, &feed, None, 0, P, &none(), None);
     let pages = fr.pages;
     let rows: Vec<_> = fr
         .targets
@@ -592,7 +597,7 @@ fn index_short_titles_pack_tighter_rows() {
         }
     }
     // Page 2 holds the remaining four.
-    let fr2 = reading_index(&f, &feed, 1, P, &none(), None);
+    let fr2 = reading_index(&f, &feed, None, 1, P, &none(), None);
     let n = fr2
         .targets
         .iter()
@@ -756,4 +761,241 @@ fn sun_marker_follows_the_clock() {
     // the (marker-free) arc but not the clock text.
     let (night, day, late) = (at("05:30"), at("14:05"), at("23:10"));
     assert!(night != day && day != late && night != late);
+}
+
+// ---- WP-4: queue index, Bookshelf, reader control bar, Settings ----
+
+const BODY_TOP: usize = 170;
+const BODY_FOOT: usize = 108;
+
+fn rows_of(fr: &Frame) -> Vec<String> {
+    fr.targets
+        .iter()
+        .filter_map(|(_, t)| match t {
+            Target::ReadingRow(i) => Some(i.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn queue_index_lists_one_queue_with_a_counted_header() {
+    let f = Fonts::embedded();
+    let feed = idx_feed(40);
+    let all = reading_index(&f, &feed, None, 0, P, &none(), None);
+    // `None` is today's list: every entry, in index order.
+    assert_eq!(rows_of(&all).first().map(String::as_str), Some("item-0"));
+    let today = reading_index(&f, &feed, Some(QueueId::Today), 0, P, &none(), None);
+    // i % 5 in {0, 1} are today's entries
+    assert_eq!(&rows_of(&today)[..3], ["item-0", "item-1", "item-5"]);
+    let works = reading_index(&f, &feed, Some(QueueId::Works), 0, P, &none(), None);
+    assert_eq!(&rows_of(&works)[..2], ["item-2", "item-7"]);
+    // read items drop out of the list
+    let read = reading_index(
+        &f,
+        &feed,
+        Some(QueueId::Today),
+        0,
+        P,
+        &ids(&["item-0"]),
+        None,
+    );
+    assert_eq!(rows_of(&read)[0], "item-1");
+    // the Bookshelf has no index entries
+    let shelf = reading_index(&f, &feed, Some(QueueId::Bookshelf), 0, P, &none(), None);
+    assert!(rows_of(&shelf).is_empty());
+    assert_ne!(hash(&today), hash(&works));
+    assert_ne!(hash(&today), hash(&all));
+}
+
+#[test]
+fn bookshelf_rows_open_their_paths() {
+    let f = Fonts::embedded();
+    let books = common::bookshelf();
+    for o in [P, L] {
+        let fr = bookshelf_index(&f, &books, 0, o, None);
+        let opened: Vec<_> = fr
+            .targets
+            .iter()
+            .filter_map(|(r, t)| match t {
+                Target::Book(p) => Some((*r, p.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(opened.len(), books.len());
+        for ((r, p), b) in opened.iter().zip(&books) {
+            assert_eq!(p, &b.path);
+            let (x, y) = center(*r);
+            assert_eq!(hit_test(&fr, x, y), Some(Target::Book(b.path.clone())));
+        }
+        assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
+    }
+    // empty: no row targets, and the note is drawn
+    let empty = bookshelf_index(&f, &[], 0, P, None);
+    assert!(!empty
+        .targets
+        .iter()
+        .any(|(_, t)| matches!(t, Target::Book(_))));
+    assert_ne!(
+        hash(&empty),
+        hash(&bookshelf_index(&f, &[], 0, P, Some("sqlite3 failed")))
+    );
+}
+
+#[test]
+fn reader_bar_targets_and_disabled_ends() {
+    let f = Fonts::embedded();
+    let item = common::item("Three page item", 30);
+    for o in [P, L] {
+        let (w, h) = ui::size(o);
+        let (w, h) = (w as i32, h as i32);
+        let y = h - BODY_FOOT as i32 + 16 + 38;
+        let (prev_x, set_x, next_x) = (40 + 100, 40 + 250 + 100, w - 40 - 100);
+        let mid = common::bar_frame(&f, &item, o, 1, 1, common::nav(50));
+        assert_eq!(hit_test(&mid, prev_x, y), Some(Target::PrevItem));
+        assert_eq!(hit_test(&mid, set_x, y), Some(Target::Settings));
+        assert_eq!(hit_test(&mid, next_x, y), Some(Target::NextItem));
+        // the page zones and Back stay
+        assert_eq!(hit_test(&mid, 100, 600), Some(Target::PrevPage));
+        assert_eq!(hit_test(&mid, w - 100, 600), Some(Target::NextPage));
+        assert_eq!(hit_test(&mid, 100, 80), Some(Target::Back));
+        let first = common::bar_frame(&f, &item, o, 1, 1, common::nav(1));
+        let last = common::bar_frame(&f, &item, o, 1, 1, common::nav(98));
+        // a disabled end has no target of its own
+        assert!(!first.targets.iter().any(|(_, t)| *t == Target::PrevItem));
+        assert!(first.targets.iter().any(|(_, t)| *t == Target::NextItem));
+        assert!(!last.targets.iter().any(|(_, t)| *t == Target::NextItem));
+        assert!(last.targets.iter().any(|(_, t)| *t == Target::PrevItem));
+        assert_ne!(hit_test(&first, prev_x, y), Some(Target::PrevItem));
+        assert_ne!(hit_test(&last, next_x, y), Some(Target::NextItem));
+        // the default nav (the device before WP-5) has both ends disabled
+        let dflt = ItemLayout::new(&f, &item, o, 1, &|_| None).page_frame(
+            &f,
+            1,
+            false,
+            &ItemNav::default(),
+        );
+        assert!(!dflt
+            .targets
+            .iter()
+            .any(|(_, t)| matches!(t, Target::PrevItem | Target::NextItem)));
+        assert!(dflt.targets.iter().any(|(_, t)| *t == Target::Settings));
+    }
+}
+
+/// The control bar draws only in the chrome bands: with Medium text, frames that differ only in
+/// `ItemNav` (disabled vs enabled ends, with and without the position) have identical pixels
+/// across the body band `BODY_TOP..h - BODY_FOOT`, and the bar does change the bottom band.
+#[test]
+fn reader_bar_leaves_the_body_untouched() {
+    let f = Fonts::embedded();
+    let item = common::item("Three page item", 30);
+    for o in [P, L] {
+        let off = ItemNav::default();
+        let on = common::nav(50);
+        let layout = ItemLayout::new(&f, &item, o, 1, &|_| None);
+        for page in 0..layout.page_count() {
+            let a = layout.page_frame(&f, page, false, &off);
+            let b = layout.page_frame(&f, page, false, &on);
+            let w = a.surface.width() as usize;
+            let h = a.surface.height() as usize;
+            let rows = |fr: &Frame, r: std::ops::Range<usize>| {
+                fr.surface.data()[r.start * w..r.end * w].to_vec()
+            };
+            assert_eq!(
+                rows(&a, BODY_TOP..h - BODY_FOOT),
+                rows(&b, BODY_TOP..h - BODY_FOOT),
+                "{o:?} page {page}: body band"
+            );
+            assert_ne!(rows(&a, h - BODY_FOOT..h), rows(&b, h - BODY_FOOT..h));
+            assert_eq!(a.pages, b.pages);
+            // the body band carries text, so the check is not vacuous
+            assert!(rows(&a, BODY_TOP..h - BODY_FOOT).iter().any(|p| *p < 128));
+        }
+    }
+}
+
+#[test]
+fn reader_presets_scale_text_and_report_themselves() {
+    let f = Fonts::embedded();
+    let item = common::item("Three page item", 30);
+    let pages = |p: u8| ItemLayout::new(&f, &item, P, p, &|_| None).page_count();
+    let (s, m, l) = (pages(0), pages(1), pages(2));
+    assert!(s < m && m < l, "small {s} < medium {m} < large {l}");
+    assert_eq!(ItemLayout::new(&f, &item, P, 0, &|_| None).preset(), 0);
+    assert_eq!(ItemLayout::new(&f, &item, P, 2, &|_| None).preset(), 2);
+    // a preset past the last builds (and reports) the largest, so a cache key stays honest
+    let big = ItemLayout::new(&f, &item, P, 9, &|_| None);
+    assert_eq!(big.preset(), 2);
+    assert_eq!(big.page_count(), l);
+}
+
+#[test]
+fn settings_segments_emit_their_indices_in_both_orientations() {
+    let f = Fonts::embedded();
+    let expect: Vec<Target> = (0..5)
+        .map(Target::AwayMode)
+        .chain((0..3).map(Target::Light))
+        .chain((0..2).map(Target::SetOrientation))
+        .chain((0..3).map(Target::SetReaderSize))
+        .chain((0..2).map(Target::SetDensity))
+        .chain((0..3).map(Target::SetRefresh))
+        .chain([Target::SetSuspend(false), Target::SetSuspend(true)])
+        .chain((0..2).map(Target::SetUsbMode))
+        .collect();
+    for o in [P, L] {
+        let fr = ui::settings(&f, &common::settings_input(), o);
+        let (w, h) = fr.size();
+        for t in &expect {
+            let (r, _) = fr
+                .targets
+                .iter()
+                .find(|(_, x)| x == t)
+                .unwrap_or_else(|| panic!("{o:?}: no target {t:?}"));
+            let (x, y) = center(*r);
+            assert_eq!(hit_test(&fr, x, y), Some(t.clone()), "{o:?} {t:?}");
+            // laid out inside the frame
+            assert!(r.x >= 0 && r.y >= 0);
+            assert!(r.x + r.w as i32 <= w as i32 && r.y + r.h as i32 <= h as i32);
+        }
+        assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
+        // one target per segment plus Back, and no two overlap
+        assert_eq!(fr.targets.len(), expect.len() + 1);
+        for (i, (a, _)) in fr.targets.iter().enumerate() {
+            for (b, _) in &fr.targets[i + 1..] {
+                let apart = a.x + a.w as i32 <= b.x
+                    || b.x + b.w as i32 <= a.x
+                    || a.y + a.h as i32 <= b.y
+                    || b.y + b.h as i32 <= a.y;
+                assert!(apart, "{o:?}: {a:?} overlaps {b:?}");
+            }
+        }
+    }
+    // the selection moves with the input
+    let mut other = common::settings_input();
+    other.reader_size = 2;
+    other.suspend = false;
+    other.usb_mode = 1;
+    assert_ne!(
+        hash(&ui::settings(&f, &common::settings_input(), P)),
+        hash(&ui::settings(&f, &other, P))
+    );
+}
+
+#[test]
+fn compact_density_fits_more_rows() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let rows = |i: &ui::DashboardInput| {
+            dashboard(&f, i, o)
+                .targets
+                .iter()
+                .filter(|(_, t)| matches!(t, Target::ReadingRow(_)))
+                .count()
+        };
+        let comfy = common::dashboard_input(Some(30));
+        let compact = common::compact_input();
+        assert_eq!(comfy.density, 1);
+        assert!(rows(&compact) > rows(&comfy), "{o:?}");
+    }
 }

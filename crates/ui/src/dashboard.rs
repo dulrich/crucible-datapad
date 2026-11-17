@@ -68,6 +68,9 @@ pub struct DashboardInput {
     pub bookshelf: Vec<BookEntry>,
     /// The selected queue tab.
     pub queue_tab: QueueId,
+    /// List density: 1 Comfortable (title, sub line), 0 Compact (one title line, more rows);
+    /// an index into [`crate::DENSITIES`].
+    pub density: u8,
     /// Active light segment (0 Moon, 1 Contrast, 2 Sun).
     pub light: u8,
     /// A refresh is running: the refresh segment is drawn filled and the status line reads
@@ -1041,12 +1044,20 @@ fn wrap_n(f: &Fonts, text: &str, px: f32, w: i32, n: usize) -> Vec<String> {
 }
 
 /// One list row at `y`; returns its height (without the separator gap). Draws only when `draw`.
-fn queue_row(c: &mut Cx, row: &QRow, x: i32, y: i32, w: i32, draw: bool) -> i32 {
+/// `compact` (density 0) is a single title line plus the right-hand value, with no sub line.
+fn queue_row(c: &mut Cx, row: &QRow, x: i32, y: i32, w: i32, draw: bool, compact: bool) -> i32 {
     const PX: f32 = 28.0;
     const RP: f32 = 24.0;
     let right = c.f.ellipsize(Weight::Regular, &row.right, RP, 300);
     let rw = c.f.measure(Weight::Regular, &right, RP);
-    let lines = wrap_n(c.f, &row.title, PX, w - rw - 20, 2);
+    let lines = wrap_n(
+        c.f,
+        &row.title,
+        PX,
+        w - rw - 20,
+        if compact { 1 } else { 2 },
+    );
+    let sub = row.sub.as_ref().filter(|_| !compact);
     let pitch = (PX * 1.24) as i32;
     let asc = (PX * 0.9) as i32;
     let mut h = pitch * lines.len().max(1) as i32;
@@ -1055,11 +1066,11 @@ fn queue_row(c: &mut Cx, row: &QRow, x: i32, y: i32, w: i32, draw: bool) -> i32 
             c.text(Weight::Medium, l, PX, x, y + pitch * i as i32 + asc, INK);
         }
         c.right(Weight::Regular, &right, RP, x + w, y + asc, MID);
-        if let Some(s) = &row.sub {
+        if let Some(s) = sub {
             c.fit(Weight::Regular, s, 22.0, x, y + h + 20, w, MID);
         }
     }
-    if row.sub.is_some() {
+    if sub.is_some() {
         h += 28;
     }
     h + 8
@@ -1068,6 +1079,7 @@ fn queue_row(c: &mut Cx, row: &QRow, x: i32, y: i32, w: i32, draw: bool) -> i32 
 fn queues(c: &mut Cx, input: &DashboardInput, r: Rect) {
     let (x, y, w, h) = (r.x, r.y, r.w as i32, r.h as i32);
     let sel = input.queue_tab;
+    let compact = input.density == 0;
     let counts = tab_counts(input);
     let tw = w / 4;
     for (i, q) in QueueId::ALL.into_iter().enumerate() {
@@ -1104,11 +1116,11 @@ fn queues(c: &mut Cx, input: &DashboardInput, r: Rect) {
     let mut shown = 0;
     if let Some(rows) = &rows {
         for row in rows {
-            let used = queue_row(c, row, x + 4, yy, w - 8, false);
+            let used = queue_row(c, row, x + 4, yy, w - 8, false, compact);
             if yy + used > bottom {
                 break;
             }
-            queue_row(c, row, x + 4, yy, w - 8, true);
+            queue_row(c, row, x + 4, yy, w - 8, true, compact);
             if let Some(t) = &row.target {
                 c.targets.push((
                     Rect::new(x, yy - 6, w as u32, (used + 10) as u32),

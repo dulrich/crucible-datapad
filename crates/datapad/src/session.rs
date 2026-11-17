@@ -12,8 +12,11 @@ use feeds::models::item_key;
 use screen::{Orientation, Rect};
 use ui::{
     AwayContent, CardId, Daily, DashboardInput, DeviceStatus, Feed, Fonts, Forecast, Frame,
-    ItemLayout, QueueId, RateLimits, ReadingIndex, ReadingItem, Target,
+    ItemLayout, ItemNav, QueueId, RateLimits, ReadingIndex, ReadingItem, Target,
 };
+
+/// The default reader text preset (Medium) until WP-5 wires the override.
+const PRESET: u8 = 1;
 
 use crate::away;
 use crate::clock;
@@ -206,6 +209,7 @@ impl Session {
             reading: self.reading_feed(now),
             bookshelf: Vec::new(),
             queue_tab: QueueId::Today,
+            density: 1,
             light: self.light.selected(),
             busy: self.busy,
             usb: crate::usb::link().control(self.cfg.usb),
@@ -237,6 +241,7 @@ impl Session {
                 ui::reading_index(
                     &self.fonts,
                     &self.reading_feed(now),
+                    None,
                     *page,
                     self.orientation,
                     &self.read_set(),
@@ -249,18 +254,24 @@ impl Session {
                 if self
                     .layout
                     .as_ref()
-                    .is_none_or(|l| l.orientation() != self.orientation)
+                    .is_none_or(|l| l.orientation() != self.orientation || l.preset() != PRESET)
                 {
                     let images = &self.images;
                     let look = |src: &str| {
                         let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
                         Some(ui::Gray { w, h, data })
                     };
-                    self.layout = Some(ItemLayout::new(&self.fonts, item, self.orientation, &look));
+                    self.layout = Some(ItemLayout::new(
+                        &self.fonts,
+                        item,
+                        self.orientation,
+                        PRESET,
+                        &look,
+                    ));
                 }
                 let marked = net::lock(&self.outbox).marked(&item.id);
                 match &self.layout {
-                    Some(l) => l.page_frame(&self.fonts, *page, marked),
+                    Some(l) => l.page_frame(&self.fonts, *page, marked, &ItemNav::default()),
                     None => unreachable!("layout built above"),
                 }
             }
@@ -858,8 +869,8 @@ mod tests {
         );
         let f = s.frame.as_ref().unwrap();
         assert_eq!(f.orientation, Orientation::Landscape);
-        let fresh = ui::ItemLayout::new(&s.fonts, &item, Orientation::Landscape, &|_| None)
-            .page_frame(&s.fonts, 0, false);
+        let fresh = ui::ItemLayout::new(&s.fonts, &item, Orientation::Landscape, PRESET, &|_| None)
+            .page_frame(&s.fonts, 0, false, &ItemNav::default());
         assert_eq!(f.surface.data(), fresh.surface.data());
         assert_eq!(f.pages, fresh.pages);
         // Opening again (even the same id) rebuilds.

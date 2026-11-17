@@ -5,9 +5,9 @@ use feeds::cache::Cached;
 use feeds::models::*;
 use std::collections::HashSet;
 use ui::{
-    away, away_with, dashboard, reading_index, AwayContent, BookEntry, DashboardInput,
-    DeviceStatus, Feed, Fonts, Frame, Gray, ItemLayout, Orientation, QueueId, QuoteBox,
-    ReadingEntry, ReadingIndex, UsbControl,
+    away, away_with, bookshelf_index, dashboard, reading_index, settings, AwayContent, BookEntry,
+    DashboardInput, DeviceStatus, Feed, Fonts, Frame, Gray, ItemLayout, ItemNav, Orientation,
+    QueueId, QuoteBox, ReadingEntry, ReadingIndex, SettingsInput, UsbControl,
 };
 
 /// One page of an unmarked item without image buffers (every image draws its placeholder);
@@ -18,7 +18,12 @@ pub fn reading_item(
     page: usize,
     orientation: Orientation,
 ) -> Frame {
-    ItemLayout::new(fonts, item, orientation, &|_| None).page_frame(fonts, page, false)
+    ItemLayout::new(fonts, item, orientation, 1, &|_| None).page_frame(
+        fonts,
+        page,
+        false,
+        &ItemNav::default(),
+    )
 }
 
 fn cached<T>(value: T, age_secs: u64) -> Cached<T> {
@@ -291,6 +296,7 @@ pub fn dashboard_input(age: Option<u64>) -> DashboardInput {
         reading: feed(entries(40), age),
         bookshelf: bookshelf(),
         queue_tab: QueueId::Today,
+        density: 1,
         light: 0,
         busy: false,
         usb: UsbControl::Hidden,
@@ -406,6 +412,47 @@ pub fn idx_feed(n: usize) -> Feed<ReadingIndex> {
     })
 }
 
+/// The control bar state for the `n`-th of 98 queued items (1 first, 98 last).
+pub fn nav(n: usize) -> ItemNav {
+    ItemNav {
+        prev: n > 1,
+        next: n < 98,
+        position: Some((n, 98)),
+    }
+}
+
+/// One page of `item` at a reader `preset`, with the control bar `nav`.
+pub fn bar_frame(
+    f: &Fonts,
+    item: &ReadingItem,
+    o: Orientation,
+    preset: u8,
+    page: usize,
+    nav: ItemNav,
+) -> Frame {
+    ItemLayout::new(f, item, o, preset, &|_| None).page_frame(f, page, false, &nav)
+}
+
+/// Settings with a different value selected in every control.
+pub fn settings_input() -> SettingsInput {
+    SettingsInput {
+        away_mode: 3,
+        light: 1,
+        orientation: 0,
+        reader_size: 1,
+        density: 1,
+        refresh: 1,
+        suspend: true,
+        usb_mode: 0,
+    }
+}
+
+/// The dashboard at Compact density (Today tab).
+pub fn compact_input() -> DashboardInput {
+    let mut i = dashboard_input(Some(30));
+    i.density = 0;
+    i
+}
 pub fn busy_input() -> DashboardInput {
     let mut i = dashboard_input(Some(30));
     i.busy = true;
@@ -503,11 +550,11 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ("reading-item-last", reading_item(f, &item, pages - 1, P)),
         (
             "reading-index",
-            reading_index(f, &idx_feed(12), 0, P, &none(), None),
+            reading_index(f, &idx_feed(12), None, 0, P, &none(), None),
         ),
         (
             "reading-index-missing",
-            reading_index(f, &Feed::Missing(None), 0, P, &none(), None),
+            reading_index(f, &Feed::Missing(None), None, 0, P, &none(), None),
         ),
         (
             "dashboard-fresh-landscape",
@@ -519,7 +566,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ),
         (
             "reading-index-landscape",
-            reading_index(f, &idx_feed(12), 0, L, &none(), None),
+            reading_index(f, &idx_feed(12), None, 0, L, &none(), None),
         ),
         ("reading-item-p1-landscape", reading_item(f, &item, 0, L)),
         ("dashboard-busy", dashboard(f, &busy_input(), P)),
@@ -542,21 +589,22 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ),
         (
             "reading-item-marked",
-            ItemLayout::new(f, &item, P, &|_| None).page_frame(f, 0, true),
+            ItemLayout::new(f, &item, P, 1, &|_| None).page_frame(f, 0, true, &ItemNav::default()),
         ),
         (
             "reading-item-marked-landscape",
-            ItemLayout::new(f, &item, L, &|_| None).page_frame(f, 0, true),
+            ItemLayout::new(f, &item, L, 1, &|_| None).page_frame(f, 0, true, &ItemNav::default()),
         ),
         (
             "reading-index-pending",
-            reading_index(f, &idx_feed(12), 0, P, &none(), Some("item-1")),
+            reading_index(f, &idx_feed(12), None, 0, P, &none(), Some("item-1")),
         ),
         (
             "reading-index-read-filtered",
             reading_index(
                 f,
                 &idx_feed(12),
+                None,
                 0,
                 P,
                 &ids(&["item-0", "item-2", "item-5"]),
@@ -671,7 +719,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                     data: &buf[..],
                 })
             };
-            ItemLayout::new(f, &it, P, &look).page_frame(f, 0, false)
+            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, false, &ItemNav::default())
         }),
         ("reading-item-image-placeholder", {
             let buf = gradient(100, 50);
@@ -694,8 +742,62 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                     data: &buf[..],
                 })
             };
-            ItemLayout::new(f, &it, P, &look).page_frame(f, 0, false)
+            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, false, &ItemNav::default())
         }),
+        (
+            "reading-index-today",
+            reading_index(f, &idx_feed(40), Some(QueueId::Today), 0, P, &none(), None),
+        ),
+        (
+            "reading-index-works",
+            reading_index(f, &idx_feed(40), Some(QueueId::Works), 0, P, &none(), None),
+        ),
+        (
+            "reading-index-today-landscape",
+            reading_index(f, &idx_feed(40), Some(QueueId::Today), 0, L, &none(), None),
+        ),
+        (
+            "bookshelf-index",
+            bookshelf_index(f, &bookshelf(), 0, P, None),
+        ),
+        (
+            "bookshelf-index-landscape",
+            bookshelf_index(f, &bookshelf(), 0, L, None),
+        ),
+        ("bookshelf-index-empty", bookshelf_index(f, &[], 0, P, None)),
+        (
+            "reading-item-bar-first",
+            bar_frame(f, &item, P, 1, 0, nav(1)),
+        ),
+        (
+            "reading-item-bar-middle",
+            bar_frame(f, &item, P, 1, 1, nav(50)),
+        ),
+        (
+            "reading-item-bar-last",
+            bar_frame(f, &item, P, 1, 1, nav(98)),
+        ),
+        (
+            "reading-item-bar-landscape",
+            bar_frame(f, &item, L, 1, 1, nav(50)),
+        ),
+        ("reading-item-small", bar_frame(f, &item, P, 0, 1, nav(50))),
+        ("reading-item-large", bar_frame(f, &item, P, 2, 1, nav(50))),
+        (
+            "reading-item-small-landscape",
+            bar_frame(f, &item, L, 0, 1, nav(50)),
+        ),
+        (
+            "reading-item-large-landscape",
+            bar_frame(f, &item, L, 2, 1, nav(50)),
+        ),
+        ("settings", settings(f, &settings_input(), P)),
+        ("settings-landscape", settings(f, &settings_input(), L)),
+        ("dashboard-compact", dashboard(f, &compact_input(), P)),
+        (
+            "dashboard-compact-landscape",
+            dashboard(f, &compact_input(), L),
+        ),
     ]
 }
 
