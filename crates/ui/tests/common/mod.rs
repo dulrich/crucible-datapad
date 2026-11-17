@@ -163,6 +163,7 @@ pub fn entries(n: usize) -> ReadingIndex {
                 } else {
                     Some(format!("2026-11-{:02}", 1 + i % 12))
                 },
+                queue: None,
             })
             .collect(),
     }

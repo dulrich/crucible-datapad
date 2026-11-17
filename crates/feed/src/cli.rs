@@ -17,10 +17,13 @@ POST /reading/<id>/read {\"read\":true|false} (writes the note's `read` frontmat
 GET /fleet.json (a short Command Center fleet summary, cached 30 s), and the away-screen assets\n\
 GET /away/index.json (gallery entries + 3-2-1 quotes) and GET /away/<id>/<portrait|landscape>.pgm.\n\
 \n\
-  --source SPEC    a reading source, repeatable: '<view file>#<view name>[|day][|created-desc]'\n\
-                   (day: run per day note for the last 30 days; created-desc: newest first).\n\
-                   Default: 'monthly-reading#Unread|created-desc', 'daily-reading-list#Reading List|day',\n\
-                   'works#Unread' (merged in that order, deduplicated by note path)\n\
+  --source SPEC    a reading source, repeatable: '<view file>#<view name>[|day][|created-desc][|queue=NAME]'\n\
+                   (day: run per day note for the last 30 days; created-desc: newest first;\n\
+                   queue=today|works|backlog tags the entries, a path in several sources keeps the\n\
+                   highest of today > works > backlog; no queue= leaves them untagged).\n\
+                   Default: 'monthly-reading#Unread|created-desc|queue=backlog',\n\
+                   'daily-reading-list#Reading List|day|queue=today', 'works#Unread|queue=works'\n\
+                   (merged in that order, deduplicated by note path)\n\
 \n\
   serve            run the exporter (foreground)\n\
   --bind           listen address (default 0.0.0.0:4791)\n\

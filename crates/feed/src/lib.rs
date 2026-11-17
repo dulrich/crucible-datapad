@@ -60,6 +60,9 @@ pub fn run_source(
     if source.created_desc {
         bundle::sort_created_desc(&mut cands);
     }
+    for c in &mut cands {
+        c.queue.clone_from(&source.queue);
+    }
     stat.candidates = cands.len();
     Ok((cands, stat))
 }
@@ -144,8 +147,10 @@ pub fn probe_views(socket: &Path, sources: &[Source], now: u64) -> Result<String
         let listed = ids.contains(&s.view_id);
         let _ = writeln!(
             out,
-            "{} (per-day={}, listed={listed})",
-            s.view_id, s.per_day
+            "{} (per-day={}, queue={}, listed={listed})",
+            s.view_id,
+            s.per_day,
+            s.queue.as_deref().unwrap_or("none")
         );
         match run_source(&mut client, s, today) {
             Ok((c, st)) => {
@@ -182,6 +187,18 @@ pub fn probe_views(socket: &Path, sources: &[Source], now: u64) -> Result<String
             .filter(|c| bundle::resolve_under(v, &c.path).is_some())
             .count()
     });
+    let mut counts = [0usize; 4];
+    for c in &merged {
+        counts[bundle::QUEUES
+            .iter()
+            .position(|n| Some(*n) == c.queue.as_deref())
+            .unwrap_or(bundle::QUEUES.len())] += 1;
+    }
+    let _ = writeln!(
+        out,
+        "queues: today={} works={} backlog={} untagged={}",
+        counts[0], counts[1], counts[2], counts[3]
+    );
     let _ = writeln!(
         out,
         "merged (deduplicated by path): {} (per-source before dedupe {per_source:?}); resolvable under vault: {resolvable}; with publication: {}; with minutes: {}",

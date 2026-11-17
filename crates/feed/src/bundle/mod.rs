@@ -15,7 +15,7 @@ pub use image::{
 };
 pub use select::{
     candidates, day_note_paths, default_sources, merge, parse_source, row_counts, row_is_open,
-    sort_created_desc, Source,
+    sort_created_desc, Source, QUEUES,
 };
 pub use trial::{run_trial, trial_layout, trial_sheet, variants, SHEET_H, SHEET_W};
 
@@ -37,6 +37,8 @@ pub struct Candidate {
     pub publication: Option<String>,
     pub minutes: Option<u32>,
     pub created_day: Option<i64>,
+    /// The queue of the source it came from (see [`QUEUES`]); `None` for an untagged source.
+    pub queue: Option<String>,
 }
 
 /// One served note: everything the routes and the index need, keyed by item id in [`Bundle`].
@@ -112,6 +114,7 @@ mod testkit {
             publication: None,
             minutes: None,
             created_day: None,
+            queue: None,
         }
     }
 

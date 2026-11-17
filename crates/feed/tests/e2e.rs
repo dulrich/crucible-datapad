@@ -317,6 +317,9 @@ fn full_stack() {
             "Story Five"
         ]
     );
+    // default sources tag queues; a path in several sources keeps the highest priority
+    let queues: Vec<&str> = items.iter().map(|i| i["queue"].as_str().unwrap()).collect();
+    assert_eq!(queues, ["today", "works", "backlog", "today", "works"]);
     assert_eq!(items[0]["publication"], "Invented Weekly");
     assert_eq!(items[0]["minutes"], 6);
     assert_eq!(items[0]["fetchedAt"], timeutil::rfc3339_utc(t0()));
@@ -444,6 +447,39 @@ fn bundle_for(sock: &Path, vault: Option<&Path>) -> http::Slot {
     )
     .unwrap();
     Arc::new(Mutex::new(Some(Arc::new(b))))
+}
+
+#[test]
+fn index_omits_queue_for_untagged_items() {
+    let root = tmpdir("queue-untagged");
+    let vault = root.join("vault");
+    write_vault(&vault);
+    let sock = root.join("cv.sock");
+    fake_cv(
+        &sock,
+        Arc::new(Mutex::new(Vec::new())),
+        vault.to_string_lossy().into_owned(),
+    );
+    let sources = [
+        datapad_feed::bundle::parse_source("works#Unread").unwrap(),
+        datapad_feed::bundle::parse_source("monthly-reading#Unread|created-desc|queue=backlog")
+            .unwrap(),
+    ];
+    let b = fetch_bundle(&sock, None, &sources, t0(), &mut NoteCache::default()).unwrap();
+    let idx: Value = serde_json::from_str(&b.index_json).unwrap();
+    let by_title = |t: &str| {
+        idx["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["title"] == t)
+            .unwrap()
+            .clone()
+    };
+    // untagged only in `works`: key omitted; also listed by a tagged source: tagged
+    assert!(by_title("Story Five").get("queue").is_none());
+    assert_eq!(by_title("Story Two dup")["queue"], "backlog");
+    assert_eq!(by_title("Story One")["queue"], "backlog");
 }
 
 #[test]

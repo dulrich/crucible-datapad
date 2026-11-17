@@ -335,6 +335,9 @@ pub struct ReadingEntry {
     /// Index (created) date `YYYY-MM-DD`; absent from old exporters or when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
+    /// Reading queue (`today`, `works`, `backlog`); absent from old exporters or when untagged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -749,6 +752,24 @@ mod tests {
         let b: Block =
             serde_json::from_str(r#"{"kind":"paragraph","text":"hi","level":null}"#).unwrap();
         assert!(b.bold.is_empty());
+    }
+
+    #[test]
+    fn reading_queue_optional_round_trip() {
+        let i: ReadingIndex = serde_json::from_str(
+            r#"{"items":[{"id":"a","title":"T","publication":null,"minutes":null,"fetchedAt":"x"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(i.items[0].queue, None);
+        assert!(!serde_json::to_string(&i).unwrap().contains("queue"));
+        let j: ReadingIndex = serde_json::from_str(
+            r#"{"items":[{"id":"a","title":"T","publication":null,"minutes":null,"fetchedAt":"x","queue":"today"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(j.items[0].queue.as_deref(), Some("today"));
+        assert!(serde_json::to_string(&j)
+            .unwrap()
+            .contains(r#""queue":"today""#));
     }
 
     #[test]

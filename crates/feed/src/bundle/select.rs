@@ -52,11 +52,13 @@ fn cell_minutes(c: &Cell) -> Option<u32> {
 
 /// One reading source: a view id (`<view file>#<view name>`) and how it is read.
 ///
-/// Spec syntax for `--source`: `<view id>[|day][|created-desc]`.
+/// Spec syntax for `--source`: `<view id>[|day][|created-desc][|queue=<today|works|backlog>]`.
 /// - `day`: the view is per-day (filters on `this`): run it once per day note
 ///   `daily/day/<YYYY-MM-DD>.md` for the last [`WINDOW_DAYS`] days (newest day first).
 /// - `created-desc`: sort the rows by `note.created`, newest first (rows without a parsable
 ///   date sort last); without it the view's own order is kept.
+/// - `queue=<name>`: tag the source's entries with a reading queue (`today`, `works`,
+///   `backlog`); untagged without it.
 ///
 /// "Only open" (the editor toggle) is applied whenever the view has checkbox/status columns,
 /// exactly as the editor does ([`row_is_open`]); views without such columns are taken whole.
@@ -65,6 +67,16 @@ pub struct Source {
     pub view_id: String,
     pub per_day: bool,
     pub created_desc: bool,
+    pub queue: Option<String>,
+}
+
+/// The reading queues, highest priority first (the tag a path keeps when sources overlap).
+pub const QUEUES: [&str; 3] = ["today", "works", "backlog"];
+
+/// Priority rank of a queue tag: lower wins; untagged is last.
+fn queue_rank(q: Option<&str>) -> usize {
+    q.and_then(|q| QUEUES.iter().position(|n| *n == q))
+        .unwrap_or(QUEUES.len())
 }
 
 pub fn parse_source(spec: &str) -> Result<Source, String> {
@@ -72,16 +84,26 @@ pub fn parse_source(spec: &str) -> Result<Source, String> {
     let view_id = parts.next().unwrap_or("").trim();
     if view_id.is_empty() || !view_id.contains('#') {
         return Err(format!(
-            "source {spec:?}: expected \"<view file>#<view name>[|day][|created-desc]\""
+            "source {spec:?}: expected \"<view file>#<view name>[|day][|created-desc][|queue=today|works|backlog]\""
         ));
     }
     let mut s = Source {
         view_id: view_id.to_string(),
         per_day: false,
         created_desc: false,
+        queue: None,
     };
     for m in parts {
         match m.trim() {
+            q if q.starts_with("queue=") => {
+                let name = &q["queue=".len()..];
+                if !QUEUES.contains(&name) {
+                    return Err(format!(
+                        "source {spec:?}: unknown queue {name:?} (expected today, works or backlog)"
+                    ));
+                }
+                s.queue = Some(name.to_string());
+            }
             "day" => s.per_day = true,
             "created-desc" => s.created_desc = true,
             other => return Err(format!("source {spec:?}: unknown modifier {other:?}")),
@@ -93,9 +115,9 @@ pub fn parse_source(spec: &str) -> Result<Source, String> {
 /// The user's three reading lists, in merge order.
 pub fn default_sources() -> Vec<Source> {
     [
-        "monthly-reading#Unread|created-desc",
-        "daily-reading-list#Reading List|day",
-        "works#Unread",
+        "monthly-reading#Unread|created-desc|queue=backlog",
+        "daily-reading-list#Reading List|day|queue=today",
+        "works#Unread|queue=works",
     ]
     .iter()
     .filter_map(|s| parse_source(s).ok())
@@ -194,6 +216,7 @@ pub fn candidates(view: &ViewResult) -> Vec<Candidate> {
             created_day: cell(created_i)
                 .and_then(cell_text)
                 .and_then(|s| parse_day(&s)),
+            queue: None,
         });
     }
     out
@@ -204,14 +227,23 @@ pub fn sort_created_desc(c: &mut [Candidate]) {
     c.sort_by_key(|a| std::cmp::Reverse(a.created_day));
 }
 
-/// Concatenates source lists in order, deduplicated by path (first wins), capped at
-/// [`MAX_ITEMS`].
+/// Concatenates source lists in order, deduplicated by path (first wins, so the order is the
+/// source order), capped at [`MAX_ITEMS`]. The kept entry takes the highest-priority queue of
+/// every source that listed the path: today > works > backlog > untagged.
 pub fn merge(lists: Vec<Vec<Candidate>>) -> Vec<Candidate> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out: Vec<Candidate> = Vec::new();
     for c in lists.into_iter().flatten() {
-        if seen.insert(c.path.clone()) {
-            out.push(c);
+        match seen.get(&c.path) {
+            None => {
+                seen.insert(c.path.clone(), out.len());
+                out.push(c);
+            }
+            Some(&i) => {
+                if queue_rank(c.queue.as_deref()) < queue_rank(out[i].queue.as_deref()) {
+                    out[i].queue = c.queue;
+                }
+            }
         }
     }
     out.truncate(MAX_ITEMS);
@@ -351,6 +383,7 @@ mod tests {
             publication: None,
             minutes: None,
             created_day: None,
+            queue: None,
         };
         let m = merge(vec![
             vec![c("a", "m1"), c("b", "m2")],
@@ -362,13 +395,50 @@ mod tests {
     }
 
     #[test]
+    fn merge_tags_highest_priority_queue_keeping_order() {
+        let c = |p: &str, q: Option<&str>| Candidate {
+            path: p.into(),
+            title: p.into(),
+            publication: None,
+            minutes: None,
+            created_day: None,
+            queue: q.map(String::from),
+        };
+        let m = merge(vec![
+            vec![
+                c("a", Some("backlog")),
+                c("b", Some("backlog")),
+                c("c", None),
+                c("d", Some("works")),
+            ],
+            vec![c("a", Some("today")), c("e", Some("today"))],
+            vec![c("b", Some("works")), c("c", Some("backlog")), c("d", None)],
+        ]);
+        let got: Vec<_> = m
+            .iter()
+            .map(|c| (c.path.as_str(), c.queue.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", Some("today")),
+                ("b", Some("works")),
+                ("c", Some("backlog")),
+                ("d", Some("works")),
+                ("e", Some("today"))
+            ]
+        );
+    }
+
+    #[test]
     fn source_specs() {
         assert_eq!(
             parse_source("monthly-reading#Unread|created-desc").unwrap(),
             Source {
                 view_id: "monthly-reading#Unread".into(),
                 per_day: false,
-                created_desc: true
+                created_desc: true,
+                queue: None
             }
         );
         assert!(
@@ -378,8 +448,17 @@ mod tests {
         );
         assert!(parse_source("nohash").is_err());
         assert!(parse_source("a#b|frob").is_err());
+        for q in QUEUES {
+            let s = parse_source(&format!("a#b|day|queue={q}")).unwrap();
+            assert_eq!(s.queue.as_deref(), Some(q));
+        }
+        assert!(parse_source("a#b|queue=later").is_err());
+        assert!(parse_source("a#b|queue=").is_err());
+        assert!(parse_source("a#b|queue=Today").is_err());
         assert!(parse_source("").is_err());
         let d = default_sources();
+        let qs: Vec<_> = d.iter().map(|s| s.queue.as_deref()).collect();
+        assert_eq!(qs, [Some("backlog"), Some("today"), Some("works")]);
         let ids: Vec<_> = d.iter().map(|s| s.view_id.as_str()).collect();
         assert_eq!(
             ids,
