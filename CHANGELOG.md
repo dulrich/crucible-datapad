@@ -4,6 +4,16 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.7.0 — 2026-11-17
+
+- datapad: the dashboard is laid out around reading. A tab bar holds Today, Works, Backlog and Bookshelf, each with its count, over one paged list (title, publication, minutes). Tapping a tab selects it; tapping the selected tab, or "open list", opens that queue.
+- datapad: a sun/moon section replaces the Fleet card and the hourly temperature line. It shows a sun arc (sunrise, solar noon, now, sunset, dawn and dusk, day length) and a drawn moon disc with % lit, waxing or waning, moonrise and moonset, and the next phase. Its data comes from Weather Tracker's full forecast: new `config.json` key `astro_url` (default `http://192.0.2.10:4770/api/forecast`). The device no longer fetches `status_url` or the exporter's `/fleet.json`; an old `status_url` is still accepted and ignored.
+- datapad: token burn is grouped per source (Claude, Fable, each Codex profile), with 5h and weekly side by side and no clipped labels.
+- datapad: the reader has a control bar (Back, mark read, previous/next item in the same queue, Settings). Back from an item returns to the list page holding the last item read.
+- datapad: a Settings view, opened from the dashboard or the reader, holds away mode, light, orientation, reader text size, dashboard density, refresh interval, suspend and USB mode. Choices are saved in `state.json` and beat `config.json`; a USB-mode change applies at the next launch.
+- datapad: the Bookshelf lists the books on the Kindle (from the stock library database, most recently opened first). Tapping one hands the Kindle back and opens the book in the stock reader. Going Back to the Library from that book starts datapad again; Home, another book or a USB plug leaves the stock UI. New internal subcommand `datapad book-wait` (log `/tmp/datapad-book.log`).
+- datapad-feed: each `/reading/index.json` item carries `queue` (`today`, `works` or `backlog`). An item in several lists goes to the first of Today, Works, Backlog. `--source` takes a `|queue=NAME` part, and `probe-views` prints counts per queue. An older device ignores the field.
+
 ## 0.6.2 — 2026-11-17
 
 - datapad: the Kindle no longer goes to sleep while Wi-Fi is still shutting down after a refresh. It now waits until the Wi-Fi driver has unloaded, plus 1 s (about 3 s after a refresh in all), before it sleeps. Sleeping mid-teardown could leave the Wi-Fi chip powered and wedged, so every later refresh failed until a reboot. The log shows `suspend: waiting for wi-fi driver teardown` and then `suspend: wi-fi driver gone after N ms`.
