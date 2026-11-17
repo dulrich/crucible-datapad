@@ -211,24 +211,34 @@ fn event_line(e: &MoonEvent) -> (String, String) {
 
 // ---------- queues ----------
 
-fn entry_queue(e: &ReadingEntry) -> QueueId {
-    match e.queue.as_deref() {
-        Some("today") => QueueId::Today,
-        Some("works") => QueueId::Works,
-        // `None` (old exporter or cache) and any unknown value
-        _ => QueueId::Backlog,
+/// Whether an entry is a member of queue `q`: its `queues` set when non-empty, else its single
+/// `queue`, else Backlog (an unknown value also counts as Backlog).
+fn in_queue(e: &ReadingEntry, q: QueueId) -> bool {
+    fn id(s: &str) -> QueueId {
+        match s {
+            "today" => QueueId::Today,
+            "works" => QueueId::Works,
+            // any unknown value
+            _ => QueueId::Backlog,
+        }
+    }
+    if !e.queues.is_empty() {
+        e.queues.iter().any(|s| id(s) == q)
+    } else {
+        e.queue.as_deref().map_or(QueueId::Backlog, id) == q
     }
 }
 
-/// The index entries of one reading queue, in index order. An entry without a `queue`, or with an
-/// unknown one, is Backlog. The Bookshelf is device-local, so it has no index entries.
+/// The index entries of one reading queue, in index order. Membership is the entry's `queues` set
+/// (an item in Today and Works is in both); an entry without `queues` falls back to `queue`, and
+/// without either is Backlog. The Bookshelf is device-local, so it has no index entries.
 pub fn queue_entries(idx: &ReadingIndex, q: QueueId) -> Vec<&ReadingEntry> {
-    idx.items.iter().filter(|e| entry_queue(e) == q).collect()
+    idx.items.iter().filter(|e| in_queue(e, q)).collect()
 }
 
 /// How many index entries [`queue_entries`] returns.
 pub fn queue_count(idx: &ReadingIndex, q: QueueId) -> usize {
-    idx.items.iter().filter(|e| entry_queue(e) == q).count()
+    idx.items.iter().filter(|e| in_queue(e, q)).count()
 }
 
 struct QRow {
@@ -1234,6 +1244,41 @@ mod tests {
         assert_eq!(ids(QueueId::Backlog), ["b", "d", "f"]);
         assert!(ids(QueueId::Bookshelf).is_empty());
         assert_eq!(queue_count(&idx, QueueId::Backlog), 3);
+    }
+
+    #[test]
+    fn queue_membership_is_the_set_when_present() {
+        let both = |id: &str, q: &[&str]| {
+            let mut e = entry(id, q.first().copied());
+            e.queues = q.iter().map(|s| s.to_string()).collect();
+            e
+        };
+        let idx = ReadingIndex {
+            items: vec![
+                both("a", &["today", "works"]),
+                both("b", &["works", "backlog"]),
+                entry("c", Some("works")),
+                // `queues` wins over a stale `queue`; an unknown member counts as Backlog.
+                {
+                    let mut e = both("d", &["weird"]);
+                    e.queue = Some("today".into());
+                    e
+                },
+                both("e", &["today"]),
+            ],
+        };
+        let ids = |q| {
+            queue_entries(&idx, q)
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(QueueId::Today), ["a", "e"]);
+        assert_eq!(ids(QueueId::Works), ["a", "b", "c"]);
+        assert_eq!(ids(QueueId::Backlog), ["b", "d"]);
+        for q in [QueueId::Today, QueueId::Works, QueueId::Backlog] {
+            assert_eq!(queue_count(&idx, q), ids(q).len(), "{q:?} count = rows");
+        }
     }
 
     #[test]

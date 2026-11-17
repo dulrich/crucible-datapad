@@ -30,7 +30,7 @@ use crate::store::{
     K_WEATHER,
 };
 use crate::sysops::{SystemOps, POWERD};
-use crate::view::{is_stale, View};
+use crate::view::{is_stale, Origin, View};
 
 /// Consecutive wedge-kind failed windows before the status line turns into a restart hint.
 pub const WEDGE_RUN: u32 = 3;
@@ -438,7 +438,9 @@ impl Session {
                 }
             }
         };
-        self.view = std::mem::replace(&mut self.view, View::Dashboard).clamp_index(frame.pages);
+        // The page is clamped here, where the page count is known: a remembered page opens
+        // unclamped (`open_item`) and lands on the last page when the item got shorter.
+        self.view = std::mem::replace(&mut self.view, View::Dashboard).clamp_page(frame.pages);
         self.frame = Some(frame);
     }
 
@@ -522,6 +524,34 @@ impl Session {
             .collect()
     }
 
+    /// Record the open item's page in the page memory (a no-op on any other view). Called when
+    /// the item is left; the caller persists.
+    fn remember_item_page(&mut self) {
+        if let View::Item { item, page, .. } = &self.view {
+            let memo = config::PageMemo {
+                id: item.id.clone(),
+                page: *page,
+                orientation: self.orientation,
+                preset: self.prefs.reader_preset(),
+            };
+            self.prefs.remember_page(memo);
+        }
+    }
+
+    /// The open item is being left (Back, next/prev, Settings, rotation): remember its page and
+    /// persist once. Page turns inside an item never come here.
+    fn leave_item(&mut self) {
+        if matches!(self.view, View::Item { .. }) {
+            self.remember_item_page();
+            self.persist();
+        }
+    }
+
+    /// The session is ending: persist the open item's page with the rest of the state.
+    pub fn on_exit(&mut self) {
+        self.leave_item();
+    }
+
     fn persist(&self) {
         let st = State {
             orientation: self.orientation,
@@ -537,19 +567,26 @@ impl Session {
         }
     }
 
-    /// Open a cached item from the current index page, or from the open item (next/prev keeps
-    /// its queue and index page).
+    /// Open a cached item from the current index page or the dashboard, or from the open item
+    /// (next/prev keeps its queue and origin). The page is the remembered one when it was left
+    /// under this orientation and reader preset, else 0; `render` clamps it to the page count.
     fn open_item(&mut self, item: ReadingItem) {
-        let (queue, from) = match &self.view {
-            View::Index { queue, page } => (*queue, *page),
-            View::Item { queue, from, .. } => (*queue, *from),
-            _ => (self.queue_tab, 0),
+        let (queue, origin) = match &self.view {
+            View::Index { queue, page } => (*queue, Origin::Index(*page)),
+            View::Item { queue, origin, .. } => (*queue, *origin),
+            _ => (self.queue_tab, Origin::Dashboard),
         };
+        // Next/prev leaves the open item.
+        self.leave_item();
+        let page = self
+            .prefs
+            .recall_page(&item.id, self.orientation, self.prefs.reader_preset())
+            .unwrap_or(0);
         self.layout = None;
         self.view = View::Item {
             item: Box::new(item),
-            page: 0,
-            from,
+            page,
+            origin,
             queue,
         };
         self.policy.view_changed();
@@ -578,6 +615,8 @@ impl Session {
 
     /// A rotation: toggle the orientation, restart pagination, persist.
     fn rotate(&mut self) -> Wave {
+        // The page the item was left on, under the orientation that paginated it.
+        self.remember_item_page();
         self.orientation = self.orientation.toggled();
         self.view = std::mem::replace(&mut self.view, View::Dashboard).first_page();
         logf!("rotate: now {:?}", self.orientation);
@@ -673,7 +712,9 @@ impl Session {
                     if item.is_none() {
                         logf!("item {id}: fetch failed; open abandoned");
                     }
-                    if let (Some(item), View::Index { .. } | View::Item { .. }) = (item, &self.view)
+                    // A row tapped on the dashboard opens too (the view is still the dashboard).
+                    if let (Some(item), View::Dashboard | View::Index { .. } | View::Item { .. }) =
+                        (item, &self.view)
                     {
                         self.open_item(item);
                     }
@@ -778,14 +819,20 @@ impl Session {
             Some(Target::Back) if matches!(self.view, View::Item { .. }) => {
                 // The item last shown may sit on another index page than the one it was
                 // opened from (next/prev), so find its page in the queue's current index.
+                self.leave_item();
                 if let View::Item {
-                    item, from, queue, ..
+                    item,
+                    origin,
+                    queue,
+                    ..
                 } = &self.view
                 {
-                    let page = self.index_page_of(*queue, &item.id, *from, now);
-                    self.view = View::Index {
-                        queue: *queue,
-                        page,
+                    self.view = match origin {
+                        Origin::Dashboard => View::Dashboard,
+                        Origin::Index(from) => View::Index {
+                            queue: *queue,
+                            page: self.index_page_of(*queue, &item.id, *from, now),
+                        },
                     };
                     self.policy.view_changed();
                     draw = Some(Wave::Nav);
@@ -856,6 +903,9 @@ impl Session {
                         draw = Some(self.policy.page_turn());
                     }
                 } else if let Some(v) = self.view.navigate(t, self.pages()) {
+                    if matches!(v, View::Settings { .. }) {
+                        self.leave_item();
+                    }
                     self.view = v;
                     self.policy.view_changed();
                     draw = Some(Wave::Nav);
@@ -996,7 +1046,7 @@ mod tests {
             s.view,
             View::Item {
                 page: 0,
-                from: 0,
+                origin: Origin::Index(0),
                 queue: QueueId::Today,
                 ..
             }
@@ -1120,7 +1170,7 @@ mod tests {
         s.view = View::Item {
             item: crate::view::tests::item(),
             page: 0,
-            from: 0,
+            origin: Origin::Index(0),
             queue: QueueId::Today,
         };
         let r = s.on_tap(Some(&Target::MarkRead), Instant::now(), 0, no_drain);
@@ -1246,7 +1296,10 @@ mod tests {
             queue: QueueId::Backlog,
             page: 0,
         };
-        cache_item(s, id);
+        // Keep an item the test cached itself (a long one).
+        if !matches!(s.cache.read::<ReadingItem>(&item_key(id)), Ok(Some(_))) {
+            cache_item(s, id);
+        }
         s.on_tap(
             Some(&Target::ReadingRow(id.into())),
             now,
@@ -1477,7 +1530,13 @@ mod tests {
         }
         assert_eq!(item_id(s), "e30");
         assert!(
-            matches!(&s.view, View::Item { from: 0, .. }),
+            matches!(
+                &s.view,
+                View::Item {
+                    origin: Origin::Index(0),
+                    ..
+                }
+            ),
             "opened from page 0"
         );
         s.on_tap(Some(&Target::Back), now, wall, no_drain);
@@ -1567,6 +1626,341 @@ mod tests {
         );
         assert_eq!((s2.prefs.reader_preset(), s2.refresh_secs()), (2, 900));
         assert!(!s2.suspend_enabled());
+    }
+
+    /// A reading index written to the cache: each entry `(id, queues)` lists every queue it is
+    /// in (`queue` is the first, as the exporter sets it).
+    fn cache_index_sets(s: &Session, entries: &[(&str, &[&str])]) {
+        let items: Vec<_> = entries
+            .iter()
+            .map(|(id, qs)| {
+                serde_json::json!({
+                    "id": id,
+                    "title": format!("Title {id}"),
+                    "fetchedAt": "2026-11-17T00:00:00Z",
+                    "queue": qs[0],
+                    "queues": qs,
+                })
+            })
+            .collect();
+        s.cache
+            .write(
+                K_READING,
+                &serde_json::json!({ "items": items }).to_string(),
+            )
+            .unwrap();
+    }
+
+    fn cache_long_item(s: &Session, id: &str, paragraphs: usize) {
+        let para =
+            "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor.";
+        let blocks: Vec<_> = (0..paragraphs)
+            .map(|_| serde_json::json!({"kind": "paragraph", "text": para}))
+            .collect();
+        let body = serde_json::json!({"id": id, "title": "t", "blocks": blocks}).to_string();
+        s.cache.write(&item_key(id), &body).unwrap();
+    }
+
+    /// A new session on the state file the first one saved (a relaunch), same cache.
+    fn relaunch(t: &T) -> Session {
+        let (st, err) = State::load(&t.dir.join("state.json"));
+        assert_eq!(err, None, "state.json loads");
+        let mut cfg = Config::default();
+        cfg.reading.url = Some("http://h:9/".into());
+        let mut ops = Fake::default();
+        let light = Light::new(&mut ops, true, cfg.light_levels, 1);
+        let (outbox, _) = Outbox::load(&t.dir.join("outbox.json"));
+        Session::new(
+            cfg,
+            Cache::new(t.dir.join("cache")),
+            &st,
+            light,
+            Box::new(ops),
+            Arc::new(Mutex::new(outbox)),
+            t.dir.join("state.json"),
+        )
+    }
+
+    fn item_page(s: &Session) -> usize {
+        match &s.view {
+            View::Item { page, .. } => *page,
+            v => panic!("not an item: {v:?}"),
+        }
+    }
+
+    #[test]
+    fn works_row_on_the_dashboard_fetches_then_opens() {
+        // The reported failure: an uncached Works row tapped on the dashboard fetched the item
+        // but `on_net` only opened it from an index or item view, so nothing ever opened.
+        let mut t = session("dashworks");
+        let s = &mut t.s;
+        let (now, wall) = (Instant::now(), now_secs());
+        cache_index_sets(
+            s,
+            &[
+                ("t1", &["today"]),
+                ("w1", &["works"]),
+                ("w2", &["works"]),
+                ("b1", &["backlog"]),
+            ],
+        );
+        s.queue_tab = QueueId::Works;
+        assert_eq!(s.view, View::Dashboard);
+        let r = s.on_tap(Some(&Target::ReadingRow("w2".into())), now, wall, no_drain);
+        assert_eq!(r.net, [NetCmd::Fetch("w2".into())]);
+        assert_eq!(s.pending.as_deref(), Some("w2"));
+        cache_item(s, "w2");
+        let r = s.on_net(NetDone::Fetched {
+            id: "w2".into(),
+            ok: true,
+        });
+        assert_eq!(r.draws.len(), 1);
+        assert_eq!(item_id(s), "w2");
+        assert!(matches!(
+            &s.view,
+            View::Item {
+                origin: Origin::Dashboard,
+                queue: QueueId::Works,
+                ..
+            }
+        ));
+        s.on_tap(Some(&Target::Back), now, wall, no_drain);
+        assert_eq!(s.view, View::Dashboard);
+        // A failed fetch leaves the dashboard as it was.
+        s.on_tap(Some(&Target::ReadingRow("w1".into())), now, wall, no_drain);
+        s.on_net(NetDone::Fetched {
+            id: "w1".into(),
+            ok: false,
+        });
+        assert_eq!(s.view, View::Dashboard);
+    }
+
+    #[test]
+    fn dashboard_row_opens_and_back_returns_to_the_dashboard_for_each_queue() {
+        let mut t = session("dashrows");
+        let s = &mut t.s;
+        let (now, wall) = (Instant::now(), now_secs());
+        cache_index_sets(
+            s,
+            &[("t1", &["today"]), ("w1", &["works"]), ("b1", &["backlog"])],
+        );
+        for id in ["t1", "w1", "b1"] {
+            cache_item(s, id);
+        }
+        for (q, id) in [
+            (QueueId::Today, "t1"),
+            (QueueId::Works, "w1"),
+            (QueueId::Backlog, "b1"),
+        ] {
+            s.view = View::Dashboard;
+            s.queue_tab = q;
+            s.on_tap(Some(&Target::ReadingRow(id.into())), now, wall, no_drain);
+            assert_eq!(item_id(s), id, "{q:?} row opens");
+            assert!(matches!(
+                &s.view,
+                View::Item { origin: Origin::Dashboard, queue, .. } if *queue == q
+            ));
+            let r = s.on_tap(Some(&Target::Back), now, wall, no_drain);
+            assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+            assert_eq!((&s.view, s.queue_tab), (&View::Dashboard, q), "{q:?} back");
+        }
+    }
+
+    #[test]
+    fn overlapping_items_show_in_both_queues_and_navigate_within_each() {
+        let mut t = session("overlap");
+        let s = &mut t.s;
+        let wall = now_secs();
+        cache_index_sets(
+            s,
+            &[
+                ("a", &["today", "works"]),
+                ("b", &["works"]),
+                ("c", &["today"]),
+                ("d", &["works", "backlog"]),
+            ],
+        );
+        let idx = s.reading_feed(wall);
+        let idx = idx.value().unwrap();
+        assert_eq!(ui::queue_count(idx, QueueId::Today), 2);
+        assert_eq!(ui::queue_count(idx, QueueId::Works), 3);
+        assert_eq!(ui::queue_count(idx, QueueId::Backlog), 1);
+        // The index pages and next/prev order both follow the set.
+        assert_eq!(s.queue_order(QueueId::Today, None, wall), ["a", "c"]);
+        assert_eq!(s.queue_order(QueueId::Works, None, wall), ["a", "b", "d"]);
+        assert_eq!(s.queue_order(QueueId::Backlog, None, wall), ["d"]);
+        let rows = |s: &Session, q| {
+            let mut f = s.index_frame(q, 0, wall);
+            f.targets
+                .retain(|(_, t)| matches!(t, Target::ReadingRow(_)));
+            f.targets.len()
+        };
+        assert_eq!((rows(s, QueueId::Today), rows(s, QueueId::Works)), (2, 3));
+        // "a" opened in Works neighbours "b"; opened in Today it neighbours "c".
+        for (q, next) in [(QueueId::Works, "b"), (QueueId::Today, "c")] {
+            s.view = View::Item {
+                item: Box::new(
+                    serde_json::from_value(serde_json::json!({"id":"a","title":"t","blocks":[]}))
+                        .unwrap(),
+                ),
+                page: 0,
+                origin: Origin::Dashboard,
+                queue: q,
+            };
+            assert_eq!(s.neighbour(1, wall).as_deref(), Some(next), "{q:?}");
+            assert_eq!(s.neighbour(-1, wall), None);
+        }
+    }
+
+    #[test]
+    fn next_prev_from_the_dashboard_keeps_the_origin() {
+        let mut t = session("dashnext");
+        let s = &mut t.s;
+        let (now, wall) = (Instant::now(), now_secs());
+        cache_index_sets(s, &[("a", &["works"]), ("b", &["works"])]);
+        cache_item(s, "a");
+        cache_item(s, "b");
+        s.queue_tab = QueueId::Works;
+        s.on_tap(Some(&Target::ReadingRow("a".into())), now, wall, no_drain);
+        s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
+        assert_eq!(item_id(s), "b");
+        assert!(matches!(
+            &s.view,
+            View::Item {
+                origin: Origin::Dashboard,
+                ..
+            }
+        ));
+        // Settings from the item and Back returns to it, origin intact.
+        let before = s.view.clone();
+        s.on_tap(Some(&Target::Settings), now, wall, no_drain);
+        s.on_tap(Some(&Target::Back), now, wall, no_drain);
+        assert_eq!(s.view, before);
+        s.on_tap(Some(&Target::Back), now, wall, no_drain);
+        assert_eq!(s.view, View::Dashboard);
+    }
+
+    #[test]
+    fn item_page_is_remembered_across_back_and_a_relaunch() {
+        let mut t = session("pagemem");
+        let (now, wall) = (Instant::now(), now_secs());
+        {
+            let s = &mut t.s;
+            cache_long_item(s, "long", 60);
+            cache_item(s, "other");
+            open(s, "long");
+            s.render(wall);
+            assert!(s.pages() > 3, "multi-page fixture");
+            assert_eq!(item_page(s), 0, "no memory yet: page 0");
+            s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(3);
+            // Back records the page; a reopen in the same session restores it.
+            s.on_tap(Some(&Target::Back), now, wall, no_drain);
+            open(s, "long");
+            assert_eq!(item_page(s), 3);
+            // Turning pages inside the item writes nothing: the file still has page 3.
+            s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(5);
+            let on_disk = State::load(&t.dir.join("state.json")).0;
+            assert_eq!(on_disk.pages.last().map(|m| m.page), Some(3));
+            // Leaving through Settings records the new page.
+            s.on_tap(Some(&Target::Settings), now, wall, no_drain);
+            assert_eq!(
+                State::load(&t.dir.join("state.json"))
+                    .0
+                    .pages
+                    .last()
+                    .map(|m| m.page),
+                Some(5)
+            );
+            // Session exit with the item open records its page too.
+            s.on_tap(Some(&Target::Back), now, wall, no_drain);
+            s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(4);
+            s.on_exit();
+        }
+        let mut s2 = relaunch(&t);
+        open(&mut s2, "long");
+        assert_eq!(item_page(&s2), 4, "restored after a relaunch");
+        assert_eq!(s2.prefs.pages.len(), 1, "one entry per item");
+        // A different item has no memory.
+        open(&mut s2, "other");
+        assert_eq!(item_page(&s2), 0);
+    }
+
+    #[test]
+    fn next_and_rotation_record_the_page_left() {
+        let mut t = session("pageleave");
+        let s = &mut t.s;
+        let (now, wall) = (Instant::now(), now_secs());
+        cache_index_sets(s, &[("a", &["works"]), ("b", &["works"])]);
+        cache_long_item(s, "a", 60);
+        cache_item(s, "b");
+        s.queue_tab = QueueId::Works;
+        s.on_tap(Some(&Target::ReadingRow("a".into())), now, wall, no_drain);
+        s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(2);
+        s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
+        assert_eq!(item_id(s), "b");
+        assert_eq!(
+            s.prefs.recall_page("a", Orientation::Portrait, 1),
+            Some(2),
+            "next recorded the page left"
+        );
+        // Rotation records the page under the orientation that paginated it.
+        s.on_tap(Some(&Target::PrevItem), now, wall, no_drain);
+        assert_eq!((item_id(s), item_page(s)), ("a", 2));
+        s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(4);
+        s.on_tap(Some(&Target::Rotate), now, wall, no_drain);
+        assert_eq!(s.orientation, Orientation::Landscape);
+        assert_eq!(item_page(s), 0);
+        assert_eq!(s.prefs.recall_page("a", Orientation::Portrait, 1), Some(4));
+        assert_eq!(s.prefs.recall_page("a", Orientation::Landscape, 1), None);
+    }
+
+    #[test]
+    fn remembered_page_clamps_when_the_item_got_shorter() {
+        let mut t = session("pageclamp");
+        let s = &mut t.s;
+        cache_long_item(s, "short", 60);
+        s.prefs.remember_page(config::PageMemo {
+            id: "short".into(),
+            page: 500,
+            orientation: Orientation::Portrait,
+            preset: s.prefs.reader_preset(),
+        });
+        open(s, "short");
+        assert_eq!(item_page(s), 500, "stored as remembered; clamped at render");
+        s.render(now_secs());
+        let last = s.pages() - 1;
+        assert!(last > 0 && last < 500);
+        assert_eq!(item_page(s), last, "clamped to the last page");
+    }
+
+    #[test]
+    fn no_page_restore_after_an_orientation_or_preset_change() {
+        let mut t = session("pagemismatch");
+        let s = &mut t.s;
+        cache_long_item(s, "long", 60);
+        let memo = |o, preset| config::PageMemo {
+            id: "long".into(),
+            page: 3,
+            orientation: o,
+            preset,
+        };
+        // Left in landscape; reopened in portrait.
+        s.prefs.remember_page(memo(Orientation::Landscape, 1));
+        open(s, "long");
+        assert_eq!(item_page(s), 0, "orientation differs");
+        // Left under another preset.
+        s.prefs.remember_page(memo(Orientation::Portrait, 2));
+        open(s, "long");
+        assert_eq!(item_page(s), 0, "preset differs");
+        // Same orientation and preset restores.
+        s.prefs.remember_page(memo(Orientation::Portrait, 1));
+        open(s, "long");
+        assert_eq!(item_page(s), 3);
+        // A preset change in Settings stops the restore on the next open.
+        s.view = View::Dashboard;
+        s.prefs.reader_size = Some(2);
+        open(s, "long");
+        assert_eq!(item_page(s), 0);
     }
 
     #[test]

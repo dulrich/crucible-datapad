@@ -8,6 +8,15 @@ use ui::{Frame, QueueId, ReadingItem, Target};
 use crate::coalesce;
 use crate::input::{Dir, Gesture};
 
+/// Where an item was opened from, which Back returns to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// A dashboard queue row: Back returns to the dashboard.
+    Dashboard,
+    /// An index page: Back returns to that queue's index (re-found when next/prev moved).
+    Index(usize),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
     Dashboard,
@@ -15,12 +24,12 @@ pub enum View {
         queue: QueueId,
         page: usize,
     },
-    /// `from` is the index page the item was opened from (Back returns there unless the session
-    /// recomputes it after next/prev); `queue` is the queue it was opened from.
+    /// `origin` is where the item was opened from (Back returns there; next/prev keeps it, and
+    /// the session recomputes an index origin's page); `queue` is the queue it was opened from.
     Item {
         item: Box<ReadingItem>,
         page: usize,
-        from: usize,
+        origin: Origin,
         queue: QueueId,
     },
     /// Settings, opened from the dashboard or an item; Back returns to `from` exactly.
@@ -43,11 +52,14 @@ impl View {
         match self {
             View::Index { queue, .. } => View::Index { queue, page },
             View::Item {
-                item, from, queue, ..
+                item,
+                origin,
+                queue,
+                ..
             } => View::Item {
                 item,
                 page,
-                from,
+                origin,
                 queue,
             },
             v => v,
@@ -65,13 +77,13 @@ impl View {
         }
     }
 
-    /// An index view's page clamped to the rendered page count (other views unchanged).
-    pub fn clamp_index(self, pages: usize) -> View {
+    /// An index or item view's page clamped to the rendered page count (other views unchanged).
+    pub fn clamp_page(self, pages: usize) -> View {
         match self {
-            View::Index { queue, page } => View::Index {
-                queue,
-                page: page.min(pages.max(1) - 1),
-            },
+            View::Index { .. } | View::Item { .. } => {
+                let page = self.page().min(pages.max(1) - 1);
+                self.with_page(page)
+            }
             v => v,
         }
     }
@@ -100,9 +112,12 @@ impl View {
             }),
             (View::Settings { from }, Target::Back) => Some((**from).clone()),
             (View::Index { .. }, Target::Back) => Some(View::Dashboard),
-            (View::Item { from, queue, .. }, Target::Back) => Some(View::Index {
-                queue: *queue,
-                page: *from,
+            (View::Item { origin, queue, .. }, Target::Back) => Some(match origin {
+                Origin::Dashboard => View::Dashboard,
+                Origin::Index(page) => View::Index {
+                    queue: *queue,
+                    page: *page,
+                },
             }),
             (View::Index { .. } | View::Item { .. }, Target::PrevPage | Target::NextPage) => self
                 .turned_page(target, pages)
@@ -202,7 +217,7 @@ pub(crate) mod tests {
         let it = View::Item {
             item: item(),
             page: 0,
-            from: 0,
+            origin: Origin::Index(0),
             queue: QueueId::Today,
         };
         assert_eq!(it.navigate(&Target::NextPage, 1), None);
@@ -217,7 +232,7 @@ pub(crate) mod tests {
         let from2 = View::Item {
             item: item(),
             page: 1,
-            from: 2,
+            origin: Origin::Index(2),
             queue: QueueId::Today,
         };
         let back = from2.navigate(&Target::Back, 4);
@@ -236,13 +251,13 @@ pub(crate) mod tests {
         let far = View::Item {
             item: item(),
             page: 0,
-            from: 5,
+            origin: Origin::Index(5),
             queue: QueueId::Today,
         }
         .navigate(&Target::Back, 1)
         .unwrap();
         assert_eq!(
-            far.clamp_index(3),
+            far.clamp_page(3),
             View::Index {
                 queue: QueueId::Today,
                 page: 2
@@ -253,13 +268,59 @@ pub(crate) mod tests {
                 queue: QueueId::Today,
                 page: 1
             }
-            .clamp_index(3),
+            .clamp_page(3),
             View::Index {
                 queue: QueueId::Today,
                 page: 1
             }
         );
-        assert_eq!(View::Dashboard.clamp_index(3), View::Dashboard);
+        assert_eq!(View::Dashboard.clamp_page(3), View::Dashboard);
+    }
+
+    #[test]
+    fn item_origin_dashboard_back_next_prev_and_settings() {
+        let it = View::Item {
+            item: item(),
+            page: 1,
+            origin: Origin::Dashboard,
+            queue: QueueId::Works,
+        };
+        assert_eq!(it.navigate(&Target::Back, 4), Some(View::Dashboard));
+        // Next/prev keeps the origin, and Back still lands on the dashboard.
+        let next = it.navigate(&Target::NextPage, 4).unwrap();
+        assert!(matches!(
+            next,
+            View::Item {
+                page: 2,
+                origin: Origin::Dashboard,
+                ..
+            }
+        ));
+        assert_eq!(next.navigate(&Target::Back, 4), Some(View::Dashboard));
+        // Settings opened from the item and closed with Back returns it, origin intact.
+        let s = next.navigate(&Target::Settings, 4).unwrap();
+        assert_eq!(s.navigate(&Target::Back, 4), Some(next));
+        // Rotation resets the page, not the origin.
+        assert!(matches!(
+            it.first_page(),
+            View::Item {
+                page: 0,
+                origin: Origin::Dashboard,
+                ..
+            }
+        ));
+        // A remembered page beyond the page count clamps for an item too.
+        assert_eq!(
+            View::Item {
+                item: item(),
+                page: 9,
+                origin: Origin::Dashboard,
+                queue: QueueId::Works,
+            }
+            .clamp_page(3)
+            .page(),
+            2
+        );
     }
 
     #[test]
@@ -286,7 +347,7 @@ pub(crate) mod tests {
         let it = View::Item {
             item: item(),
             page: 3,
-            from: 1,
+            origin: Origin::Index(1),
             queue: QueueId::Works,
         };
         let s = it.navigate(&Target::Settings, 5).unwrap();
@@ -297,7 +358,7 @@ pub(crate) mod tests {
         assert!(matches!(
             back,
             View::Item {
-                from: 1,
+                origin: Origin::Index(1),
                 queue: QueueId::Works,
                 ..
             }
@@ -320,7 +381,7 @@ pub(crate) mod tests {
         let v = View::Item {
             item: item(),
             page: 5,
-            from: 2,
+            origin: Origin::Index(2),
             queue: QueueId::Today,
         }
         .first_page();
@@ -328,7 +389,7 @@ pub(crate) mod tests {
             v,
             View::Item {
                 page: 0,
-                from: 2,
+                origin: Origin::Index(2),
                 queue: QueueId::Today,
                 ..
             }

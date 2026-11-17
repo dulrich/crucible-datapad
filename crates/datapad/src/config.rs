@@ -480,6 +480,20 @@ pub struct State {
     pub suspend: Option<bool>,
     /// `"button"` or `"handback"` as in `config.json` (resolved once per launch, see [`resolve_usb`]).
     pub usb_mode: Option<String>,
+    /// Page memory: where each recently left item stood, oldest leave first (see [`PageMemo`]).
+    pub pages: Vec<PageMemo>,
+}
+
+/// How many items the page memory keeps (the most recently left).
+pub const PAGE_MEMORY_MAX: usize = 64;
+
+/// Where an item was left: its page, under the orientation and reader preset that paginated it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageMemo {
+    pub id: String,
+    pub page: usize,
+    pub orientation: Orientation,
+    pub preset: u8,
 }
 
 pub const READER_DEFAULT: u8 = 1;
@@ -497,6 +511,7 @@ impl Default for State {
             refresh_min: None,
             suspend: None,
             usb_mode: None,
+            pages: Vec::new(),
         }
     }
 }
@@ -520,6 +535,36 @@ struct StateFile {
     suspend: serde_json::Value,
     #[serde(default)]
     usb_mode: serde_json::Value,
+    // Raw: a malformed page map drops only the map, never the file.
+    #[serde(default)]
+    pages: serde_json::Value,
+}
+
+/// The page memory of a raw `pages` value (an array, oldest first); anything else, and any
+/// malformed entry, is dropped. The newest [`PAGE_MEMORY_MAX`] are kept.
+fn parse_pages(v: &serde_json::Value) -> Vec<PageMemo> {
+    let Some(a) = v.as_array() else {
+        return Vec::new();
+    };
+    let mut out: Vec<PageMemo> = a
+        .iter()
+        .filter_map(|e| {
+            Some(PageMemo {
+                id: e.get("id")?.as_str()?.to_string(),
+                page: usize::try_from(e.get("page")?.as_u64()?).ok()?,
+                orientation: match e.get("o")?.as_str()? {
+                    "portrait" => Orientation::Portrait,
+                    "landscape" => Orientation::Landscape,
+                    _ => return None,
+                },
+                preset: u8::try_from(e.get("preset")?.as_u64()?).ok()?,
+            })
+        })
+        .collect();
+    if out.len() > PAGE_MEMORY_MAX {
+        out.drain(..out.len() - PAGE_MEMORY_MAX);
+    }
+    out
 }
 
 /// A JSON number that is a valid index below `len`.
@@ -577,7 +622,26 @@ impl State {
                 .filter(|m| ui::REFRESH_CHOICES_MIN.contains(m)),
             suspend: f.suspend.as_bool(),
             usb_mode: f.usb_mode.as_str().map(str::to_string),
+            pages: parse_pages(&f.pages),
         })
+    }
+
+    /// Record where an item was left: the newest leave goes last, the same id replaces its older
+    /// entry, and only the newest [`PAGE_MEMORY_MAX`] are kept.
+    pub fn remember_page(&mut self, memo: PageMemo) {
+        self.pages.retain(|m| m.id != memo.id);
+        self.pages.push(memo);
+        if self.pages.len() > PAGE_MEMORY_MAX {
+            self.pages.drain(..self.pages.len() - PAGE_MEMORY_MAX);
+        }
+    }
+
+    /// The remembered page of `id`, only when it was left under this orientation and preset.
+    pub fn recall_page(&self, id: &str, orientation: Orientation, preset: u8) -> Option<usize> {
+        self.pages
+            .iter()
+            .find(|m| m.id == id && m.orientation == orientation && m.preset == preset)
+            .map(|m| m.page)
     }
 
     /// The mode in force: the persisted pick, else the configured default.
@@ -622,6 +686,24 @@ impl State {
         }
         if let Some(v) = &self.usb_mode {
             extra += &format!(",\"usb_mode\":{}", serde_json::Value::from(v.as_str()));
+        }
+        if !self.pages.is_empty() {
+            let a: Vec<serde_json::Value> = self
+                .pages
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.id,
+                        "page": m.page,
+                        "o": match m.orientation {
+                            Orientation::Portrait => "portrait",
+                            Orientation::Landscape => "landscape",
+                        },
+                        "preset": m.preset,
+                    })
+                })
+                .collect();
+            extra += &format!(",\"pages\":{}", serde_json::Value::from(a));
         }
         format!(
             "{{\"orientation\":\"{o}\",\"light\":{},\"away_next\":{}{mode}{extra}}}\n",
@@ -842,6 +924,59 @@ mod tests {
             assert!(e.is_some());
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn memo(id: &str, page: usize, o: Orientation, preset: u8) -> PageMemo {
+        PageMemo {
+            id: id.into(),
+            page,
+            orientation: o,
+            preset,
+        }
+    }
+
+    #[test]
+    fn page_memory_is_lru_bounded_and_round_trips() {
+        let mut st = State::default();
+        for i in 0..(PAGE_MEMORY_MAX + 5) {
+            st.remember_page(memo(&format!("i{i}"), i, Orientation::Portrait, 1));
+        }
+        assert_eq!(st.pages.len(), PAGE_MEMORY_MAX);
+        assert_eq!(st.pages[0].id, "i5", "the oldest leaves are evicted");
+        // Leaving an id again moves it to the newest slot and replaces its page.
+        st.remember_page(memo("i5", 99, Orientation::Landscape, 2));
+        assert_eq!(st.pages.len(), PAGE_MEMORY_MAX);
+        assert_eq!(st.pages.last().unwrap().page, 99);
+        assert_eq!(st.pages[0].id, "i6");
+        assert_eq!(st.recall_page("i5", Orientation::Landscape, 2), Some(99));
+        assert_eq!(st.recall_page("i5", Orientation::Portrait, 2), None);
+        assert_eq!(st.recall_page("i5", Orientation::Landscape, 1), None);
+        assert_eq!(st.recall_page("zzz", Orientation::Landscape, 2), None);
+        assert_eq!(State::parse(&st.to_json()), Some(st));
+    }
+
+    #[test]
+    fn old_state_without_a_page_map_loads_and_a_bad_map_drops_only_the_map() {
+        let old =
+            State::parse(r#"{"orientation":"landscape","light":1,"away_next":3,"reader_size":2}"#)
+                .unwrap();
+        assert_eq!(old.pages, Vec::new());
+        assert_eq!((old.light, old.away_next, old.reader_size), (1, 3, Some(2)));
+        for bad in [r#""x""#, "5", r#"{"a":1}"#, r#"[1,"a",{"id":"q"}]"#] {
+            let t = format!(
+                r#"{{"orientation":"portrait","light":2,"away_next":9,"density":0,"pages":{bad}}}"#
+            );
+            let s = State::parse(&t).unwrap();
+            assert_eq!(s.pages, Vec::new(), "{bad}");
+            assert_eq!((s.light, s.away_next, s.density), (2, 9, Some(0)), "{bad}");
+        }
+        // A good entry beside a malformed one survives.
+        let s = State::parse(
+            r#"{"orientation":"portrait","light":0,"pages":[{"id":"a"},
+            {"id":"b","page":2,"o":"landscape","preset":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(s.pages, vec![memo("b", 2, Orientation::Landscape, 1)]);
     }
 
     #[test]

@@ -234,6 +234,8 @@ const USB_JOIN_BOUND: Duration = Duration::from_secs(3);
 /// process), then a bounded net shutdown that never leaves a window's Wi-Fi on; the caller returns the
 /// normal exit code so `run()` restores and `finish()`es.
 fn usb_hand_back(s: &mut Session, net: &mut NetHandle) -> i32 {
+    // The open item's page goes into state.json before the marker (nothing writes after it).
+    s.on_exit();
     if let Err(e) = lifecycle::mark_handback() {
         lifecycle::usb_log(&format!("usb host: marker FAILED: {e}"));
     }
@@ -313,6 +315,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
     loop {
         if STOP.load(Ordering::SeqCst) {
             logf!("signal received, exiting");
+            s.on_exit();
             return 0;
         }
         let timeout = if rec.is_down() {
@@ -393,6 +396,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
             // The exit corner stays live while away: it is the safety hatch.
             Some(Gesture::Exit) => {
                 logf!("exit gesture");
+                s.on_exit();
                 return 0;
             }
             Some(g) if s.light.away() => logf!("away: ignoring {g:?}"),
@@ -441,6 +445,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                     return usb_hand_back(&mut s, &mut net);
                 }
                 if let Some(path) = s.book_requested.take() {
+                    s.on_exit();
                     // The open happens in run() after finish(); the net worker joins here first.
                     crate::bookshelf::request_open(&path);
                     logf!("bookshelf: ending the session to open {path}; joining the net worker");
