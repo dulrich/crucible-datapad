@@ -351,6 +351,7 @@ impl Session {
             refresh: refresh as u8,
             suspend: self.suspend_enabled(),
             usb_mode: u8::from(usb == config::UsbMode::Handback),
+            burn_style: self.prefs.burn_style().index(),
         }
     }
 
@@ -375,6 +376,8 @@ impl Session {
             light: self.light.selected(),
             busy: self.busy,
             usb: crate::usb::link().control(self.cfg.usb),
+            utc_offset: clock::utc_offset(now),
+            burn_style: self.prefs.burn_style(),
         }
     }
 
@@ -857,6 +860,11 @@ impl Session {
             }
             Some(Target::SetSuspend(on)) => {
                 self.prefs.suspend = Some(*on);
+                self.persist();
+                draw = Some(Wave::Nav);
+            }
+            Some(Target::SetBurnStyle(i)) if ui::BurnStyle::from_index(*i).is_some() => {
+                self.prefs.burn_style = Some(*i);
                 self.persist();
                 draw = Some(Wave::Nav);
             }
@@ -1573,6 +1581,10 @@ mod tests {
         tap(s, Target::SetRefresh(0));
         tap(s, Target::SetSuspend(false));
         tap(s, Target::SetUsbMode(1));
+        assert_eq!(s.settings_input().burn_style, 0, "default Arc");
+        let r = tap(s, Target::SetBurnStyle(2));
+        assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+        assert_eq!(s.dashboard_input(0).burn_style, ui::BurnStyle::Bars);
         let launch_usb = s.cfg.usb;
         assert_eq!(s.refresh_secs(), 900, "15 min");
         assert_eq!(
@@ -1589,6 +1601,9 @@ mod tests {
         tap(s, Target::SetReaderSize(3));
         tap(s, Target::SetRefresh(3));
         tap(s, Target::SetUsbMode(2));
+        let r = tap(s, Target::SetBurnStyle(3));
+        assert!(r.draws.is_empty(), "out of range burn style");
+        assert_eq!(s.prefs.burn_style, Some(2));
         assert_eq!(s.prefs.reader_size, Some(2));
         assert_eq!(s.prefs.refresh_min, Some(15));
         let (st, err) = State::load(&s.state_path);
@@ -1598,6 +1613,7 @@ mod tests {
             (Some(2), Some(0), Some(15), Some(false))
         );
         assert_eq!(st.usb_mode.as_deref(), Some("handback"));
+        assert_eq!(st.burn_style, Some(2), "burn style persisted");
         // The Settings frame shows the new values.
         let i = s.settings_input();
         assert_eq!(
@@ -1626,6 +1642,8 @@ mod tests {
         );
         assert_eq!((s2.prefs.reader_preset(), s2.refresh_secs()), (2, 900));
         assert!(!s2.suspend_enabled());
+        assert_eq!(s2.settings_input().burn_style, 2, "burn style round trip");
+        assert_eq!(s2.dashboard_input(0).burn_style, ui::BurnStyle::Bars);
     }
 
     /// A reading index written to the cache: each entry `(id, queues)` lists every queue it is

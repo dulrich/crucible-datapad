@@ -3,14 +3,38 @@
 
 use crate::controls::{outline_button, seg_control};
 use crate::text::{Fonts, Weight};
-use crate::{size, Frame, Orientation, Target, DENSITIES, READER_SIZES, REFRESH_CHOICES_MIN};
+use crate::{
+    size, BurnStyle, Frame, Orientation, Target, DENSITIES, READER_SIZES, REFRESH_CHOICES_MIN,
+};
 use screen::{Rect, Surface};
 
 const M: i32 = 40;
 const TOP: i32 = 176;
-/// Vertical pitch of one setting (label line + 72 px control).
-const PITCH: i32 = 140;
+/// Vertical pitch of one setting (label line + 72 px control, 14 px apart).
+const PITCH: i32 = 128;
 const CTL_H: i32 = 72;
+/// Offset of a control's top from its label baseline row.
+const CTL_DY: i32 = 42;
+/// Controls in the first landscape column (the rest go in the second).
+const LANDSCAPE_PER_COL: usize = 5;
+/// Gap from the last control row's pitch cell to the footer baseline.
+const FOOT_GAP: i32 = 24;
+
+/// Number of controls Settings lays out.
+const CONTROLS: usize = 9;
+
+/// Controls per column: one column in portrait, two in landscape.
+fn per_col(orientation: Orientation) -> usize {
+    match orientation {
+        Orientation::Portrait => CONTROLS,
+        Orientation::Landscape => LANDSCAPE_PER_COL,
+    }
+}
+
+/// Baseline of the footer note.
+fn foot_y(orientation: Orientation) -> i32 {
+    TOP + per_col(orientation) as i32 * PITCH + FOOT_GAP
+}
 
 /// The values Settings shows as selected (indices as in the matching `Target`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,9 +54,11 @@ pub struct SettingsInput {
     pub suspend: bool,
     /// 0 button, 1 handback.
     pub usb_mode: u8,
+    /// Index into [`BurnStyle::ALL`] (0 Arc, 1 Ring, 2 Bars).
+    pub burn_style: u8,
 }
 
-/// Draw Settings for `orientation`: portrait stacks the eight controls in one column, landscape
+/// Draw Settings for `orientation`: portrait stacks the nine controls in one column, landscape
 /// in two. A value outside a control's range leaves every segment of it unselected.
 pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) -> Frame {
     let (w, h) = size(orientation);
@@ -101,6 +127,14 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             Box::new(Target::SetDensity),
         ),
         (
+            "Token burn style",
+            "",
+            BurnStyle::LABELS.to_vec(),
+            vec![28.0; 3],
+            sel(input.burn_style),
+            Box::new(Target::SetBurnStyle),
+        ),
+        (
             "Refresh interval",
             "",
             refresh,
@@ -127,10 +161,12 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
     ];
 
     let landscape = orientation == Orientation::Landscape;
-    let (col_w, per_col) = if landscape {
-        ((wi - 3 * M) / 2, 4)
+    debug_assert_eq!(rows.len(), CONTROLS);
+    let per_col = per_col(orientation);
+    let col_w = if landscape {
+        (wi - 3 * M) / 2
     } else {
-        (wi - 2 * M, rows.len())
+        wi - 2 * M
     };
     for (n, (label, note, labels, px, selected, mk)) in rows.iter().enumerate() {
         let (col, row) = (n / per_col, n % per_col);
@@ -143,14 +179,14 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
         targets.extend(seg_control(
             &mut s,
             fonts,
-            Rect::new(x, y + 42, col_w as u32, CTL_H as u32),
+            Rect::new(x, y + CTL_DY, col_w as u32, CTL_H as u32),
             labels,
             px,
             *selected,
             mk,
         ));
     }
-    let foot_y = TOP + per_col as i32 * PITCH + 24;
+    let foot_y = foot_y(orientation);
     fonts.draw(
         &mut s,
         Weight::Regular,
@@ -166,5 +202,70 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
         dynamic: Vec::new(),
         targets,
         pages: 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All nine controls and the footer sit inside the frame with a 32 px margin, in both
+    /// orientations, and every segment hit-tests to its own target.
+    #[test]
+    fn nine_controls_and_footer_fit_both_orientations() {
+        let f = Fonts::embedded();
+        let input = SettingsInput {
+            away_mode: 0,
+            light: 0,
+            orientation: 0,
+            reader_size: 1,
+            density: 1,
+            refresh: 0,
+            suspend: true,
+            usb_mode: 0,
+            burn_style: 0,
+        };
+        for o in [Orientation::Portrait, Orientation::Landscape] {
+            let fr = settings(&f, &input, o);
+            let (w, h) = fr.size();
+            let (w, h) = (w as i32, h as i32);
+            let mut burn = 0;
+            for (r, t) in &fr.targets {
+                assert!(r.x >= 32 && r.y >= 32, "{o:?} {t:?} {r:?}");
+                assert!(r.x + r.w as i32 <= w - 32, "{o:?} {t:?} {r:?}");
+                assert!(r.y + r.h as i32 <= h - 32, "{o:?} {t:?} {r:?}");
+                if matches!(t, Target::SetBurnStyle(_)) {
+                    burn += 1;
+                }
+                let (cx, cy) = (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+                assert_eq!(
+                    crate::hit_test(&fr, cx, cy).as_ref(),
+                    Some(t),
+                    "{o:?} {t:?}"
+                );
+            }
+            assert_eq!(burn, 3, "{o:?}");
+            let last_bottom = fr
+                .targets
+                .iter()
+                .map(|(r, _)| r.y + r.h as i32)
+                .max()
+                .unwrap();
+            let foot = foot_y(o);
+            assert!(
+                foot > last_bottom,
+                "{o:?} footer {foot} under controls {last_bottom}"
+            );
+            assert!(
+                foot + 8 <= h - 32,
+                "{o:?} footer baseline {foot} in frame {h}"
+            );
+            // 9 controls: 5+3+2+3+2+3+3+2+2 segments, plus Back
+            assert_eq!(
+                fr.targets.len(),
+                5 + 3 + 2 + 3 + 2 + 3 + 3 + 2 + 2 + 1,
+                "{o:?}"
+            );
+        }
     }
 }

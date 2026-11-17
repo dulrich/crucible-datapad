@@ -50,6 +50,16 @@ pub fn set_tz(tz: &str) {
 }
 
 pub fn local(unix: u64) -> Local {
+    localtime(unix).0
+}
+
+/// Local time's offset from UTC at `unix`, in seconds east (the zone's `tm_gmtoff`, DST included);
+/// 0 when the conversion fails.
+pub fn utc_offset(unix: u64) -> i64 {
+    localtime(unix).1
+}
+
+fn localtime(unix: u64) -> (Local, i64) {
     let t = unix as i64;
     let mut tm = Tm {
         tm_sec: 0,
@@ -68,7 +78,7 @@ pub fn local(unix: u64) -> Local {
     // returned pointer (== &mut tm or null) is only null-checked.
     let r = unsafe { localtime_r(&t, &mut tm) };
     if r.is_null() {
-        return Local {
+        let epoch = Local {
             year: 1970,
             month: 1,
             day: 1,
@@ -77,8 +87,9 @@ pub fn local(unix: u64) -> Local {
             second: 0,
             weekday: 4,
         };
+        return (epoch, 0);
     }
-    Local {
+    let l = Local {
         year: tm.tm_year + 1900,
         month: (tm.tm_mon + 1).clamp(1, 12) as u32,
         day: tm.tm_mday.max(1) as u32,
@@ -86,7 +97,11 @@ pub fn local(unix: u64) -> Local {
         minute: tm.tm_min.max(0) as u32,
         second: tm.tm_sec.max(0) as u32,
         weekday: tm.tm_wday.rem_euclid(7) as u32,
-    }
+    };
+    // `c_long` is i32 on the device (32-bit) and i64 on the host.
+    #[allow(clippy::useless_conversion)]
+    let off = i64::from(tm.tm_gmtoff);
+    (l, off)
 }
 
 const DAYS: [&str; 7] = [
@@ -160,7 +175,9 @@ mod tests {
         // The only test that touches TZ (others build `Local` directly): POSIX strings need no zoneinfo.
         set_tz("CST6");
         assert_eq!(local(1_794_484_800).hour, 6, "CST6 is UTC-6");
+        assert_eq!(utc_offset(1_794_484_800), -6 * 3600);
         set_tz("UTC0");
         assert_eq!(local(1_794_484_800).hour, 12);
+        assert_eq!(utc_offset(1_794_484_800), 0);
     }
 }

@@ -480,6 +480,8 @@ pub struct State {
     pub suspend: Option<bool>,
     /// `"button"` or `"handback"` as in `config.json` (resolved once per launch, see [`resolve_usb`]).
     pub usb_mode: Option<String>,
+    /// Token-burn style, an index into `ui::BurnStyle::ALL` (default 0, Arc).
+    pub burn_style: Option<u8>,
     /// Page memory: where each recently left item stood, oldest leave first (see [`PageMemo`]).
     pub pages: Vec<PageMemo>,
 }
@@ -511,6 +513,7 @@ impl Default for State {
             refresh_min: None,
             suspend: None,
             usb_mode: None,
+            burn_style: None,
             pages: Vec::new(),
         }
     }
@@ -535,6 +538,8 @@ struct StateFile {
     suspend: serde_json::Value,
     #[serde(default)]
     usb_mode: serde_json::Value,
+    #[serde(default)]
+    burn_style: serde_json::Value,
     // Raw: a malformed page map drops only the map, never the file.
     #[serde(default)]
     pages: serde_json::Value,
@@ -622,6 +627,7 @@ impl State {
                 .filter(|m| ui::REFRESH_CHOICES_MIN.contains(m)),
             suspend: f.suspend.as_bool(),
             usb_mode: f.usb_mode.as_str().map(str::to_string),
+            burn_style: small_index(&f.burn_style, ui::BurnStyle::ALL.len()),
             pages: parse_pages(&f.pages),
         })
     }
@@ -687,6 +693,9 @@ impl State {
         if let Some(v) = &self.usb_mode {
             extra += &format!(",\"usb_mode\":{}", serde_json::Value::from(v.as_str()));
         }
+        if let Some(v) = self.burn_style {
+            extra += &format!(",\"burn_style\":{v}");
+        }
         if !self.pages.is_empty() {
             let a: Vec<serde_json::Value> = self
                 .pages
@@ -714,6 +723,13 @@ impl State {
     /// Reader text preset in force.
     pub fn reader_preset(&self) -> u8 {
         self.reader_size.unwrap_or(READER_DEFAULT)
+    }
+
+    /// Token-burn style in force.
+    pub fn burn_style(&self) -> ui::BurnStyle {
+        self.burn_style
+            .and_then(ui::BurnStyle::from_index)
+            .unwrap_or_default()
     }
 
     /// Dashboard density in force.
@@ -909,6 +925,7 @@ mod tests {
             refresh_min: Some(15),
             suspend: Some(false),
             usb_mode: Some("handback".into()),
+            burn_style: Some(2),
             ..State::default()
         };
         full.save(&p).unwrap();
@@ -1019,9 +1036,31 @@ mod tests {
             (Some(0), Some(1), Some(60), Some(true))
         );
         assert_eq!(ok.usb_mode.as_deref(), Some("button"));
+        // The burn style: a valid index loads, a wrong value drops only that field.
+        let b =
+            State::parse(r#"{"orientation":"portrait","light":0,"burn_style":1,"reader_size":2}"#)
+                .unwrap();
+        assert_eq!((b.burn_style, b.reader_size), (Some(1), Some(2)));
+        assert_eq!(b.burn_style(), ui::BurnStyle::Ring);
+        for bad in ["3", "-1", "\"ring\"", "1.5", "null", "true"] {
+            let t =
+                format!(r#"{{"orientation":"portrait","light":0,"burn_style":{bad},"density":0}}"#);
+            let s = State::parse(&t).unwrap();
+            assert_eq!((s.burn_style, s.density), (None, Some(0)), "{bad}");
+            assert_eq!(s.burn_style(), ui::BurnStyle::Arc);
+        }
+        // An old file (no burn_style, with a page map) loads unchanged.
+        let old = State::parse(
+            r#"{"orientation":"landscape","light":1,"pages":[{"id":"a","page":2,"o":"portrait","preset":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!((old.burn_style, old.pages.len()), (None, 1));
         // Unset overrides are not written.
         let j = State::default().to_json();
-        assert!(!j.contains("reader_size") && !j.contains("usb_mode"), "{j}");
+        assert!(
+            !j.contains("reader_size") && !j.contains("usb_mode") && !j.contains("burn_style"),
+            "{j}"
+        );
     }
 
     #[test]

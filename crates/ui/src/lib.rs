@@ -4,6 +4,7 @@
 mod away;
 mod controls;
 mod dashboard;
+mod gauge;
 mod reader;
 mod settings;
 mod text;
@@ -24,6 +25,7 @@ pub use feeds::models::{
     Astro, AstroDay, Astronomy, Daily, FleetSummary, Forecast, Host, MoonEvent, NameList,
     RateLimits, ReadingEntry, ReadingIndex, ReadingItem, Status,
 };
+pub use gauge::BurnStyle;
 pub use reader::{bookshelf_index, parse_pgm, reading_index, Gray, ItemLayout, ItemNav};
 pub use settings::{settings, SettingsInput};
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
@@ -137,6 +139,8 @@ pub enum Target {
     SetSuspend(bool),
     /// Settings: USB mode, 0 button / 1 handback.
     SetUsbMode(u8),
+    /// Settings: token-burn style, an index into [`BurnStyle::ALL`].
+    SetBurnStyle(u8),
 }
 
 pub struct Frame {

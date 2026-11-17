@@ -4,7 +4,9 @@
 use crate::controls::{
     refresh_rect, settings_button, strip, usb_control, SETTINGS_W, STRIP_H, STRIP_W, USB_W,
 };
+use crate::gauge::{draw_gauge, ARC_BAND, ARC_R, FILL_5H, FILL_WEEK, RING_BAND, RING_R};
 use crate::text::{Fonts, Weight};
+use crate::BurnStyle;
 use crate::EXIT_SIZE;
 use crate::{frame_rect, size, BookEntry, CardId, Feed, Frame, Orientation, QueueId, Target};
 use feeds::models::{
@@ -78,6 +80,10 @@ pub struct DashboardInput {
     pub busy: bool,
     /// USB control at the bottom row's right end (hidden, replug hint or button).
     pub usb: UsbControl,
+    /// Local time's offset from UTC in seconds (positive east); reset times are shown in it.
+    pub utc_offset: i64,
+    /// How the token-burn section draws its percentages.
+    pub burn_style: BurnStyle,
 }
 
 fn status_rect() -> Rect {
@@ -140,8 +146,84 @@ fn weekday(date: &str) -> Option<&'static str> {
     Some(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][w as usize])
 }
 
-/// A reset time as `"Sat 15:59"` (weekday and clock of the ISO string, as sent).
-fn fmt_reset(s: &str) -> String {
+/// Days since 1970-01-01 of a proleptic Gregorian date (Hinnant's `days_from_civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `YYYY-MM-DDTHH:MM[:SS[.frac]]` plus an optional `Z` / `±HH:MM` suffix: the seconds since the
+/// epoch of the wall clock read as UTC, and the suffix's offset in seconds (`None` = no suffix).
+fn parse_iso(s: &str) -> Option<(i64, Option<i64>)> {
+    let b = s.as_bytes();
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let t = s.get(r)?;
+        if t.bytes().all(|c| c.is_ascii_digit()) {
+            t.parse().ok()
+        } else {
+            None
+        }
+    };
+    if b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || b.get(10) != Some(&b'T')
+        || b.get(13) != Some(&b':')
+    {
+        return None;
+    }
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi) = (num(11..13)?, num(14..16)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 {
+        return None;
+    }
+    let mut i = 16;
+    let mut sec = 0;
+    if b.get(i) == Some(&b':') {
+        sec = num(i + 1..i + 3)?;
+        if sec > 60 {
+            return None;
+        }
+        i += 3;
+        if b.get(i) == Some(&b'.') {
+            let n = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            if n == 0 {
+                return None;
+            }
+            i += 1 + n;
+        }
+    }
+    let zone = match s.get(i..)? {
+        "" => None,
+        "Z" => Some(0),
+        z if z.len() == 6 && matches!(z.as_bytes()[0], b'+' | b'-') && z.as_bytes()[3] == b':' => {
+            let zh = z.get(1..3)?.parse::<i64>().ok().filter(|v| *v <= 23)?;
+            let zm = z.get(4..6)?.parse::<i64>().ok().filter(|v| *v <= 59)?;
+            let secs = zh * 3600 + zm * 60;
+            Some(if z.starts_with('-') { -secs } else { secs })
+        }
+        _ => return None,
+    };
+    Some((
+        days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec,
+        zone,
+    ))
+}
+
+/// A reset time as `"Sat 15:59"` in local time: an ISO string with a `Z` or `±HH:MM` suffix is
+/// converted to UTC and shifted by `utc_offset` seconds (the weekday may change); a string with no
+/// suffix is taken as already local and shown as sent.
+fn fmt_reset(s: &str, utc_offset: i64) -> String {
+    if let Some((secs, Some(zone))) = parse_iso(s) {
+        let local = secs - zone + utc_offset;
+        let (days, rem) = (local.div_euclid(86_400), local.rem_euclid(86_400));
+        let wd =
+            ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][(days + 4).rem_euclid(7) as usize];
+        return format!("{wd} {:02}:{:02}", rem / 3600, rem % 3600 / 60);
+    }
     match weekday(s) {
         Some(w) if s.as_bytes().get(10) == Some(&b'T') => format!("{w} {}", short_time(s)),
         _ => short_time(s).to_string(),
@@ -291,46 +373,74 @@ fn tab_counts(input: &DashboardInput) -> [Option<usize>; 4] {
 #[derive(Debug, PartialEq)]
 struct BurnRow {
     label: String,
-    /// `(tag, used percent)` slots: `("wk", ..)` alone, or `("5h", ..)` then `("wk", ..)`.
-    slots: Vec<(&'static str, f64)>,
+    /// Weekly used percent (the first gauge).
+    week: Option<f64>,
+    /// 5h used percent (the second, lighter gauge; Codex rows only).
+    five: Option<f64>,
+    /// The row's reset time, local.
     reset: Option<String>,
 }
 
-/// Rows per source: `claude` `week_all` -> "Claude" (with its reset) and `week_fable` -> "Fable";
-/// any other source is a Codex profile named by its source, with 5h and week bars. Unknown windows
-/// are skipped; a source with no known window yields no row.
-fn burn_rows(rl: &RateLimits) -> Vec<BurnRow> {
+/// Display order of a source: Claude, Fable, codex-a, codex-b, then the rest by name.
+fn burn_rank(label: &str) -> u8 {
+    match label {
+        "Claude" => 0,
+        "Fable" => 1,
+        "codex-a" => 2,
+        "codex-b" => 3,
+        _ => 4,
+    }
+}
+
+/// Rows per source: `claude` `week_all` -> "Claude" and `week_fable` -> "Fable"; any other source
+/// is a Codex profile named by its source, with a weekly and a 5h percentage. Rows are ordered by
+/// [`burn_rank`]. Each row shows its own weekly reset (local, shifted by `utc_offset` seconds); a
+/// Codex row without one falls back to its 5h reset and Fable to Claude's weekly reset. Unknown
+/// windows are skipped; a source with no known window yields no row.
+fn burn_rows(rl: &RateLimits, utc_offset: i64) -> Vec<BurnRow> {
+    type Win = feeds::models::RateWindow;
+    let reset = |w: &Win| w.resets_at.as_deref().map(|r| fmt_reset(r, utc_offset));
+    let find = |src: &feeds::models::RateSource, key: &str| -> Option<Win> {
+        src.windows.iter().find(|w| w.window_key == key).cloned()
+    };
+    let claude_week = rl
+        .sources
+        .iter()
+        .filter(|s| s.source == "claude")
+        .find_map(|s| find(s, "week_all"));
     let mut rows = Vec::new();
     for src in &rl.sources {
         if src.source == "claude" {
-            for win in &src.windows {
-                let (label, reset) = match win.window_key.as_str() {
-                    "week_all" => ("Claude", win.resets_at.as_deref().map(fmt_reset)),
-                    "week_fable" => ("Fable", None),
-                    _ => continue,
-                };
-                rows.push(BurnRow {
-                    label: label.into(),
-                    slots: vec![("wk", win.used_percent.unwrap_or(0.0))],
-                    reset,
-                });
-            }
-        } else {
-            let mut slots = Vec::new();
-            for (key, tag) in [("primary_5h", "5h"), ("secondary_week", "wk")] {
-                if let Some(w) = src.windows.iter().find(|w| w.window_key == key) {
-                    slots.push((tag, w.used_percent.unwrap_or(0.0)));
+            for (key, label) in [("week_all", "Claude"), ("week_fable", "Fable")] {
+                if let Some(w) = find(src, key) {
+                    let reset = reset(&w).or_else(|| claude_week.as_ref().and_then(reset));
+                    rows.push(BurnRow {
+                        label: label.into(),
+                        week: Some(w.used_percent.unwrap_or(0.0)),
+                        five: None,
+                        reset,
+                    });
                 }
             }
-            if !slots.is_empty() {
-                rows.push(BurnRow {
-                    label: src.source.clone(),
-                    slots,
-                    reset: None,
-                });
+        } else {
+            let week = find(src, "secondary_week");
+            let five = find(src, "primary_5h");
+            if week.is_none() && five.is_none() {
+                continue;
             }
+            let reset = week
+                .as_ref()
+                .and_then(reset)
+                .or_else(|| five.as_ref().and_then(reset));
+            rows.push(BurnRow {
+                label: src.source.clone(),
+                week: week.map(|w| w.used_percent.unwrap_or(0.0)),
+                five: five.map(|w| w.used_percent.unwrap_or(0.0)),
+                reset,
+            });
         }
     }
+    rows.sort_by(|a, b| (burn_rank(&a.label), &a.label).cmp(&(burn_rank(&b.label), &b.label)));
     rows
 }
 
@@ -346,28 +456,36 @@ fn sun_moon_cols(w: i32) -> (i32, i32) {
 }
 
 const BURN_LABEL_W: i32 = 172;
+/// The "wk" / "5h" tag column; the gauge starts this far from the cell's left edge.
 const BURN_TAG_W: i32 = 38;
-const BURN_PCT_W: i32 = 84;
-const BURN_RESET_W: i32 = 192;
+/// The percentage's right-aligned box, after a 6 px gap from the gauge.
+const BURN_PCT_W: i32 = 70;
+const BURN_PCT_GAP: i32 = 6;
+const BURN_RESET_W: i32 = 118;
 const BURN_LABEL_PX: f32 = 26.0;
 const BURN_TAG_PX: f32 = 22.0;
-const BURN_PCT_PX: f32 = 28.0;
+const BURN_PCT_PX: f32 = 24.0;
 const BURN_RESET_PX: f32 = 22.0;
+/// Between the two gauge cells.
+const BURN_CELL_GAP: i32 = 8;
+/// Between the cells and the reset column.
+const BURN_RESET_GAP: i32 = 12;
 
-/// Column widths of a token-burn row in a `w`-wide section.
-struct BurnCols {
-    /// One slot beside the "resets" column.
-    one: i32,
-    /// Each of the two slots of a Codex row.
-    two: i32,
+/// Width of one gauge cell (tag, gauge, percentage) in a `w`-wide section: the natural width for
+/// an arc or ring, and for bars what two cells and the reset column leave.
+fn burn_cell_w(style: BurnStyle, w: i32) -> i32 {
+    match style {
+        BurnStyle::Arc => BURN_TAG_W + 2 * ARC_R + BURN_PCT_GAP + BURN_PCT_W,
+        BurnStyle::Ring => BURN_TAG_W + 2 * RING_R + BURN_PCT_GAP + BURN_PCT_W,
+        BurnStyle::Bars => {
+            ((w - BURN_LABEL_W - BURN_RESET_W - BURN_RESET_GAP - BURN_CELL_GAP) / 2).min(260)
+        }
+    }
 }
 
-fn burn_cols(w: i32) -> BurnCols {
-    let rest = w - BURN_LABEL_W;
-    BurnCols {
-        one: rest - BURN_RESET_W - 16,
-        two: (rest - 24) / 2,
-    }
+/// Width of a bar gauge in a cell of `cell` px.
+fn burn_bar_w(cell: i32) -> i32 {
+    cell - BURN_TAG_W - BURN_PCT_GAP - BURN_PCT_W
 }
 
 // ---------- drawing context ----------
@@ -545,7 +663,7 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
 
     let now_min = clock_minutes(&input.clock).map(|m| m as i32);
     let burn_len = match input.rate_limits.value() {
-        Some(rl) => burn_rows(rl).len().max(1),
+        Some(rl) => burn_rows(rl, input.utc_offset).len().max(1),
         None => 2,
     } as i32;
     match orientation {
@@ -945,24 +1063,67 @@ fn moon_block(
 
 // ---------- token burn ----------
 
-fn pbar(c: &mut Cx, x: i32, y: i32, w: i32, pct: f64) {
-    c.frame(x, y, w, 20, 2, INK);
-    let fill = ((w - 4) as f64 * (pct / 100.0).clamp(0.0, 1.0)) as i32;
-    c.fill(x + 2, y + 2, fill, 16, INK);
-}
-
-/// One slot: tag, bar, percent; `w` is the slot width.
-fn slot(c: &mut Cx, x: i32, base: i32, w: i32, tag: &str, pct: f64) {
-    c.text(Weight::Medium, tag, BURN_TAG_PX, x, base, MID);
-    let bx = x + BURN_TAG_W;
-    pbar(c, bx, base - 18, w - BURN_TAG_W - BURN_PCT_W, pct);
+/// One gauge cell at `x` (width `cell`): the tag, the gauge in `style`, and the percentage on the
+/// row's text baseline `base`. `yy` is the row's top. `light` is the 5h look.
+#[allow(clippy::too_many_arguments)]
+fn burn_cell(
+    c: &mut Cx,
+    style: BurnStyle,
+    x: i32,
+    yy: i32,
+    base: i32,
+    cell: i32,
+    tag: &str,
+    pct: f64,
+    light: bool,
+) {
+    let fill = if light { FILL_5H } else { FILL_WEEK };
+    let tag_grey = if light { SOFT } else { MID };
+    c.text(Weight::Medium, tag, BURN_TAG_PX, x, base, tag_grey);
+    let gx = x + BURN_TAG_W;
+    let frac = pct / 100.0;
+    let gauge_w = match style {
+        BurnStyle::Arc => {
+            draw_gauge(
+                &mut c.s,
+                gx + ARC_R,
+                base - 1,
+                ARC_R,
+                ARC_BAND,
+                true,
+                frac,
+                fill,
+            );
+            2 * ARC_R
+        }
+        BurnStyle::Ring => {
+            draw_gauge(
+                &mut c.s,
+                gx + RING_R,
+                yy + 21,
+                RING_R,
+                RING_BAND,
+                false,
+                frac,
+                fill,
+            );
+            2 * RING_R
+        }
+        BurnStyle::Bars => {
+            let bw = burn_bar_w(cell);
+            c.frame(gx, base - 18, bw, 20, 2, if light { FILL_5H } else { INK });
+            let f = ((bw - 4) as f64 * frac.clamp(0.0, 1.0)) as i32;
+            c.fill(gx + 2, base - 16, f, 16, fill);
+            bw
+        }
+    };
     c.right(
         Weight::Bold,
         &format!("{pct:.0}%"),
         BURN_PCT_PX,
-        x + w,
-        base + 2,
-        INK,
+        gx + gauge_w + BURN_PCT_GAP + BURN_PCT_W,
+        base,
+        if light { MID } else { INK },
     );
 }
 
@@ -997,14 +1158,17 @@ fn burn(c: &mut Cx, input: &DashboardInput, r: Rect) {
         c.unavailable("token burn", reason, x, y + SECTION_TITLE_H - 6, w);
         return;
     };
-    let cols = burn_cols(w);
+    let cell = burn_cell_w(input.burn_style, w);
     let max_rows = ((r.h as i32 - SECTION_TITLE_H) / BURN_ROW_H).max(0) as usize;
+    let rows = burn_rows(rl, input.utc_offset);
+    let rows = &rows[..rows.len().min(max_rows)];
+    // Separators first: a ring may reach across them.
+    for i in 1..rows.len() as i32 {
+        c.fill(x, y + SECTION_TITLE_H + i * BURN_ROW_H - 6, w, 1, FAINT);
+    }
     let mut yy = y + SECTION_TITLE_H;
-    for (i, row) in burn_rows(rl).iter().take(max_rows).enumerate() {
+    for row in rows {
         let base = yy + 34;
-        if i > 0 {
-            c.fill(x, yy - 6, w, 1, FAINT);
-        }
         c.fit(
             Weight::Bold,
             &row.label,
@@ -1015,26 +1179,23 @@ fn burn(c: &mut Cx, input: &DashboardInput, r: Rect) {
             INK,
         );
         let sx = x + BURN_LABEL_W;
-        match row.slots.as_slice() {
-            [(tag, p)] => {
-                slot(c, sx, base, cols.one, tag, *p);
-                if let Some(rs) = &row.reset {
-                    c.fit_right(
-                        Weight::Regular,
-                        &format!("resets {rs}"),
-                        BURN_RESET_PX,
-                        x + w,
-                        base,
-                        BURN_RESET_W,
-                        MID,
-                    );
-                }
-            }
-            slots => {
-                for (k, (tag, p)) in slots.iter().enumerate() {
-                    slot(c, sx + k as i32 * (cols.two + 24), base, cols.two, tag, *p);
-                }
-            }
+        if let Some(p) = row.week {
+            burn_cell(c, input.burn_style, sx, yy, base, cell, "wk", p, false);
+        }
+        if let Some(p) = row.five {
+            let x5 = sx + cell + BURN_CELL_GAP;
+            burn_cell(c, input.burn_style, x5, yy, base, cell, "5h", p, true);
+        }
+        if let Some(rs) = &row.reset {
+            c.fit_right(
+                Weight::Regular,
+                rs,
+                BURN_RESET_PX,
+                x + w,
+                base,
+                BURN_RESET_W,
+                MID,
+            );
         }
         yy += BURN_ROW_H;
     }
@@ -1217,8 +1378,35 @@ mod tests {
         assert_eq!(weekday("2024-02-29"), Some("Thu"));
         assert_eq!(weekday("2026-13-01"), None);
         assert_eq!(weekday("nope"), None);
-        assert_eq!(fmt_reset("2026-11-21T15:59:00Z"), "Sat 15:59");
-        assert_eq!(fmt_reset("15:59"), "15:59");
+        assert_eq!(fmt_reset("2026-11-21T15:59:00Z", 0), "Sat 15:59");
+        assert_eq!(fmt_reset("15:59", 0), "15:59");
+    }
+
+    const CST: i64 = -6 * 3600;
+
+    #[test]
+    fn reset_times_convert_to_local_time() {
+        // CST: the weekday rolls back across midnight (Sat 03:30Z -> Fri 21:30).
+        assert_eq!(fmt_reset("2026-11-21T03:30:00Z", CST), "Fri 21:30");
+        assert_eq!(fmt_reset("2026-11-21T15:59:00Z", CST), "Sat 09:59");
+        assert_eq!(fmt_reset("2026-11-21T15:59:00.123Z", CST), "Sat 09:59");
+        assert_eq!(fmt_reset("2026-11-21T15:59Z", CST), "Sat 09:59");
+        // and forward: UTC+13 pushes Sat 23:00Z into Sun 12:00
+        assert_eq!(fmt_reset("2026-11-21T23:00:00Z", 13 * 3600), "Sun 12:00");
+        // a zone suffix is converted to UTC first
+        assert_eq!(fmt_reset("2026-11-21T15:59:00+05:30", 0), "Sat 10:29");
+        assert_eq!(fmt_reset("2026-11-21T15:59:00+05:30", CST), "Sat 04:29");
+        assert_eq!(fmt_reset("2026-11-21T02:00:00-05:00", 0), "Sat 07:00");
+        // month, year and leap-day boundaries
+        assert_eq!(fmt_reset("2027-01-01T02:00:00Z", CST), "Thu 20:00");
+        assert_eq!(fmt_reset("2024-03-01T01:00:00Z", CST), "Thu 19:00");
+        // no suffix: already local, shown as sent whatever the offset
+        assert_eq!(fmt_reset("2026-11-21T15:59:00", CST), "Sat 15:59");
+        assert_eq!(fmt_reset("2026-11-21T15:59", 3600), "Sat 15:59");
+        // unparseable input is shown as before, never panics
+        assert_eq!(fmt_reset("2026-11-21T15:59:00+0530", CST), "Sat 15:59");
+        assert_eq!(fmt_reset("garbage", CST), "garbage");
+        assert_eq!(fmt_reset("", CST), "");
     }
 
     #[test]
@@ -1282,38 +1470,82 @@ mod tests {
     }
 
     #[test]
-    fn burn_rows_map_sources_and_skip_unknown_windows() {
+    fn burn_rows_order_slots_and_resets() {
         let rl = RateLimits {
             sources: vec![
                 RateSource {
-                    source: "claude".into(),
-                    windows: vec![
-                        win("primary_5h", 1.0, None),
-                        win("week_all", 10.0, Some("2026-11-21T15:59:00Z")),
-                        win("week_fable", 0.0, Some("2026-11-21T15:59:00Z")),
-                        win("mystery", 9.0, None),
-                    ],
+                    source: "codex-zed".into(),
+                    windows: vec![win("secondary_week", 5.0, None)],
                 },
                 RateSource {
                     source: "codex-b".into(),
                     windows: vec![
                         win("secondary_week", 22.0, None),
-                        win("primary_5h", 10.0, None),
+                        win("primary_5h", 10.0, Some("2026-11-17T18:30:00Z")),
+                    ],
+                },
+                RateSource {
+                    source: "claude".into(),
+                    windows: vec![
+                        win("primary_5h", 1.0, None),
+                        win("week_all", 10.0, Some("2026-11-21T15:59:00Z")),
+                        win("week_fable", 0.0, None),
+                        win("mystery", 9.0, None),
                     ],
                 },
                 RateSource {
                     source: "codex-only-unknown".into(),
                     windows: vec![win("mystery", 1.0, None)],
                 },
+                RateSource {
+                    source: "codex-a".into(),
+                    windows: vec![
+                        win("primary_5h", 72.0, Some("2026-11-17T18:30:00Z")),
+                        win("secondary_week", 64.0, Some("2026-11-22T09:12:00Z")),
+                    ],
+                },
+                RateSource {
+                    source: "codex-adam".into(),
+                    windows: vec![win("primary_5h", 3.0, None)],
+                },
             ],
         };
-        let rows = burn_rows(&rl);
+        let rows = burn_rows(&rl, CST);
         let labels: Vec<_> = rows.iter().map(|r| r.label.as_str()).collect();
-        assert_eq!(labels, ["Claude", "Fable", "codex-b"]);
-        assert_eq!(rows[0].slots, [("wk", 10.0)]);
-        assert_eq!(rows[0].reset.as_deref(), Some("Sat 15:59"));
-        assert_eq!(rows[1].reset, None);
-        assert_eq!(rows[2].slots, [("5h", 10.0), ("wk", 22.0)]);
+        assert_eq!(
+            labels,
+            [
+                "Claude",
+                "Fable",
+                "codex-a",
+                "codex-b",
+                "codex-adam",
+                "codex-zed"
+            ]
+        );
+        // Claude: its weekly reset, local
+        assert_eq!((rows[0].week, rows[0].five), (Some(10.0), None));
+        assert_eq!(rows[0].reset.as_deref(), Some("Sat 09:59"));
+        // Fable has no reset of its own: Claude's weekly one
+        assert_eq!(rows[1].reset.as_deref(), Some("Sat 09:59"));
+        // Codex: weekly first, 5h second; own weekly reset wins over the 5h reset
+        assert_eq!((rows[2].week, rows[2].five), (Some(64.0), Some(72.0)));
+        assert_eq!(rows[2].reset.as_deref(), Some("Sun 03:12"));
+        // no weekly reset: the 5h reset, local
+        assert_eq!((rows[3].week, rows[3].five), (Some(22.0), Some(10.0)));
+        assert_eq!(rows[3].reset.as_deref(), Some("Tue 12:30"));
+        // no reset anywhere: none; a lone 5h window still makes a row
+        assert_eq!(rows[4].reset, None);
+        assert_eq!((rows[4].week, rows[4].five), (None, Some(3.0)));
+        assert_eq!(rows[5].reset, None);
+        // without a Claude weekly window Fable has nothing to fall back on
+        let only_fable = RateLimits {
+            sources: vec![RateSource {
+                source: "claude".into(),
+                windows: vec![win("week_fable", 2.0, None)],
+            }],
+        };
+        assert_eq!(burn_rows(&only_fable, 0)[0].reset, None);
     }
 
     #[test]
@@ -1372,9 +1604,7 @@ mod tests {
         let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         let widest_reset = weekdays
             .iter()
-            .flat_map(|d| {
-                ["00:00", "08:08", "20:20", "23:59"].map(move |t| format!("resets {d} {t}"))
-            })
+            .flat_map(|d| ["00:00", "08:08", "20:20", "23:59"].map(move |t| format!("{d} {t}")))
             .map(|s| f.measure(Weight::Regular, &s, BURN_RESET_PX))
             .max()
             .unwrap();
@@ -1384,22 +1614,36 @@ mod tests {
         }
         for tag in ["5h", "wk"] {
             let tw = f.measure(Weight::Medium, tag, BURN_TAG_PX);
-            assert!(tw <= BURN_TAG_W - 4, "tag {tag}: {tw}");
+            // a visible gap between the tag and its gauge
+            assert!(tw + 6 <= BURN_TAG_W, "tag {tag}: {tw}");
         }
         let pw = f.measure(Weight::Bold, "100%", BURN_PCT_PX);
         assert!(pw <= BURN_PCT_W, "pct 100%: {pw}");
+        let reset_w = f.measure(Weight::Regular, "Wed 23:59", BURN_RESET_PX);
         assert!(widest_reset <= BURN_RESET_W, "reset note: {widest_reset}");
-        for w in widths.into_iter().take(2) {
-            let cols = burn_cols(w);
-            // a slot must leave room for a real bar
-            assert!(
-                cols.one - BURN_TAG_W - BURN_PCT_W >= 100,
-                "w {w} one-slot bar"
-            );
-            assert!(
-                cols.two - BURN_TAG_W - BURN_PCT_W >= 100,
-                "w {w} two-slot bar"
-            );
+        assert!(reset_w <= widest_reset);
+        // Every style, both section widths: cell, 5h cell, gap and reset column fit the row
+        // without overlap, and a bar keeps room to read.
+        for style in BurnStyle::ALL {
+            for w in [widths[0], widths[1]] {
+                let cell = burn_cell_w(style, w);
+                let used =
+                    BURN_LABEL_W + cell + BURN_CELL_GAP + cell + BURN_RESET_GAP + BURN_RESET_W;
+                assert!(used <= w, "{style:?} w {w}: cells need {used}");
+                // the percentage box ends inside the cell
+                let gauge = match style {
+                    BurnStyle::Arc => 2 * ARC_R,
+                    BurnStyle::Ring => 2 * RING_R,
+                    BurnStyle::Bars => burn_bar_w(cell),
+                };
+                assert!(
+                    BURN_TAG_W + gauge + BURN_PCT_GAP + BURN_PCT_W <= cell,
+                    "{style:?} w {w}"
+                );
+                if style == BurnStyle::Bars {
+                    assert!(gauge >= 56, "{style:?} w {w}: bar {gauge}");
+                }
+            }
         }
         // Moon block: the widest phase names and next-phase lines fit the narrow (landscape) column.
         let (_, wm) = sun_moon_cols(660);

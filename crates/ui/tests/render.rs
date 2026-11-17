@@ -939,6 +939,7 @@ fn settings_segments_emit_their_indices_in_both_orientations() {
         .chain((0..2).map(Target::SetOrientation))
         .chain((0..3).map(Target::SetReaderSize))
         .chain((0..2).map(Target::SetDensity))
+        .chain((0..3).map(Target::SetBurnStyle))
         .chain((0..3).map(Target::SetRefresh))
         .chain([Target::SetSuspend(false), Target::SetSuspend(true)])
         .chain((0..2).map(Target::SetUsbMode))
@@ -997,5 +998,22 @@ fn compact_density_fits_more_rows() {
         let compact = common::compact_input();
         assert_eq!(comfy.density, 1);
         assert!(rows(&compact) > rows(&comfy), "{o:?}");
+    }
+}
+
+/// Timing note (run by hand): `cargo test -p ui --release --test render -- --ignored --nocapture dashboard_render_time`.
+#[test]
+#[ignore]
+fn dashboard_render_time() {
+    let f = Fonts::embedded();
+    let input = common::dashboard_input(Some(0));
+    for o in [P, L] {
+        let _ = dashboard(&f, &input, o);
+        let n = 20;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(dashboard(&f, &input, o));
+        }
+        println!("dashboard {o:?}: {:?} per frame", t.elapsed() / n);
     }
 }

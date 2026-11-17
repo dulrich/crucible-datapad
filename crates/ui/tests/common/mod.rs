@@ -6,8 +6,8 @@ use feeds::models::*;
 use std::collections::HashSet;
 use ui::{
     away, away_with, bookshelf_index, dashboard, reading_index, settings, AwayContent, BookEntry,
-    DashboardInput, DeviceStatus, Feed, Fonts, Frame, Gray, ItemLayout, ItemNav, Orientation,
-    QueueId, QuoteBox, ReadingEntry, ReadingIndex, SettingsInput, UsbControl,
+    BurnStyle, DashboardInput, DeviceStatus, Feed, Fonts, Frame, Gray, ItemLayout, ItemNav,
+    Orientation, QueueId, QuoteBox, ReadingEntry, ReadingIndex, SettingsInput, UsbControl,
 };
 
 /// One page of an unmarked item without image buffers (every image draws its placeholder);
@@ -103,13 +103,16 @@ pub fn rate_limits() -> RateLimits {
             ),
             src(
                 "codex-b",
-                vec![w("primary_5h", 12.0, None), w("secondary_week", 88.0, None)],
+                vec![
+                    w("primary_5h", 12.0, Some("2026-11-17T18:30:00Z")),
+                    w("secondary_week", 88.0, None),
+                ],
             ),
             src(
                 "codex-a",
                 vec![
                     w("primary_5h", 100.0, None),
-                    w("secondary_week", 22.0, None),
+                    w("secondary_week", 22.0, Some("2026-11-22T05:12:00Z")),
                 ],
             ),
         ],
@@ -277,6 +280,9 @@ pub fn device() -> DeviceStatus {
     }
 }
 
+/// Host goldens show reset times in CST (UTC-6), so a conversion bug changes a hash.
+pub const GOLDEN_UTC_OFFSET: i64 = -6 * 3600;
+
 /// `age_secs` of 0 renders every feed fresh; a large age makes every feed stale; `None` makes all missing.
 pub fn dashboard_input(age: Option<u64>) -> DashboardInput {
     fn feed<T>(v: T, age: Option<u64>) -> Feed<T> {
@@ -301,6 +307,8 @@ pub fn dashboard_input(age: Option<u64>) -> DashboardInput {
         light: 0,
         busy: false,
         usb: UsbControl::Hidden,
+        utc_offset: GOLDEN_UTC_OFFSET,
+        burn_style: BurnStyle::Arc,
     }
 }
 
@@ -445,6 +453,7 @@ pub fn settings_input() -> SettingsInput {
         refresh: 1,
         suspend: true,
         usb_mode: 0,
+        burn_style: 1,
     }
 }
 
@@ -504,6 +513,13 @@ pub fn moon_input(a: Astro, clock: &str) -> DashboardInput {
     let mut i = dashboard_input(Some(30));
     i.astro = Feed::Fresh(cached(a, 30));
     i.clock = clock.into();
+    i
+}
+
+/// The fresh dashboard with the token burn drawn in `style`.
+pub fn burn_input(style: BurnStyle) -> DashboardInput {
+    let mut i = dashboard_input(Some(30));
+    i.burn_style = style;
     i
 }
 
@@ -791,6 +807,30 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         (
             "reading-item-large-landscape",
             bar_frame(f, &item, L, 2, 1, nav(50)),
+        ),
+        (
+            "dashboard-burn-arc",
+            dashboard(f, &burn_input(BurnStyle::Arc), P),
+        ),
+        (
+            "dashboard-burn-arc-landscape",
+            dashboard(f, &burn_input(BurnStyle::Arc), L),
+        ),
+        (
+            "dashboard-burn-ring",
+            dashboard(f, &burn_input(BurnStyle::Ring), P),
+        ),
+        (
+            "dashboard-burn-ring-landscape",
+            dashboard(f, &burn_input(BurnStyle::Ring), L),
+        ),
+        (
+            "dashboard-burn-bars",
+            dashboard(f, &burn_input(BurnStyle::Bars), P),
+        ),
+        (
+            "dashboard-burn-bars-landscape",
+            dashboard(f, &burn_input(BurnStyle::Bars), L),
         ),
         ("settings", settings(f, &settings_input(), P)),
         ("settings-landscape", settings(f, &settings_input(), L)),
