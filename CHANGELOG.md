@@ -4,6 +4,12 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.6.2 — 2026-11-17
+
+- datapad: the Kindle no longer goes to sleep while Wi-Fi is still shutting down after a refresh. It now waits until the Wi-Fi driver has unloaded, plus 1 s (about 3 s after a refresh in all), before it sleeps. Sleeping mid-teardown could leave the Wi-Fi chip powered and wedged, so every later refresh failed until a reboot. The log shows `suspend: waiting for wi-fi driver teardown` and then `suspend: wi-fi driver gone after N ms`.
+- datapad: after three refreshes in a row fail the way a wedged Wi-Fi does (it never connects), the status line reads `Wi-Fi stuck - restart Kindle` instead of `refused`. A successful refresh clears it.
+- datapad: a power-key press made while the screen redraws after a refresh is no longer dropped. Only presses queued behind the redraw a power press itself caused (entering or leaving away) are ignored.
+
 ## 0.6.1 — 2026-11-16
 
 - datapad-feed: note images are encoded when the Kindle asks for them, behind a 96 MiB cache, instead of all being held in memory. The exporter settles at about 265 MiB instead of 2.0–2.2 GiB. A full rebuild takes about 0.5 s instead of about 72 s, so the hourly re-render no longer burns a minute of CPU. The images of the top 10 index items, and of any item fetched, are encoded ahead of the request. A first fetch of an image takes about 40–80 ms.
