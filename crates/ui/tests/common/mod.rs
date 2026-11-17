@@ -151,6 +151,7 @@ pub fn entries(n: usize) -> ReadingIndex {
                     3 => None,
                     _ => Some("backlog".into()),
                 },
+                queues: vec![],
             })
             .collect(),
     }

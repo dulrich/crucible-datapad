@@ -1,7 +1,7 @@
 //! Source and view selection: `--source` specs, day-note windows, open-row filtering,
 //! candidate extraction, merge order.
 
-use super::{Candidate, MAX_ITEMS, WINDOW_DAYS};
+use super::{Candidate, MAX_ITEMS};
 use crate::cv::{Cell, ViewResult};
 use crate::timeutil::parse_day;
 use std::path::Path;
@@ -54,7 +54,7 @@ fn cell_minutes(c: &Cell) -> Option<u32> {
 ///
 /// Spec syntax for `--source`: `<view id>[|day][|created-desc][|queue=<today|works|backlog>]`.
 /// - `day`: the view is per-day (filters on `this`): run it once per day note
-///   `daily/day/<YYYY-MM-DD>.md` for the last [`WINDOW_DAYS`] days (newest day first).
+///   `daily/day/<YYYY-MM-DD>.md` for today's (host-local) date only.
 /// - `created-desc`: sort the rows by `note.created`, newest first (rows without a parsable
 ///   date sort last); without it the view's own order is kept.
 /// - `queue=<name>`: tag the source's entries with a reading queue (`today`, `works`,
@@ -130,13 +130,9 @@ pub(super) fn day_string(d: i64) -> String {
     format!("{y:04}-{m:02}-{dd:02}")
 }
 
-/// The vault-relative day-note paths for the last [`WINDOW_DAYS`] days (plus tomorrow, to
-/// cover local-vs-UTC skew), newest first.
-pub fn day_note_paths(today: i64) -> Vec<String> {
-    (today - WINDOW_DAYS..=today + 1)
-        .rev()
-        .map(|d| format!("daily/day/{}.md", day_string(d)))
-        .collect()
+/// The vault-relative path of today's day note; `today` is the host-local day number.
+pub fn day_note_path(today: i64) -> String {
+    format!("daily/day/{}.md", day_string(today))
 }
 
 /// The editor's `row_is_open`: any checkbox column unchecked or any status column open.
@@ -217,6 +213,7 @@ pub fn candidates(view: &ViewResult) -> Vec<Candidate> {
                 .and_then(cell_text)
                 .and_then(|s| parse_day(&s)),
             queue: None,
+            queues: vec![],
         });
     }
     out
@@ -228,23 +225,36 @@ pub fn sort_created_desc(c: &mut [Candidate]) {
 }
 
 /// Concatenates source lists in order, deduplicated by path (first wins, so the order is the
-/// source order), capped at [`MAX_ITEMS`]. The kept entry takes the highest-priority queue of
-/// every source that listed the path: today > works > backlog > untagged.
+/// source order), capped at [`MAX_ITEMS`]. The kept entry's `queues` is the union of every queue
+/// any source listed the path under, ordered today, works, backlog; `queue` is the first of them
+/// (the highest priority), `None` when no source tagged it.
 pub fn merge(lists: Vec<Vec<Candidate>>) -> Vec<Candidate> {
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut out: Vec<Candidate> = Vec::new();
-    for c in lists.into_iter().flatten() {
+    for mut c in lists.into_iter().flatten() {
+        // fold the single tag into the membership list
+        if let Some(q) = c.queue.clone() {
+            if !c.queues.contains(&q) {
+                c.queues.push(q);
+            }
+        }
         match seen.get(&c.path) {
             None => {
                 seen.insert(c.path.clone(), out.len());
                 out.push(c);
             }
             Some(&i) => {
-                if queue_rank(c.queue.as_deref()) < queue_rank(out[i].queue.as_deref()) {
-                    out[i].queue = c.queue;
+                for q in c.queues {
+                    if !out[i].queues.contains(&q) {
+                        out[i].queues.push(q);
+                    }
                 }
             }
         }
+    }
+    for c in &mut out {
+        c.queues.sort_by_key(|q| queue_rank(Some(q)));
+        c.queue = c.queues.first().cloned();
     }
     out.truncate(MAX_ITEMS);
     out
@@ -384,6 +394,7 @@ mod tests {
             minutes: None,
             created_day: None,
             queue: None,
+            queues: vec![],
         };
         let m = merge(vec![
             vec![c("a", "m1"), c("b", "m2")],
@@ -403,6 +414,7 @@ mod tests {
             minutes: None,
             created_day: None,
             queue: q.map(String::from),
+            queues: vec![],
         };
         let m = merge(vec![
             vec![
@@ -471,11 +483,48 @@ mod tests {
     }
 
     #[test]
-    fn day_paths_newest_first() {
-        let p = day_note_paths(days_from_civil(2026, 11, 12));
-        assert_eq!(p.len(), 32);
-        assert_eq!(p[0], "daily/day/2026-11-13.md");
-        assert_eq!(p[1], "daily/day/2026-11-12.md");
-        assert_eq!(p[31], "daily/day/2026-10-13.md");
+    fn day_path_is_today_only() {
+        let p = day_note_path(days_from_civil(2026, 11, 12));
+        assert_eq!(p, "daily/day/2026-11-12.md");
+    }
+
+    #[test]
+    fn merge_unions_membership_in_priority_order() {
+        let c = |p: &str, q: Option<&str>| Candidate {
+            path: p.into(),
+            title: p.into(),
+            publication: None,
+            minutes: None,
+            created_day: None,
+            queue: q.map(String::from),
+            queues: vec![],
+        };
+        let m = merge(vec![
+            vec![
+                c("a", Some("backlog")),
+                c("b", Some("backlog")),
+                c("c", None),
+            ],
+            vec![
+                c("a", Some("today")),
+                c("a", Some("today")),
+                c("d", Some("today")),
+            ],
+            vec![c("a", Some("works")), c("c", None), c("b", Some("works"))],
+        ]);
+        let got: Vec<_> = m
+            .iter()
+            .map(|c| (c.path.as_str(), c.queue.as_deref(), c.queues.clone()))
+            .collect();
+        let v = |q: &[&str]| q.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            got,
+            [
+                ("a", Some("today"), v(&["today", "works", "backlog"])),
+                ("b", Some("works"), v(&["works", "backlog"])),
+                ("c", None, v(&[])),
+                ("d", Some("today"), v(&["today"])),
+            ]
+        );
     }
 }

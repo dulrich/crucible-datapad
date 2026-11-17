@@ -1410,6 +1410,7 @@ mod tests {
             minutes: None,
             created_day: None,
             queue: None,
+            queues: vec![],
         }];
         let mut cache = NoteCache::default();
         let id = item_id("in/n.md");

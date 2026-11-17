@@ -3,7 +3,7 @@
 
 use datapad_feed::bundle::{default_sources, item_id, NoteCache};
 use datapad_feed::cv::{watch_forever, Changes};
-use datapad_feed::{fetch_bundle, http, timeutil};
+use datapad_feed::{fetch_bundle_at, http, timeutil};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -24,8 +24,8 @@ fn t0() -> u64 {
     u64::try_from(timeutil::days_from_civil(2026, 11, 12)).unwrap() * 86_400 + 43_200
 }
 
-/// view_run calls per bundle build: monthly + 32 day notes + works.
-const PER_BUILD: usize = 34;
+/// view_run calls per bundle build: monthly + today's day note + works.
+const PER_BUILD: usize = 3;
 
 fn link_cell(path: &str, title: &str) -> Value {
     json!({"t": "link", "path": path, "label": title})
@@ -266,7 +266,7 @@ fn full_stack() {
     let mut cache = NoteCache::default();
     let mut builder = http::Builder::new(
         // vault comes from the fake daemon's hello
-        Box::new(move |now| fetch_bundle(&sock2, None, &default_sources(), now, &mut cache)),
+        Box::new(move |now| fetch_bundle_at(&sock2, None, &default_sources(), now, 0, &mut cache)),
         Box::new(move || probe.probe()),
         Box::new(move || c2.load(Ordering::SeqCst)),
         http::TTL_SECS,
@@ -320,6 +320,31 @@ fn full_stack() {
     // default sources tag queues; a path in several sources keeps the highest priority
     let queues: Vec<&str> = items.iter().map(|i| i["queue"].as_str().unwrap()).collect();
     assert_eq!(queues, ["today", "works", "backlog", "today", "works"]);
+    // membership is the union over every source that listed the path (today, works, backlog)
+    let member: Vec<Vec<&str>> = items
+        .iter()
+        .map(|i| {
+            i.get("queues")
+                .map(|q| {
+                    q.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| s.as_str().unwrap())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(
+        member,
+        [
+            vec!["today", "backlog"],
+            vec!["works", "backlog"],
+            vec!["backlog"],
+            vec!["today"],
+            vec!["works"]
+        ]
+    );
     assert_eq!(items[0]["publication"], "Invented Weekly");
     assert_eq!(items[0]["minutes"], 6);
     assert_eq!(items[0]["fetchedAt"], timeutil::rfc3339_utc(t0()));
@@ -438,11 +463,12 @@ fn serve_n(slot: http::Slot, n: usize) -> (String, std::thread::JoinHandle<()>) 
 }
 
 fn bundle_for(sock: &Path, vault: Option<&Path>) -> http::Slot {
-    let b = fetch_bundle(
+    let b = fetch_bundle_at(
         sock,
         vault,
         &default_sources(),
         t0(),
+        0,
         &mut NoteCache::default(),
     )
     .unwrap();
@@ -465,7 +491,7 @@ fn index_omits_queue_for_untagged_items() {
         datapad_feed::bundle::parse_source("monthly-reading#Unread|created-desc|queue=backlog")
             .unwrap(),
     ];
-    let b = fetch_bundle(&sock, None, &sources, t0(), &mut NoteCache::default()).unwrap();
+    let b = fetch_bundle_at(&sock, None, &sources, t0(), 0, &mut NoteCache::default()).unwrap();
     let idx: Value = serde_json::from_str(&b.index_json).unwrap();
     let by_title = |t: &str| {
         idx["items"]
@@ -480,6 +506,57 @@ fn index_omits_queue_for_untagged_items() {
     assert!(by_title("Story Five").get("queue").is_none());
     assert_eq!(by_title("Story Two dup")["queue"], "backlog");
     assert_eq!(by_title("Story One")["queue"], "backlog");
+}
+
+#[test]
+fn today_is_the_local_day_not_the_utc_day() {
+    let root = tmpdir("local-day");
+    let vault = root.join("vault");
+    write_vault(&vault);
+    let sock = root.join("cv.sock");
+    fake_cv(
+        &sock,
+        Arc::new(Mutex::new(Vec::new())),
+        vault.to_string_lossy().into_owned(),
+    );
+    let sources =
+        [
+            datapad_feed::bundle::parse_source("daily-reading-list#Reading List|day|queue=today")
+                .unwrap(),
+        ];
+    let titles = |offset: i64| {
+        // t0 is 2026-11-12 12:00 UTC; the fake daemon has rows only on the 12th
+        let b = fetch_bundle_at(
+            &sock,
+            None,
+            &sources,
+            t0(),
+            offset,
+            &mut NoteCache::default(),
+        )
+        .unwrap();
+        let idx: Value = serde_json::from_str(&b.index_json).unwrap();
+        idx["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["title"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(titles(0), ["Story Three", "Story One dup"]);
+    assert_eq!(
+        titles(11 * 3600),
+        ["Story Three", "Story One dup"],
+        "23:00 local, still the 12th"
+    );
+    assert!(
+        titles(13 * 3600).is_empty(),
+        "01:00 local on the 13th: no note rows"
+    );
+    assert!(
+        titles(-13 * 3600).is_empty(),
+        "23:00 local on the 11th: no note rows"
+    );
 }
 
 #[test]

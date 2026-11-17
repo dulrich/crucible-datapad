@@ -433,6 +433,10 @@ pub struct ReadingEntry {
     /// Reading queue (`today`, `works`, `backlog`); absent from old exporters or when untagged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<String>,
+    /// Every queue the item is listed under, ordered today, works, backlog; `queue` is the first.
+    /// Absent from old exporters, which means membership is just `queue`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queues: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

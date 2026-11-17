@@ -1196,6 +1196,7 @@ mod tests {
             rev: None,
             date: None,
             queue: queue.map(str::to_string),
+            queues: vec![],
         }
     }
 

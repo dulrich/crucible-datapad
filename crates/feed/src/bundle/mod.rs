@@ -14,7 +14,7 @@ pub use image::{
     MAX_IMG_H, MAX_IMG_W,
 };
 pub use select::{
-    candidates, day_note_paths, default_sources, merge, parse_source, row_counts, row_is_open,
+    candidates, day_note_path, default_sources, merge, parse_source, row_counts, row_is_open,
     sort_created_desc, Source, QUEUES,
 };
 pub use trial::{run_trial, trial_layout, trial_sheet, variants, SHEET_H, SHEET_W};
@@ -23,8 +23,6 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-/// Per-day sources cover the day notes of the last this-many days.
-pub const WINDOW_DAYS: i64 = 30;
 /// Upper bound on exported items.
 pub const MAX_ITEMS: usize = 1000;
 /// Notes larger than this are skipped.
@@ -39,6 +37,8 @@ pub struct Candidate {
     pub created_day: Option<i64>,
     /// The queue of the source it came from (see [`QUEUES`]); `None` for an untagged source.
     pub queue: Option<String>,
+    /// Every queue the path was found under, ordered today, works, backlog (after [`merge`]).
+    pub queues: Vec<String>,
 }
 
 /// One served note: everything the routes and the index need, keyed by item id in [`Bundle`].
@@ -115,6 +115,7 @@ mod testkit {
             minutes: None,
             created_day: None,
             queue: None,
+            queues: vec![],
         }
     }
 

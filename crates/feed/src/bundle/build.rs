@@ -177,6 +177,7 @@ pub fn build_with(cands: &[Candidate], vault: &Path, now: u64, cache: &mut NoteC
             rev: Some(e.rev.clone()),
             date: c.created_day.map(day_string),
             queue: c.queue.clone(),
+            queues: c.queues.clone(),
         });
         records.insert(
             id,
@@ -222,6 +223,7 @@ mod tests {
                 minutes: Some(4),
                 created_day: None,
                 queue: None,
+                queues: vec![],
             },
             Candidate {
                 path: "in/gone.md".into(),
@@ -230,6 +232,7 @@ mod tests {
                 minutes: None,
                 created_day: None,
                 queue: None,
+                queues: vec![],
             },
             Candidate {
                 path: "../escape.md".into(),
@@ -238,6 +241,7 @@ mod tests {
                 minutes: None,
                 created_day: None,
                 queue: None,
+                queues: vec![],
             },
         ];
         let b = build(&cands, &d, 1_000_000_000);

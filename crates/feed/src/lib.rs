@@ -28,7 +28,7 @@ pub struct SourceStat {
     pub days_with_rows: usize,
 }
 
-/// Runs one source against the daemon. `today` is a day number.
+/// Runs one source against the daemon. `today` is the host-local day number.
 pub fn run_source(
     client: &mut cv::Client,
     source: &Source,
@@ -38,14 +38,15 @@ pub fn run_source(
     let mut lists = Vec::new();
     let results: Vec<cv::ViewResult> = if source.per_day {
         let mut v = Vec::new();
-        for p in bundle::day_note_paths(today) {
-            let r = client.view_run(&source.view_id, Some(&p))?;
-            stat.days_queried += 1;
-            if r.row_count() > 0 {
-                stat.days_with_rows += 1;
-            }
-            v.push(r);
+        // Today's note only. Rollover: the exporter rebuilds by generation/age, not at local
+        // midnight, so the list can lag the date change until the next rebuild.
+        let p = bundle::day_note_path(today);
+        let r = client.view_run(&source.view_id, Some(&p))?;
+        stat.days_queried += 1;
+        if r.row_count() > 0 {
+            stat.days_with_rows += 1;
         }
+        v.push(r);
         v
     } else {
         vec![client.view_run(&source.view_id, None)?]
@@ -62,6 +63,7 @@ pub fn run_source(
     }
     for c in &mut cands {
         c.queue.clone_from(&source.queue);
+        c.queues = source.queue.iter().cloned().collect();
     }
     stat.candidates = cands.len();
     Ok((cands, stat))
@@ -70,6 +72,7 @@ pub fn run_source(
 /// Queries the cv daemon for every source and renders the merged bundle at `now`. A source that
 /// fails is logged (view id only) and skipped; all sources failing is an error. `vault`
 /// overrides the vault root the daemon reports in `hello`. Unchanged notes are reused from `cache`.
+/// "Today" for per-day sources is the host's local date.
 pub fn fetch_bundle(
     socket: &Path,
     vault: Option<&Path>,
@@ -77,12 +80,31 @@ pub fn fetch_bundle(
     now: u64,
     cache: &mut bundle::NoteCache,
 ) -> Result<bundle::Bundle, String> {
+    fetch_bundle_at(
+        socket,
+        vault,
+        sources,
+        now,
+        timeutil::local_utc_offset(now),
+        cache,
+    )
+}
+
+/// [`fetch_bundle`] with the local UTC offset (seconds) injected, so "today" is deterministic.
+pub fn fetch_bundle_at(
+    socket: &Path,
+    vault: Option<&Path>,
+    sources: &[Source],
+    now: u64,
+    utc_offset: i64,
+    cache: &mut bundle::NoteCache,
+) -> Result<bundle::Bundle, String> {
     let mut client = cv::Client::connect(socket)?;
     let vault = vault
         .map(Path::to_path_buf)
         .or_else(|| client.vault_root.as_deref().map(PathBuf::from))
         .ok_or("no vault root: pass --vault (the daemon reported none)")?;
-    let today = i64::try_from(now / 86_400).unwrap_or(0);
+    let today = timeutil::local_day(now, utc_offset);
     let mut lists = Vec::new();
     let mut failed = 0;
     for s in sources {
@@ -140,7 +162,7 @@ pub fn probe_views(socket: &Path, sources: &[Source], now: u64) -> Result<String
     use std::fmt::Write as _;
     let mut client = cv::Client::connect(socket)?;
     let ids = client.views_list()?;
-    let today = i64::try_from(now / 86_400).unwrap_or(0);
+    let today = timeutil::local_day(now, timeutil::local_utc_offset(now));
     let mut out = format!("views total: {}\n", ids.len());
     let mut lists = Vec::new();
     for s in sources {
@@ -198,6 +220,19 @@ pub fn probe_views(socket: &Path, sources: &[Source], now: u64) -> Result<String
         out,
         "queues: today={} works={} backlog={} untagged={}",
         counts[0], counts[1], counts[2], counts[3]
+    );
+    let member = |n: &str| {
+        merged
+            .iter()
+            .filter(|c| c.queues.iter().any(|q| q == n))
+            .count()
+    };
+    let _ = writeln!(
+        out,
+        "queue membership (an item in two queues counts in both): today={} works={} backlog={}",
+        member("today"),
+        member("works"),
+        member("backlog")
     );
     let _ = writeln!(
         out,

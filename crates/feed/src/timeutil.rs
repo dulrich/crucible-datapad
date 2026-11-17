@@ -83,3 +83,73 @@ mod tests {
         assert_eq!(parse_day("2026-01-01x"), None);
     }
 }
+
+/// The host's UTC offset in seconds at `now` (positive east of UTC), via `localtime_r`.
+pub fn local_utc_offset(now: u64) -> i64 {
+    use std::ffi::{c_char, c_int, c_long};
+    #[repr(C)]
+    struct Tm {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+        tm_gmtoff: c_long,
+        tm_zone: *const c_char,
+    }
+    extern "C" {
+        fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    }
+    let t = i64::try_from(now).unwrap_or(0);
+    let mut tm = Tm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 1,
+        tm_mon: 0,
+        tm_year: 70,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: std::ptr::null(),
+    };
+    // SAFETY: `t` and `tm` are valid for the call; `localtime_r` is thread-safe and writes only `tm`.
+    let r = unsafe { localtime_r(&t, &mut tm) };
+    if r.is_null() {
+        0
+    } else {
+        tm.tm_gmtoff as i64 // c_long: i32 on the armv7 workspace check, i64 on the host
+    }
+}
+
+/// The local day number (days since 1970-01-01) at `now` for a UTC offset in seconds.
+pub fn local_day(now: u64, utc_offset: i64) -> i64 {
+    (i64::try_from(now).unwrap_or(0) + utc_offset).div_euclid(86_400)
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+
+    #[test]
+    fn local_day_crosses_midnight_with_offset() {
+        let d = days_from_civil(2026, 11, 12);
+        // 2026-11-12 02:00 UTC
+        let now = u64::try_from(d).unwrap() * 86_400 + 7_200;
+        assert_eq!(local_day(now, 0), d);
+        assert_eq!(
+            local_day(now, -6 * 3600),
+            d - 1,
+            "CST: still the 11th locally"
+        );
+        // 2026-11-12 23:00 UTC is already the 13th at +2h, still the 12th at -6h
+        let late = u64::try_from(d).unwrap() * 86_400 + 23 * 3600;
+        assert_eq!(local_day(late, 2 * 3600), d + 1);
+        assert_eq!(local_day(late, -6 * 3600), d);
+    }
+}
