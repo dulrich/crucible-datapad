@@ -11,12 +11,10 @@ use feeds::cache::{now_secs, Cache};
 use feeds::models::item_key;
 use screen::{Orientation, Rect};
 use ui::{
-    AwayContent, CardId, Daily, DashboardInput, DeviceStatus, Feed, Fonts, Forecast, Frame,
-    ItemLayout, ItemNav, QueueId, RateLimits, ReadingIndex, ReadingItem, Target,
+    Astro, AwayContent, CardId, Daily, DashboardInput, DeviceStatus, Feed, Fonts, Forecast, Frame,
+    ItemLayout, ItemNav, QueueId, RateLimits, ReadingIndex, ReadingItem, SettingsInput, Target,
+    REFRESH_CHOICES_MIN,
 };
-
-/// The default reader text preset (Medium) until WP-5 wires the override.
-const PRESET: u8 = 1;
 
 use crate::away;
 use crate::clock;
@@ -28,7 +26,8 @@ use crate::net::{self, NetDone, Outbox};
 pub use crate::sched::Wave;
 use crate::sched::{RedrawPolicy, Scheduler, Tick};
 use crate::store::{
-    classify, evict_images, item_needs_fetch, load_images, K_DAILY, K_RATE, K_READING, K_WEATHER,
+    classify, evict_images, item_needs_fetch, load_images, K_ASTRO, K_DAILY, K_RATE, K_READING,
+    K_WEATHER,
 };
 use crate::sysops::{SystemOps, POWERD};
 use crate::view::{is_stale, View};
@@ -126,6 +125,11 @@ pub struct Session {
     /// The mode picked on the dashboard control (persisted); overrides `cfg.away.mode`.
     pub away_mode: Option<AwayMode>,
     pub state_path: PathBuf,
+    /// The dashboard's selected queue tab (not persisted).
+    pub queue_tab: QueueId,
+    /// The Settings overrides as loaded and changed (the orientation, light and away fields of
+    /// this copy are not authoritative; the session's own fields are, see `persist`).
+    pub prefs: State,
 }
 
 impl Session {
@@ -142,7 +146,7 @@ impl Session {
         Session {
             cache,
             fonts: Fonts::embedded().with_unsupported(cfg.unsupported_glyphs),
-            sched: Scheduler::new(cfg.refresh_secs),
+            sched: Scheduler::new(state.refresh_secs(&cfg)),
             policy: RedrawPolicy::new(cfg.waveforms, cfg.full_refresh_every),
             cfg,
             view: View::Dashboard,
@@ -167,29 +171,154 @@ impl Session {
             away_next: state.away_next,
             away_mode: state.away_mode,
             state_path,
+            queue_tab: QueueId::Today,
+            prefs: state.clone(),
         }
+    }
+
+    /// The feed refresh interval in force (Settings override, else `config.json`).
+    pub fn refresh_secs(&self) -> u64 {
+        self.prefs.refresh_secs(&self.cfg)
+    }
+
+    /// Cached feeds older than this are Stale: twice the effective refresh interval, so a
+    /// Settings change moves it too.
+    pub fn stale_after(&self) -> u64 {
+        self.refresh_secs() * 2
+    }
+
+    /// Suspend while away, as in force from the next away entry.
+    pub fn suspend_enabled(&self) -> bool {
+        self.prefs.suspend_enabled(&self.cfg)
     }
 
     pub fn reading_feed(&self, now: u64) -> Feed<ReadingIndex> {
         if self.cfg.reading_base().is_none() {
             return Feed::Missing(Some("not configured".into()));
         }
-        classify(self.cache.read_at(K_READING, now), self.cfg.stale_after())
+        classify(self.cache.read_at(K_READING, now), self.stale_after())
     }
 
     fn weather_feed(&self, now: u64) -> Feed<Forecast> {
-        classify(self.cache.read_at(K_WEATHER, now), self.cfg.stale_after())
+        classify(self.cache.read_at(K_WEATHER, now), self.stale_after())
+    }
+
+    fn astro_feed(&self, now: u64) -> Feed<Astro> {
+        classify(self.cache.read_at(K_ASTRO, now), self.stale_after())
     }
 
     fn rate_feed(&self, now: u64) -> Feed<RateLimits> {
-        classify(self.cache.read_at(K_RATE, now), self.cfg.stale_after())
+        classify(self.cache.read_at(K_RATE, now), self.stale_after())
     }
 
     fn daily_feed(&self, now: u64) -> Feed<Daily> {
         classify(
             self.cache.read_at::<Daily>(K_DAILY, now),
-            self.cfg.stale_after(),
+            self.stale_after(),
         )
+    }
+
+    /// The ids the queue's index lists, in index order: the queue's entries minus the locally
+    /// read ones (what `reading_index` shows), plus `keep` (the open item, so marking it read
+    /// does not lose its neighbours).
+    fn queue_order(&self, queue: QueueId, keep: Option<&str>, now: u64) -> Vec<String> {
+        let read = self.read_set();
+        match self.reading_feed(now).value() {
+            Some(idx) if queue != QueueId::Bookshelf => ui::queue_entries(idx, queue)
+                .into_iter()
+                .filter(|e| !read.contains(&e.id) || keep == Some(e.id.as_str()))
+                .map(|e| e.id.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The reader bar state of the open item: neighbours in its queue's filtered order. An item
+    /// that is not in the queue at all (the index refreshed it away) has neither neighbour and
+    /// no position.
+    fn item_nav(&self, queue: QueueId, id: &str, now: u64) -> ItemNav {
+        let order = self.queue_order(queue, Some(id), now);
+        match order.iter().position(|x| x == id) {
+            Some(i) => ItemNav {
+                prev: i > 0,
+                next: i + 1 < order.len(),
+                position: Some((i + 1, order.len())),
+            },
+            None => ItemNav::default(),
+        }
+    }
+
+    /// The neighbour of the open item (`step` -1 / +1) in its queue's order.
+    fn neighbour(&self, step: i32, now: u64) -> Option<String> {
+        let View::Item { item, queue, .. } = &self.view else {
+            return None;
+        };
+        let order = self.queue_order(*queue, Some(&item.id), now);
+        let i = order.iter().position(|x| *x == item.id)?;
+        let j = if step < 0 { i.checked_sub(1)? } else { i + 1 };
+        order.get(j).cloned()
+    }
+
+    /// The frame of one index page (a queue's reading rows, or the empty Bookshelf).
+    fn index_frame(&self, queue: QueueId, page: usize, now: u64) -> Frame {
+        if queue == QueueId::Bookshelf {
+            return ui::bookshelf_index(
+                &self.fonts,
+                &[],
+                page,
+                self.orientation,
+                Some("Bookshelf arrives in a later update"),
+            );
+        }
+        ui::reading_index(
+            &self.fonts,
+            &self.reading_feed(now),
+            Some(queue),
+            page,
+            self.orientation,
+            &self.read_set(),
+            self.pending.as_deref(),
+        )
+    }
+
+    /// The index page that lists `id` (Back from an item that next/prev moved); `fallback` when
+    /// the id is not listed (marked read meanwhile).
+    fn index_page_of(&self, queue: QueueId, id: &str, fallback: usize, now: u64) -> usize {
+        let pages = self.index_frame(queue, 0, now).pages;
+        for p in 0..pages {
+            let f = self.index_frame(queue, p, now);
+            if f.targets
+                .iter()
+                .any(|(_, t)| matches!(t, Target::ReadingRow(r) if r == id))
+            {
+                return p;
+            }
+        }
+        fallback.min(pages.max(1) - 1)
+    }
+
+    fn settings_input(&self) -> SettingsInput {
+        let mins = self.refresh_secs() / 60;
+        let refresh = (0..REFRESH_CHOICES_MIN.len())
+            .min_by_key(|&i| u64::from(REFRESH_CHOICES_MIN[i]).abs_diff(mins))
+            .unwrap_or(0);
+        // The USB mode shown is the one for the next launch (override, else the launch value).
+        let usb = self
+            .prefs
+            .usb_mode
+            .as_deref()
+            .and_then(config::UsbMode::parse)
+            .unwrap_or(self.cfg.usb);
+        SettingsInput {
+            away_mode: self.effective_mode().index(),
+            light: self.light.selected(),
+            orientation: u8::from(self.orientation == Orientation::Landscape),
+            reader_size: self.prefs.reader_preset(),
+            density: self.prefs.density_preset(),
+            refresh: refresh as u8,
+            suspend: self.suspend_enabled(),
+            usb_mode: u8::from(usb == config::UsbMode::Handback),
+        }
     }
 
     fn dashboard_input(&self, now: u64) -> DashboardInput {
@@ -204,12 +333,13 @@ impl Session {
             },
             weather: self.weather_feed(now),
             rate_limits: self.rate_feed(now),
-            astro: Feed::Missing(None),
+            astro: self.astro_feed(now),
             daily: self.daily_feed(now),
             reading: self.reading_feed(now),
+            // The Bookshelf stays empty until its `cc.db` list lands.
             bookshelf: Vec::new(),
-            queue_tab: QueueId::Today,
-            density: 1,
+            queue_tab: self.queue_tab,
+            density: self.prefs.density_preset(),
             light: self.light.selected(),
             busy: self.busy,
             usb: crate::usb::link().control(self.cfg.usb),
@@ -236,25 +366,24 @@ impl Session {
                 self.layout = None;
                 ui::dashboard(&self.fonts, &self.dashboard_input(now), self.orientation)
             }
-            View::Index { page } => {
+            View::Index { queue, page } => {
                 self.layout = None;
-                ui::reading_index(
-                    &self.fonts,
-                    &self.reading_feed(now),
-                    None,
-                    *page,
-                    self.orientation,
-                    &self.read_set(),
-                    self.pending.as_deref(),
-                )
+                self.index_frame(*queue, *page, now)
             }
-            View::Item { item, page, .. } => {
+            View::Settings { .. } => {
+                self.layout = None;
+                ui::settings(&self.fonts, &self.settings_input(), self.orientation)
+            }
+            View::Item {
+                item, page, queue, ..
+            } => {
+                let preset = self.prefs.reader_preset();
                 // The layout is per orientation; an open drops it (`open_item`), so a present
                 // one is for this item.
                 if self
                     .layout
                     .as_ref()
-                    .is_none_or(|l| l.orientation() != self.orientation || l.preset() != PRESET)
+                    .is_none_or(|l| l.orientation() != self.orientation || l.preset() != preset)
                 {
                     let images = &self.images;
                     let look = |src: &str| {
@@ -265,13 +394,14 @@ impl Session {
                         &self.fonts,
                         item,
                         self.orientation,
-                        PRESET,
+                        preset,
                         &look,
                     ));
                 }
                 let marked = net::lock(&self.outbox).marked(&item.id);
+                let nav = self.item_nav(*queue, &item.id, now);
                 match &self.layout {
-                    Some(l) => l.page_frame(&self.fonts, *page, marked, &ItemNav::default()),
+                    Some(l) => l.page_frame(&self.fonts, *page, marked, &nav),
                     None => unreachable!("layout built above"),
                 }
             }
@@ -366,6 +496,7 @@ impl Session {
             light: self.light.selected(),
             away_next: self.away_next,
             away_mode: self.away_mode,
+            ..self.prefs.clone()
         };
         // State::save itself is silent once storage was handed back to USB.
         match st.save(Path::new(&self.state_path)) {
@@ -374,16 +505,52 @@ impl Session {
         }
     }
 
-    /// Open a cached item from the current index page.
+    /// Open a cached item from the current index page, or from the open item (next/prev keeps
+    /// its queue and index page).
     fn open_item(&mut self, item: ReadingItem) {
-        let from = self.view.page();
+        let (queue, from) = match &self.view {
+            View::Index { queue, page } => (*queue, *page),
+            View::Item { queue, from, .. } => (*queue, *from),
+            _ => (self.queue_tab, 0),
+        };
         self.layout = None;
         self.view = View::Item {
             item: Box::new(item),
             page: 0,
             from,
+            queue,
         };
         self.policy.view_changed();
+    }
+
+    /// Open `id` as a tapped index row does: from the cache (refreshing a stale copy in the
+    /// background), else an item fetch with the row pending. The wave to redraw with.
+    fn open_row(&mut self, id: &str, req: &mut Req) -> Option<Wave> {
+        let stale = item_needs_fetch(&self.cache, id);
+        if let Some(item) = self.open_cached(id) {
+            if stale {
+                // Shown as cached now; refreshed in the background (no hot swap).
+                req.net.push(NetCmd::Prefetch(vec![id.to_string()]));
+            }
+            self.open_item(item);
+            Some(Wave::Nav)
+        } else if self.cfg.reading_base().is_some() {
+            self.pending = Some(id.to_string());
+            req.net.push(NetCmd::Fetch(id.to_string()));
+            Some(Wave::Nav)
+        } else {
+            logf!("item {id}: not cached and reading not configured");
+            None
+        }
+    }
+
+    /// A rotation: toggle the orientation, restart pagination, persist.
+    fn rotate(&mut self) -> Wave {
+        self.orientation = self.orientation.toggled();
+        self.view = std::mem::replace(&mut self.view, View::Dashboard).first_page();
+        logf!("rotate: now {:?}", self.orientation);
+        self.persist();
+        self.policy.rotate()
     }
 
     /// Queue a Refresh on the worker and show busy at once (partials of the busy rects only).
@@ -474,7 +641,8 @@ impl Session {
                     if item.is_none() {
                         logf!("item {id}: fetch failed; open abandoned");
                     }
-                    if let (Some(item), View::Index { .. }) = (item, &self.view) {
+                    if let (Some(item), View::Index { .. } | View::Item { .. }) = (item, &self.view)
+                    {
                         self.open_item(item);
                     }
                     if !away {
@@ -548,30 +716,76 @@ impl Session {
                 self.persist();
                 draw = Some(Wave::Nav);
             }
-            Some(Target::Rotate) => {
-                self.orientation = self.orientation.toggled();
-                self.view = std::mem::replace(&mut self.view, View::Dashboard).first_page();
-                logf!("rotate: now {:?}", self.orientation);
-                self.persist();
-                draw = Some(self.policy.rotate());
+            Some(Target::Rotate) => draw = Some(self.rotate()),
+            Some(Target::SetOrientation(i))
+                if *i <= 1 && (*i == 1) != (self.orientation == Orientation::Landscape) =>
+            {
+                draw = Some(self.rotate());
             }
-            Some(Target::ReadingRow(id)) => {
-                let stale = item_needs_fetch(&self.cache, id);
-                if let Some(item) = self.open_cached(id) {
-                    if stale {
-                        // Shown as cached now; refreshed in the background (no hot swap).
-                        req.net.push(NetCmd::Prefetch(vec![id.clone()]));
-                    }
-                    self.open_item(item);
-                    draw = Some(Wave::Nav);
-                } else if self.cfg.reading_base().is_some() {
-                    self.pending = Some(id.clone());
-                    req.net.push(NetCmd::Fetch(id.clone()));
-                    draw = Some(Wave::Nav);
-                } else {
-                    logf!("item {id}: not cached and reading not configured");
+            Some(Target::ReadingRow(id)) => draw = self.open_row(id, &mut req),
+            Some(t @ (Target::PrevItem | Target::NextItem)) => {
+                let step = if *t == Target::PrevItem { -1 } else { 1 };
+                match self.neighbour(step, now) {
+                    Some(id) => draw = self.open_row(&id, &mut req),
+                    None => logf!("item nav: no neighbour"),
                 }
             }
+            Some(Target::Queue(q)) if matches!(self.view, View::Dashboard) => {
+                if *q == self.queue_tab {
+                    // The selected tab (or its "open list" affordance) opens the list.
+                    self.view = View::Index { queue: *q, page: 0 };
+                    self.policy.view_changed();
+                } else {
+                    self.queue_tab = *q;
+                }
+                draw = Some(Wave::Nav);
+            }
+            Some(Target::Back) if matches!(self.view, View::Item { .. }) => {
+                // The item last shown may sit on another index page than the one it was
+                // opened from (next/prev), so find its page in the queue's current index.
+                if let View::Item {
+                    item, from, queue, ..
+                } = &self.view
+                {
+                    let page = self.index_page_of(*queue, &item.id, *from, now);
+                    self.view = View::Index {
+                        queue: *queue,
+                        page,
+                    };
+                    self.policy.view_changed();
+                    draw = Some(Wave::Nav);
+                }
+            }
+            Some(Target::SetReaderSize(i)) if usize::from(*i) < ui::READER_SIZES.len() => {
+                self.prefs.reader_size = Some(*i);
+                self.layout = None;
+                self.persist();
+                draw = Some(Wave::Nav);
+            }
+            Some(Target::SetDensity(i)) if usize::from(*i) < ui::DENSITIES.len() => {
+                self.prefs.density = Some(*i);
+                self.persist();
+                draw = Some(Wave::Nav);
+            }
+            Some(Target::SetRefresh(i)) if usize::from(*i) < REFRESH_CHOICES_MIN.len() => {
+                self.prefs.refresh_min = Some(REFRESH_CHOICES_MIN[usize::from(*i)]);
+                self.sched.set_refresh_secs(self.refresh_secs());
+                self.persist();
+                draw = Some(Wave::Nav);
+            }
+            Some(Target::SetSuspend(on)) => {
+                self.prefs.suspend = Some(*on);
+                self.persist();
+                draw = Some(Wave::Nav);
+            }
+            Some(Target::SetUsbMode(i)) if *i <= 1 => {
+                // Persisted only: the running session keeps the mode it launched with.
+                let name = if *i == 1 { "handback" } else { "button" };
+                self.prefs.usb_mode = Some(name.to_string());
+                self.persist();
+                draw = Some(Wave::Nav);
+            }
+            Some(Target::Book(_)) => {} // Bookshelf hand-off arrives with the Bookshelf list
             Some(Target::Usb) => {
                 if crate::usb::button_acts(self.cfg.usb, crate::usb::link()) {
                     self.usb_requested = true;
@@ -728,7 +942,13 @@ mod tests {
         let now = Instant::now();
         let r = s.on_tap(Some(&Target::Queue(QueueId::Today)), now, 0, no_drain);
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
-        assert_eq!(s.view, View::Index { page: 0 });
+        assert_eq!(
+            s.view,
+            View::Index {
+                queue: QueueId::Today,
+                page: 0
+            }
+        );
         cache_item(s, "a");
         let r = s.on_tap(Some(&Target::ReadingRow("a".into())), now, 0, no_drain);
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
@@ -738,12 +958,19 @@ mod tests {
             View::Item {
                 page: 0,
                 from: 0,
+                queue: QueueId::Today,
                 ..
             }
         ));
         let r = s.on_tap(Some(&Target::Back), now, 0, no_drain);
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
-        assert_eq!(s.view, View::Index { page: 0 });
+        assert_eq!(
+            s.view,
+            View::Index {
+                queue: QueueId::Today,
+                page: 0
+            }
+        );
         let r = s.on_tap(Some(&Target::Back), now, 0, no_drain);
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
         assert_eq!(s.view, View::Dashboard);
@@ -776,17 +1003,32 @@ mod tests {
     fn page_turn_cadence_coalescing_and_stale_drop() {
         let mut t = session("turn");
         let s = &mut t.s;
-        s.view = View::Index { page: 0 };
+        s.view = View::Index {
+            queue: QueueId::Today,
+            page: 0,
+        };
         s.frame = Some(paged_frame(5));
         let now = Instant::now();
         let r = s.on_tap(Some(&Target::NextPage), now, 0, no_drain);
         let partial = Wave::Fixed(s.cfg.waveforms.page_turn, UpdateMode::Partial);
         assert_eq!(r.draws, [whole(partial, true)]);
-        assert_eq!(s.view, View::Index { page: 1 });
+        assert_eq!(
+            s.view,
+            View::Index {
+                queue: QueueId::Today,
+                page: 1
+            }
+        );
         // Two more folded in by the drain: one render to page 3.
         let r = s.on_tap(Some(&Target::NextPage), now, 0, |_, f| (f + 2, 3));
         assert_eq!(r.draws.len(), 1);
-        assert_eq!(s.view, View::Index { page: 4 });
+        assert_eq!(
+            s.view,
+            View::Index {
+                queue: QueueId::Today,
+                page: 4
+            }
+        );
         // Clamped at the end: no draw, the drain is never run.
         let r = s.on_tap(Some(&Target::NextPage), now, 0, |_, _| unreachable!());
         assert!(r.draws.is_empty());
@@ -794,7 +1036,13 @@ mod tests {
         s.turn_quiet = Some(now + std::time::Duration::from_secs(1));
         let r = s.on_tap(Some(&Target::PrevPage), now, 0, |_, _| unreachable!());
         assert!(r.draws.is_empty());
-        assert_eq!(s.view, View::Index { page: 4 });
+        assert_eq!(
+            s.view,
+            View::Index {
+                queue: QueueId::Today,
+                page: 4
+            }
+        );
         assert!(s.on_down(5, 5, now).draws.is_empty(), "stale highlight");
         s.turn_quiet = None;
         assert_eq!(s.on_down(5, 5, now).draws, [Draw::Highlight(5, 5)]);
@@ -811,7 +1059,10 @@ mod tests {
             },
             s.cfg.full_refresh_every,
         );
-        s.view = View::Index { page: 0 };
+        s.view = View::Index {
+            queue: QueueId::Today,
+            page: 0,
+        };
         s.frame = Some(paged_frame(2));
         let r = s.on_tap(Some(&Target::NextPage), Instant::now(), 0, no_drain);
         assert_eq!(
@@ -831,6 +1082,7 @@ mod tests {
             item: crate::view::tests::item(),
             page: 0,
             from: 0,
+            queue: QueueId::Today,
         };
         let r = s.on_tap(Some(&Target::MarkRead), Instant::now(), 0, no_drain);
         assert_eq!(r.net, [NetCmd::OutboxChanged]);
@@ -869,8 +1121,14 @@ mod tests {
         );
         let f = s.frame.as_ref().unwrap();
         assert_eq!(f.orientation, Orientation::Landscape);
-        let fresh = ui::ItemLayout::new(&s.fonts, &item, Orientation::Landscape, PRESET, &|_| None)
-            .page_frame(&s.fonts, 0, false, &ItemNav::default());
+        let fresh = ui::ItemLayout::new(
+            &s.fonts,
+            &item,
+            Orientation::Landscape,
+            config::READER_DEFAULT,
+            &|_| None,
+        )
+        .page_frame(&s.fonts, 0, false, &ItemNav::default());
         assert_eq!(f.surface.data(), fresh.surface.data());
         assert_eq!(f.pages, fresh.pages);
         // Opening again (even the same id) rebuilds.
@@ -885,7 +1143,10 @@ mod tests {
     fn uncached_row_fetches_then_opens_or_abandons() {
         let mut t = session("fetch");
         let s = &mut t.s;
-        s.view = View::Index { page: 0 };
+        s.view = View::Index {
+            queue: QueueId::Today,
+            page: 0,
+        };
         let now = Instant::now();
         let r = s.on_tap(Some(&Target::ReadingRow("b".into())), now, 0, no_drain);
         assert_eq!(r.net, [NetCmd::Fetch("b".into())]);
@@ -905,7 +1166,10 @@ mod tests {
         assert_eq!(r.draws, [done]);
         assert!(matches!(&s.view, View::Item { item, .. } if item.id == "b"));
         // Abandoned: a tap on nothing while pending clears the busy row with a nav redraw.
-        s.view = View::Index { page: 0 };
+        s.view = View::Index {
+            queue: QueueId::Today,
+            page: 0,
+        };
         s.on_tap(Some(&Target::ReadingRow("c".into())), now, 0, no_drain);
         let r = s.on_tap(None, now, 0, no_drain);
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
@@ -916,6 +1180,339 @@ mod tests {
             ok: false,
         });
         assert_eq!(r, Req::default());
+    }
+
+    /// A reading index of `n` entries `e00..`, queue-tagged by `queue(i)`, written to the cache.
+    fn cache_index(s: &Session, n: usize, queue: impl Fn(usize) -> Option<&'static str>) {
+        let items: Vec<_> = (0..n)
+            .map(|i| {
+                let mut e = serde_json::json!({
+                    "id": format!("e{i:02}"),
+                    "title": format!("Entry number {i}"),
+                    "fetchedAt": "2026-11-17T00:00:00Z",
+                });
+                if let Some(q) = queue(i) {
+                    e["queue"] = q.into();
+                }
+                e
+            })
+            .collect();
+        let body = serde_json::json!({ "items": items }).to_string();
+        s.cache.write(K_READING, &body).unwrap();
+    }
+
+    fn open(s: &mut Session, id: &str) {
+        let now = Instant::now();
+        s.view = View::Index {
+            queue: QueueId::Backlog,
+            page: 0,
+        };
+        cache_item(s, id);
+        s.on_tap(
+            Some(&Target::ReadingRow(id.into())),
+            now,
+            now_secs(),
+            no_drain,
+        );
+    }
+
+    fn item_id(s: &Session) -> &str {
+        match &s.view {
+            View::Item { item, .. } => &item.id,
+            v => panic!("not an item: {v:?}"),
+        }
+    }
+
+    #[test]
+    fn dashboard_tab_select_vs_open_and_back() {
+        let mut t = session("tabs");
+        let s = &mut t.s;
+        let now = Instant::now();
+        assert_eq!(s.queue_tab, QueueId::Today);
+        // Another tab only selects it: a dashboard redraw, no navigation.
+        let r = s.on_tap(Some(&Target::Queue(QueueId::Works)), now, 0, no_drain);
+        assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+        assert_eq!((&s.view, s.queue_tab), (&View::Dashboard, QueueId::Works));
+        // The selected tab (or "open list") opens that queue's index.
+        s.on_tap(Some(&Target::Queue(QueueId::Works)), now, 0, no_drain);
+        assert_eq!(
+            s.view,
+            View::Index {
+                queue: QueueId::Works,
+                page: 0
+            }
+        );
+        s.on_tap(Some(&Target::Back), now, 0, no_drain);
+        assert_eq!(s.view, View::Dashboard);
+        assert_eq!(s.queue_tab, QueueId::Works, "the tab stays selected");
+        for q in QueueId::ALL {
+            s.queue_tab = q;
+            s.on_tap(Some(&Target::Queue(q)), now, 0, no_drain);
+            assert_eq!(s.view, View::Index { queue: q, page: 0 });
+            s.render(0);
+            s.on_tap(Some(&Target::Back), now, 0, no_drain);
+        }
+        // Bookshelf: an empty list with its note, tapping a book is a no-op.
+        s.view = View::Index {
+            queue: QueueId::Bookshelf,
+            page: 0,
+        };
+        s.render(0);
+        let r = s.on_tap(Some(&Target::Book("/x".into())), now, 0, no_drain);
+        assert_eq!(r, Req::default());
+    }
+
+    #[test]
+    fn settings_round_trip_from_dashboard_and_item() {
+        let mut t = session("setrt");
+        let s = &mut t.s;
+        let now = Instant::now();
+        s.on_tap(Some(&Target::Settings), now, 0, no_drain);
+        assert!(matches!(&s.view, View::Settings { from } if **from == View::Dashboard));
+        s.render(0);
+        assert!(s.frame.is_some());
+        s.on_tap(Some(&Target::Back), now, 0, no_drain);
+        assert_eq!(s.view, View::Dashboard);
+        // From an item on page 1: Back returns to that very page.
+        cache_index(s, 3, |_| None);
+        open(s, "e01");
+        s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(1);
+        let before = s.view.clone();
+        s.on_tap(Some(&Target::Settings), now, 0, no_drain);
+        assert!(matches!(s.view, View::Settings { .. }));
+        s.on_tap(Some(&Target::Back), now, 0, no_drain);
+        assert_eq!(s.view, before);
+        assert_eq!(s.view.page(), 1);
+    }
+
+    #[test]
+    fn item_next_prev_ends_position_and_uncached_neighbour() {
+        let mut t = session("nextprev");
+        let s = &mut t.s;
+        let (now, wall) = (Instant::now(), now_secs());
+        // Queue tags: e00 e02 e04 today; e01 e03 works; e05 untagged (backlog).
+        cache_index(s, 6, |i| match i {
+            0 | 2 | 4 => Some("today"),
+            1 | 3 => Some("works"),
+            _ => None,
+        });
+        s.view = View::Index {
+            queue: QueueId::Today,
+            page: 0,
+        };
+        cache_item(s, "e00");
+        cache_item(s, "e04");
+        s.on_tap(Some(&Target::ReadingRow("e00".into())), now, wall, no_drain);
+        let nav = s.item_nav(QueueId::Today, "e00", wall);
+        assert_eq!(
+            (nav.prev, nav.next, nav.position),
+            (false, true, Some((1, 3)))
+        );
+        // Prev at the start is a no-op.
+        let r = s.on_tap(Some(&Target::PrevItem), now, wall, no_drain);
+        assert_eq!((item_id(s), r), ("e00", Req::default()));
+        // Next neighbour (e02) is not cached: it behaves like tapping its row.
+        let r = s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
+        assert_eq!(r.net, [NetCmd::Fetch("e02".into())]);
+        assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+        assert_eq!(s.pending.as_deref(), Some("e02"));
+        assert_eq!(
+            item_id(s),
+            "e00",
+            "still the old item until the fetch lands"
+        );
+        cache_item(s, "e02");
+        s.on_net(NetDone::Fetched {
+            id: "e02".into(),
+            ok: true,
+        });
+        assert_eq!(item_id(s), "e02");
+        let nav = s.item_nav(QueueId::Today, "e02", wall);
+        assert_eq!(
+            (nav.prev, nav.next, nav.position),
+            (true, true, Some((2, 3)))
+        );
+        // A cached neighbour opens directly; at the end Next does nothing.
+        let r = s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
+        assert_eq!((item_id(s), r.net.is_empty()), ("e04", true));
+        let nav = s.item_nav(QueueId::Today, "e04", wall);
+        assert_eq!(
+            (nav.prev, nav.next, nav.position),
+            (true, false, Some((3, 3)))
+        );
+        let r = s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
+        assert_eq!((item_id(s), r), ("e04", Req::default()));
+        let r = s.on_tap(Some(&Target::PrevItem), now, wall, no_drain);
+        assert_eq!(item_id(s), "e02");
+        assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+        s.render(wall);
+        assert!(s.frame.is_some());
+    }
+
+    #[test]
+    fn item_nav_follows_read_marks_and_missing_items() {
+        let mut t = session("navread");
+        let s = &mut t.s;
+        let (now, wall) = (Instant::now(), now_secs());
+        cache_index(s, 4, |_| None);
+        for i in 0..4 {
+            cache_item(s, &format!("e{i:02}"));
+        }
+        open(s, "e01");
+        // e00 is read elsewhere: the index hides it, so e01 is the first of three.
+        s.outbox.lock().unwrap().toggle("e00");
+        let nav = s.item_nav(QueueId::Backlog, "e01", wall);
+        assert_eq!(
+            (nav.prev, nav.next, nav.position),
+            (false, true, Some((1, 3)))
+        );
+        // Marking the open item read keeps its place and neighbours (it is kept in the order).
+        s.on_tap(Some(&Target::MarkRead), now, wall, no_drain);
+        let nav = s.item_nav(QueueId::Backlog, "e01", wall);
+        assert_eq!(
+            (nav.prev, nav.next, nav.position),
+            (false, true, Some((1, 3)))
+        );
+        let r = s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
+        assert_eq!((item_id(s), r.net.is_empty()), ("e02", true));
+        // Next never lands on a read item: e01 (read) is skipped going back.
+        let nav = s.item_nav(QueueId::Backlog, "e02", wall);
+        assert_eq!(
+            (nav.prev, nav.next, nav.position),
+            (false, true, Some((1, 2)))
+        );
+        // An item the index no longer lists has no neighbours and no position.
+        let gone = s.item_nav(QueueId::Backlog, "zzz", wall);
+        assert_eq!((gone.prev, gone.next, gone.position), (false, false, None));
+        let other = s.item_nav(QueueId::Works, "e02", wall);
+        assert_eq!(other.position, None, "not in that queue");
+    }
+
+    #[test]
+    fn back_from_item_after_next_crosses_index_pages() {
+        let mut t = session("backpage");
+        let s = &mut t.s;
+        let (now, wall) = (Instant::now(), now_secs());
+        let n = 60;
+        cache_index(s, n, |_| None);
+        for i in 0..n {
+            cache_item(s, &format!("e{i:02}"));
+        }
+        open(s, "e00");
+        for _ in 0..30 {
+            s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
+        }
+        assert_eq!(item_id(s), "e30");
+        assert!(
+            matches!(&s.view, View::Item { from: 0, .. }),
+            "opened from page 0"
+        );
+        s.on_tap(Some(&Target::Back), now, wall, no_drain);
+        let View::Index { queue, page } = s.view.clone() else {
+            panic!("not an index: {:?}", s.view)
+        };
+        assert_eq!(queue, QueueId::Backlog);
+        assert!(page > 0, "the original page 0 would be wrong");
+        s.render(wall);
+        assert!(
+            s.visible_rows().contains(&"e30".to_string()),
+            "page {page} shows the item last shown"
+        );
+        // Back again leaves for the dashboard.
+        s.on_tap(Some(&Target::Back), now, wall, no_drain);
+        assert_eq!(s.view, View::Dashboard);
+    }
+
+    #[test]
+    fn settings_taps_persist_overrides_and_apply() {
+        let mut t = session("setovr");
+        let s = &mut t.s;
+        let now = Instant::now();
+        s.view = View::Settings {
+            from: Box::new(View::Dashboard),
+        };
+        assert_eq!(s.refresh_secs(), 1800);
+        let stale = s.stale_after();
+        assert_eq!(stale, 3600);
+        let tap = |s: &mut Session, t: Target| s.on_tap(Some(&t), now, 0, no_drain);
+        let r = tap(s, Target::SetReaderSize(2));
+        assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+        tap(s, Target::SetDensity(0));
+        tap(s, Target::SetRefresh(0));
+        tap(s, Target::SetSuspend(false));
+        tap(s, Target::SetUsbMode(1));
+        let launch_usb = s.cfg.usb;
+        assert_eq!(s.refresh_secs(), 900, "15 min");
+        assert_eq!(
+            s.stale_after(),
+            1800,
+            "stale follows the effective interval"
+        );
+        assert!(!s.suspend_enabled());
+        assert_eq!(
+            s.cfg.usb, launch_usb,
+            "the running session keeps its launch USB mode"
+        );
+        // Out-of-range indices change nothing.
+        tap(s, Target::SetReaderSize(3));
+        tap(s, Target::SetRefresh(3));
+        tap(s, Target::SetUsbMode(2));
+        assert_eq!(s.prefs.reader_size, Some(2));
+        assert_eq!(s.prefs.refresh_min, Some(15));
+        let (st, err) = State::load(&s.state_path);
+        assert_eq!(err, None);
+        assert_eq!(
+            (st.reader_size, st.density, st.refresh_min, st.suspend),
+            (Some(2), Some(0), Some(15), Some(false))
+        );
+        assert_eq!(st.usb_mode.as_deref(), Some("handback"));
+        // The Settings frame shows the new values.
+        let i = s.settings_input();
+        assert_eq!(
+            (i.reader_size, i.density, i.refresh, i.suspend, i.usb_mode),
+            (2, 0, 0, false, 1)
+        );
+        // The orientation segment and the shared handlers work from Settings.
+        tap(s, Target::SetOrientation(1));
+        assert_eq!(s.orientation, Orientation::Landscape);
+        let r = tap(s, Target::SetOrientation(1));
+        assert!(r.draws.is_empty(), "already landscape");
+        tap(s, Target::Light(2));
+        assert_eq!(s.light.selected(), 2);
+        // A new session on the saved state starts with the overrides.
+        let (outbox, _) = Outbox::load(&t.dir.join("outbox2.json"));
+        let mut ops = Fake::default();
+        let light = Light::new(&mut ops, true, [0, 4, 8], 1);
+        let s2 = Session::new(
+            Config::default(),
+            Cache::new(t.dir.join("cache")),
+            &st,
+            light,
+            Box::new(ops),
+            Arc::new(Mutex::new(outbox)),
+            t.dir.join("state.json"),
+        );
+        assert_eq!((s2.prefs.reader_preset(), s2.refresh_secs()), (2, 900));
+        assert!(!s2.suspend_enabled());
+    }
+
+    #[test]
+    fn reader_preset_change_rebuilds_the_layout() {
+        let mut t = session("preset");
+        let s = &mut t.s;
+        let now = Instant::now();
+        cache_item(s, "a");
+        let item = s.open_cached("a").unwrap();
+        s.open_item(item);
+        s.render(0);
+        assert_eq!(s.layout.as_ref().unwrap().preset(), 1);
+        // Through Settings and back: the preset changed, so the layout is rebuilt for it.
+        s.on_tap(Some(&Target::Settings), now, 0, no_drain);
+        s.on_tap(Some(&Target::SetReaderSize(2)), now, 0, no_drain);
+        s.on_tap(Some(&Target::Back), now, 0, no_drain);
+        assert!(matches!(s.view, View::Item { .. }));
+        s.render(0);
+        assert_eq!(s.layout.as_ref().unwrap().preset(), 2);
     }
 
     #[test]

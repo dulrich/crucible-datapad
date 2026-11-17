@@ -160,6 +160,14 @@ impl Suspender {
         }
     }
 
+    /// The suspend setting in force from the next away entry: a value offered during an away
+    /// interval is ignored (the caller offers it again every loop, so it lands after the exit).
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.away_at.is_none() {
+            self.enabled = enabled;
+        }
+    }
+
     /// Follow the away state (call after the away frame was applied): entry logs the battery, exit
     /// resets the interval (failure count, radio verdict).
     pub fn track(&mut self, ops: &mut dyn SystemOps, away: bool, now: Instant, wall: u64) {
@@ -433,6 +441,31 @@ mod tests {
         s.track(&mut f, true, t0, 1000);
         assert!(!step(&mut s, &mut f, late, true));
         assert_eq!(suspends(&f), 0);
+    }
+
+    #[test]
+    fn suspend_setting_lands_at_the_next_away_entry() {
+        let t0 = Instant::now();
+        let late = t0 + AWAY_GRACE;
+        // Disabled at start; switched on while awake: the next away interval suspends.
+        let mut f = radio("0");
+        let mut s = Suspender::new(false);
+        s.set_enabled(true);
+        s.track(&mut f, true, t0, 1000);
+        assert!(settled(&mut s, &mut f, late));
+        // Switched off during an away interval: ignored until the exit, then in force.
+        let mut f = radio("0");
+        let mut s = Suspender::new(true);
+        s.track(&mut f, true, t0, 1000);
+        s.set_enabled(false);
+        assert!(
+            settled(&mut s, &mut f, late),
+            "this interval keeps its value"
+        );
+        s.track(&mut f, false, late, 1000);
+        s.set_enabled(false);
+        s.track(&mut f, true, late, 1000);
+        assert!(!step(&mut s, &mut f, late + AWAY_GRACE, true));
     }
 
     #[test]

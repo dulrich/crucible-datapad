@@ -67,6 +67,12 @@ impl Scheduler {
         }
     }
 
+    /// A Settings change of the feed interval: measured from the last refresh, it applies to the
+    /// next due check (nothing is refreshed at once).
+    pub fn set_refresh_secs(&mut self, refresh_secs: u64) {
+        self.refresh_secs = refresh_secs;
+    }
+
     fn pend(&mut self, due: Due) {
         self.pending.get_or_insert(due);
     }
@@ -296,6 +302,23 @@ mod tests {
         /// The full was caused only by the refresh start (nav policy applies).
         refresh_full: bool,
         resumed: bool,
+    }
+
+    #[test]
+    fn refresh_interval_change_applies_to_the_next_due_check() {
+        let at = |wall: u64| Tick {
+            mono: wall as f64,
+            wall,
+            screensaver: false,
+        };
+        let mut s = super::Scheduler::new(1800);
+        assert!(s.tick(at(1000)).refresh_feeds, "first tick refreshes");
+        assert!(
+            !s.tick(at(2000)).refresh_feeds,
+            "1000 s into a 1800 s interval"
+        );
+        s.set_refresh_secs(900);
+        assert!(s.tick(at(2001)).refresh_feeds, "1001 s >= 900 s");
     }
 
     struct Scheduler {

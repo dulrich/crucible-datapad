@@ -309,7 +309,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
     let mut last_tick: Option<Instant> = None;
     let mut input_alive = true;
     let mut held: Option<Held> = None;
-    let mut sleeper = Suspender::new(s.cfg.away.suspend);
+    let mut sleeper = Suspender::new(s.suspend_enabled());
     loop {
         if STOP.load(Ordering::SeqCst) {
             logf!("signal received, exiting");
@@ -475,6 +475,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         // The suspend point (after the tick, so a due away-mode tick has been applied). A new `In`
         // variant (e.g. a USB plug) arriving after a resume pre-empts the re-suspend: the receive
         // then does not time out.
+        sleeper.set_enabled(s.suspend_enabled());
         sleeper.track(s.ops.as_mut(), s.light.away(), Instant::now(), now_secs());
         let quiet = timed_out && held.is_none() && !rec.is_down() && gesture.is_none() && !power;
         if sleeper.step(

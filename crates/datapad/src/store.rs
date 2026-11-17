@@ -24,8 +24,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 pub const K_WEATHER: &str = "weather";
 pub const K_RATE: &str = "rate-limits";
 pub const K_DAILY: &str = "daily";
-pub const K_STATUS: &str = "status";
-pub const K_FLEET: &str = "fleet";
+pub const K_ASTRO: &str = "astro";
 pub const K_READING: &str = "reading-index";
 
 pub fn classify<T>(r: Result<Option<Cached<T>>, CacheError>, stale_after: u64) -> Feed<T> {
@@ -47,17 +46,12 @@ pub fn jobs(cfg: &Config, mode: AwayMode, today: &str) -> Vec<(String, String, O
             format!("{}?from={today}&to={today}", cfg.daily_url),
             None,
         ),
-        (K_STATUS.into(), cfg.status_url.clone(), None),
+        (K_ASTRO.into(), cfg.astro_url.clone(), None),
     ];
     if let Some(base) = cfg.reading_base() {
         v.push((
             K_READING.into(),
             format!("{base}/reading/index.json"),
-            cfg.reading.token.clone(),
-        ));
-        v.push((
-            K_FLEET.into(),
-            format!("{base}/fleet.json"),
             cfg.reading.token.clone(),
         ));
         if mode != AwayMode::None {
@@ -489,6 +483,10 @@ mod tests {
         let j = jobs(&c, AwayMode::None, "2026-11-12");
         assert_eq!(j.len(), 4);
         assert_eq!(
+            (j[3].0.as_str(), j[3].1.as_str()),
+            (K_ASTRO, "http://192.0.2.10:4770/api/forecast")
+        );
+        assert_eq!(
             j[2].1,
             "http://192.0.2.10:4710/api/daily?from=2026-11-12&to=2026-11-12"
         );
@@ -497,14 +495,12 @@ mod tests {
         let j = jobs(&c, AwayMode::None, "2026-11-12");
         assert_eq!(j[4].1, "http://h:9/reading/index.json");
         assert_eq!(j[4].2.as_deref(), Some("tok"));
-        assert_eq!(j[5].0, K_FLEET);
-        assert_eq!(j[5].1, "http://h:9/fleet.json");
-        assert_eq!(j[5].2.as_deref(), Some("tok"));
-        assert_eq!(j.len(), 6, "no away job in mode none");
+        assert!(j.iter().all(|x| x.0 != "status" && x.0 != "fleet"));
+        assert_eq!(j.len(), 5, "no away job in mode none");
         let j = jobs(&c, AwayMode::Mixed, "2026-11-12");
-        assert_eq!(j[6].0, K_AWAY);
-        assert_eq!(j[6].1, "http://h:9/away/index.json");
-        assert_eq!(j[6].2.as_deref(), Some("tok"));
+        assert_eq!(j[5].0, K_AWAY);
+        assert_eq!(j[5].1, "http://h:9/away/index.json");
+        assert_eq!(j[5].2.as_deref(), Some("tok"));
         assert!(item_key("abc-1").len() <= 64);
     }
 
@@ -512,12 +508,12 @@ mod tests {
     fn classify_fresh_stale_missing() {
         let dir = std::env::temp_dir().join(format!("datapad-app-{}", std::process::id()));
         let cache = Cache::new(&dir);
-        cache.write_at(K_STATUS, r#"{"hosts":[]}"#, 1000).unwrap();
-        let f: Feed<ui::Status> = classify(cache.read_at(K_STATUS, 1000 + 3600), 3600);
+        cache.write_at(K_ASTRO, r#"{"days":[]}"#, 1000).unwrap();
+        let f: Feed<ui::Astro> = classify(cache.read_at(K_ASTRO, 1000 + 3600), 3600);
         assert!(matches!(f, Feed::Fresh(_)));
-        let f: Feed<ui::Status> = classify(cache.read_at(K_STATUS, 1000 + 3601), 3600);
+        let f: Feed<ui::Astro> = classify(cache.read_at(K_ASTRO, 1000 + 3601), 3600);
         assert!(matches!(f, Feed::Stale(_)));
-        let f: Feed<ui::Status> = classify(cache.read_at("nope", 0), 3600);
+        let f: Feed<ui::Astro> = classify(cache.read_at("nope", 0), 3600);
         assert_eq!(f, Feed::Missing(None));
         let _ = std::fs::remove_dir_all(dir);
     }

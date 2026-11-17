@@ -2,7 +2,7 @@
   "weather_url": "http://192.0.2.10:4770/api/forecast/summary",
   "rate_limits_url": "http://192.0.2.10:4710/api/rate-limits/current",
   "daily_url": "http://192.0.2.10:4710/api/daily",
-  "status_url": "http://192.0.2.10:4730/api/status",
+  "astro_url": "http://192.0.2.10:4770/api/forecast",
   "reading": {
     "url": "http://WORKSTATION-LAN-IP:PORT",
     "token": "replace-with-the-exporter-bearer-token"

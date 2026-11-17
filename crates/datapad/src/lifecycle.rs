@@ -224,18 +224,29 @@ pub fn run() -> i32 {
     clear_stale_marker();
     crate::log::init("datapad");
     logf!("datapad {} starting", env!("FLEET_BUILD_ID"));
-    let (cfg, err) = Config::load(config::DEFAULT_PATH);
+    let (mut cfg, err) = Config::load(config::DEFAULT_PATH);
     if let Some(e) = err {
         logf!("config: {e}; running on defaults");
     }
+    // State loads before the USB mode is set: the Settings override wins for the whole launch,
+    // and takeover, `finish()`, the session and the event loop all read this one value.
+    let (state, state_err) = State::load(Path::new(config::STATE_PATH));
+    let (usb_mode, usb_src, usb_warn) = config::resolve_usb(cfg.usb, state.usb_mode.as_deref());
+    if let Some(w) = usb_warn {
+        logf!("{w}");
+    }
+    cfg.usb = usb_mode;
     usb::set_mode(cfg.usb);
     usb::set_link(usb::start_link(usb::charger_present()));
-    logf!("usb: mode {:?}, link {:?}", usb::mode(), usb::link());
+    logf!(
+        "usb: mode {:?} (from {usb_src:?}), link {:?}",
+        usb::mode(),
+        usb::link()
+    );
     apply_tz(cfg.tz.as_deref());
     let _ = std::fs::remove_file(clean_marker_path(HEARTBEAT));
     beat();
-    let (state, err) = State::load(Path::new(config::STATE_PATH));
-    if let Some(e) = err {
+    if let Some(e) = state_err {
         logf!("state: {e}; using defaults");
     }
     logf!(
@@ -374,6 +385,7 @@ mod tests {
             light: 1,
             away_next: 0,
             away_mode: None,
+            ..State::default()
         };
         assert!(st.save(&d.join("state.json")).is_ok());
         assert!(!d.join("state.json").exists(), "state not saved");

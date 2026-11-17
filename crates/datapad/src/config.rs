@@ -186,7 +186,8 @@ pub struct Config {
     pub rate_limits_url: String,
     /// `?from=<today>&to=<today>` is appended.
     pub daily_url: String,
-    pub status_url: String,
+    /// The full `/api/forecast` document (sun and moon section); default beside `weather_url`.
+    pub astro_url: String,
     pub reading: Reading,
     /// Feed refresh cadence, seconds (>= 60).
     pub refresh_secs: u64,
@@ -245,7 +246,7 @@ struct RawConfig {
     weather_url: String,
     rate_limits_url: String,
     daily_url: String,
-    status_url: String,
+    astro_url: String,
     reading: Reading,
     refresh_secs: u64,
     full_refresh_every: u32,
@@ -265,7 +266,7 @@ impl Default for RawConfig {
             weather_url: "http://192.0.2.10:4770/api/forecast/summary".into(),
             rate_limits_url: "http://192.0.2.10:4710/api/rate-limits/current".into(),
             daily_url: "http://192.0.2.10:4710/api/daily".into(),
-            status_url: "http://192.0.2.10:4730/api/status".into(),
+            astro_url: "http://192.0.2.10:4770/api/forecast".into(),
             reading: Reading::default(),
             refresh_secs: 1800,
             full_refresh_every: 10,
@@ -382,7 +383,7 @@ impl RawConfig {
             weather_url: self.weather_url,
             rate_limits_url: self.rate_limits_url,
             daily_url: self.daily_url,
-            status_url: self.status_url,
+            astro_url: self.astro_url,
             reading: self.reading,
             refresh_secs: self.refresh_secs.max(60),
             full_refresh_every: self.full_refresh_every.max(1),
@@ -424,11 +425,6 @@ impl Config {
         }
     }
 
-    /// Cached feeds older than this are Stale.
-    pub fn stale_after(&self) -> u64 {
-        self.refresh_secs * 2
-    }
-
     pub fn reading_base(&self) -> Option<&str> {
         self.reading
             .url
@@ -465,7 +461,7 @@ pub const OUTBOX_PATH: &str = "/mnt/us/datapad/outbox.json";
 
 /// Session state persisted across runs in `state.json`: `{"orientation":"portrait"|"landscape",
 /// "light":0..=2}`. Missing or malformed → portrait, light 0 (Moon, the dark-room pick).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
     pub orientation: Orientation,
     pub light: u8,
@@ -473,7 +469,21 @@ pub struct State {
     pub away_next: u32,
     /// The mode picked on the dashboard control; overrides `config.json` `away.mode` when set.
     pub away_mode: Option<AwayMode>,
+    /// Settings overrides; each `None` = the config / built-in default applies.
+    /// Reader text preset, an index into `ui::READER_SIZES` (default 1).
+    pub reader_size: Option<u8>,
+    /// Dashboard density, an index into `ui::DENSITIES` (default 1).
+    pub density: Option<u8>,
+    /// Feed refresh interval in minutes, one of `ui::REFRESH_CHOICES_MIN`.
+    pub refresh_min: Option<u32>,
+    /// Suspend while away.
+    pub suspend: Option<bool>,
+    /// `"button"` or `"handback"` as in `config.json` (resolved once per launch, see [`resolve_usb`]).
+    pub usb_mode: Option<String>,
 }
+
+pub const READER_DEFAULT: u8 = 1;
+pub const DENSITY_DEFAULT: u8 = 1;
 
 impl Default for State {
     fn default() -> Self {
@@ -482,6 +492,11 @@ impl Default for State {
             light: 0,
             away_next: 0,
             away_mode: None,
+            reader_size: None,
+            density: None,
+            refresh_min: None,
+            suspend: None,
+            usb_mode: None,
         }
     }
 }
@@ -494,6 +509,49 @@ struct StateFile {
     away_next: u32,
     #[serde(default)]
     away_mode: Option<String>,
+    // Raw values: a wrong type or range in one override drops that field, never the file.
+    #[serde(default)]
+    reader_size: serde_json::Value,
+    #[serde(default)]
+    density: serde_json::Value,
+    #[serde(default)]
+    refresh_min: serde_json::Value,
+    #[serde(default)]
+    suspend: serde_json::Value,
+    #[serde(default)]
+    usb_mode: serde_json::Value,
+}
+
+/// A JSON number that is a valid index below `len`.
+fn small_index(v: &serde_json::Value, len: usize) -> Option<u8> {
+    v.as_u64()
+        .filter(|n| (*n as usize) < len)
+        .and_then(|n| u8::try_from(n).ok())
+}
+
+/// Where the launch's USB mode came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbSource {
+    Config,
+    Override,
+}
+
+/// The USB mode for this launch: the `state.json` override when it names a mode, else the
+/// config value. An unknown override string falls back to the config value plus one warning.
+pub fn resolve_usb(cfg: UsbMode, over: Option<&str>) -> (UsbMode, UsbSource, Option<String>) {
+    match over {
+        None => (cfg, UsbSource::Config, None),
+        Some(s) => match UsbMode::parse(s) {
+            Some(m) => (m, UsbSource::Override, None),
+            None => (
+                cfg,
+                UsbSource::Config,
+                Some(format!(
+                    "state usb_mode: unknown {s:?}, using the config value"
+                )),
+            ),
+        },
+    }
 }
 
 impl State {
@@ -510,6 +568,15 @@ impl State {
             away_next: f.away_next,
             // An unknown name is ignored (the config default applies), never a parse failure.
             away_mode: f.away_mode.as_deref().and_then(AwayMode::parse),
+            reader_size: small_index(&f.reader_size, ui::READER_SIZES.len()),
+            density: small_index(&f.density, ui::DENSITIES.len()),
+            refresh_min: f
+                .refresh_min
+                .as_u64()
+                .and_then(|m| u32::try_from(m).ok())
+                .filter(|m| ui::REFRESH_CHOICES_MIN.contains(m)),
+            suspend: f.suspend.as_bool(),
+            usb_mode: f.usb_mode.as_str().map(str::to_string),
         })
     }
 
@@ -532,7 +599,7 @@ impl State {
         }
     }
 
-    pub fn to_json(self) -> String {
+    pub fn to_json(&self) -> String {
         let o = match self.orientation {
             Orientation::Portrait => "portrait",
             Orientation::Landscape => "landscape",
@@ -540,10 +607,47 @@ impl State {
         let mode = self.away_mode.map_or(String::new(), |m| {
             format!(",\"away_mode\":\"{}\"", m.name())
         });
+        let mut extra = String::new();
+        if let Some(v) = self.reader_size {
+            extra += &format!(",\"reader_size\":{v}");
+        }
+        if let Some(v) = self.density {
+            extra += &format!(",\"density\":{v}");
+        }
+        if let Some(v) = self.refresh_min {
+            extra += &format!(",\"refresh_min\":{v}");
+        }
+        if let Some(v) = self.suspend {
+            extra += &format!(",\"suspend\":{v}");
+        }
+        if let Some(v) = &self.usb_mode {
+            extra += &format!(",\"usb_mode\":{}", serde_json::Value::from(v.as_str()));
+        }
         format!(
-            "{{\"orientation\":\"{o}\",\"light\":{},\"away_next\":{}{mode}}}\n",
+            "{{\"orientation\":\"{o}\",\"light\":{},\"away_next\":{}{mode}{extra}}}\n",
             self.light, self.away_next
         )
+    }
+
+    /// Reader text preset in force.
+    pub fn reader_preset(&self) -> u8 {
+        self.reader_size.unwrap_or(READER_DEFAULT)
+    }
+
+    /// Dashboard density in force.
+    pub fn density_preset(&self) -> u8 {
+        self.density.unwrap_or(DENSITY_DEFAULT)
+    }
+
+    /// Feed refresh interval in force, seconds.
+    pub fn refresh_secs(&self, cfg: &Config) -> u64 {
+        self.refresh_min
+            .map_or(cfg.refresh_secs, |m| u64::from(m) * 60)
+    }
+
+    /// Suspend-while-away in force.
+    pub fn suspend_enabled(&self, cfg: &Config) -> bool {
+        self.suspend.unwrap_or(cfg.away.suspend)
     }
 
     /// Atomic save (tmp + fsync + rename).
@@ -608,7 +712,6 @@ mod tests {
         assert_eq!(c.reading_base(), Some("http://h:1"));
         assert_eq!(c.reading.token.as_deref(), Some("t"));
         assert_eq!(c.weather_url, Config::default().weather_url);
-        assert_eq!(c.stale_after(), 1200);
     }
 
     #[test]
@@ -714,9 +817,20 @@ mod tests {
             light: 2,
             away_next: 7,
             away_mode: Some(AwayMode::Mixed),
+            ..State::default()
         };
         st.save(&p).unwrap();
         assert_eq!(State::load(&p), (st, None));
+        let full = State {
+            reader_size: Some(2),
+            density: Some(0),
+            refresh_min: Some(15),
+            suspend: Some(false),
+            usb_mode: Some("handback".into()),
+            ..State::default()
+        };
+        full.save(&p).unwrap();
+        assert_eq!(State::load(&p), (full, None));
         for bad in [
             "{",
             r#"{"orientation":"sideways","light":0}"#,
@@ -728,6 +842,101 @@ mod tests {
             assert!(e.is_some());
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn state_overrides_old_file_and_garbage_fields() {
+        // An old file without the new fields parses with every override unset.
+        let old = State::parse(r#"{"orientation":"landscape","light":1,"away_next":3}"#).unwrap();
+        assert_eq!(
+            old,
+            State {
+                orientation: Orientation::Landscape,
+                light: 1,
+                away_next: 3,
+                ..State::default()
+            }
+        );
+        // Garbage in a new field drops only that field; the rest is kept.
+        let s = State::parse(
+            r#"{"orientation":"portrait","light":2,"away_next":9,"reader_size":7,
+            "density":"wide","refresh_min":20,"suspend":"yes","usb_mode":5}"#,
+        )
+        .unwrap();
+        assert_eq!((s.light, s.away_next), (2, 9));
+        assert_eq!(
+            (
+                s.reader_size,
+                s.density,
+                s.refresh_min,
+                s.suspend,
+                s.usb_mode
+            ),
+            (None, None, None, None, None)
+        );
+        let ok = State::parse(
+            r#"{"orientation":"portrait","light":0,"reader_size":0,"density":1,
+            "refresh_min":60,"suspend":true,"usb_mode":"button"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (ok.reader_size, ok.density, ok.refresh_min, ok.suspend),
+            (Some(0), Some(1), Some(60), Some(true))
+        );
+        assert_eq!(ok.usb_mode.as_deref(), Some("button"));
+        // Unset overrides are not written.
+        let j = State::default().to_json();
+        assert!(!j.contains("reader_size") && !j.contains("usb_mode"), "{j}");
+    }
+
+    #[test]
+    fn effective_values_override_else_config() {
+        let cfg = Config {
+            refresh_secs: 1800,
+            ..Config::default()
+        };
+        assert!(cfg.away.suspend, "config default");
+        let mut s = State::default();
+        assert_eq!((s.reader_preset(), s.density_preset()), (1, 1));
+        assert_eq!(s.refresh_secs(&cfg), 1800);
+        assert!(s.suspend_enabled(&cfg));
+        s.reader_size = Some(2);
+        s.density = Some(0);
+        s.refresh_min = Some(15);
+        s.suspend = Some(false);
+        assert_eq!((s.reader_preset(), s.density_preset()), (2, 0));
+        assert_eq!(s.refresh_secs(&cfg), 900);
+        assert!(!s.suspend_enabled(&cfg));
+    }
+
+    #[test]
+    fn usb_resolution_override_config_garbage() {
+        let b = UsbMode::Button;
+        assert_eq!(resolve_usb(b, None), (b, UsbSource::Config, None));
+        assert_eq!(
+            resolve_usb(b, Some("handback")),
+            (UsbMode::Handback, UsbSource::Override, None)
+        );
+        assert_eq!(
+            resolve_usb(UsbMode::Handback, Some("Button")),
+            (UsbMode::Button, UsbSource::Override, None)
+        );
+        let (m, src, warn) = resolve_usb(UsbMode::Handback, Some("garbage"));
+        assert_eq!((m, src), (UsbMode::Handback, UsbSource::Config));
+        assert!(warn.unwrap().contains("garbage"));
+    }
+
+    #[test]
+    fn old_config_with_status_url_parses_clean() {
+        let (c, e) = Config::parse(
+            r#"{"status_url":"http://x/api/status","astro_url":"http://a/api/forecast"}"#,
+        );
+        assert_eq!((e, c.warnings), (None, vec![]));
+        assert_eq!(c.astro_url, "http://a/api/forecast");
+        assert_eq!(
+            Config::default().astro_url,
+            "http://192.0.2.10:4770/api/forecast"
+        );
     }
 
     #[test]
@@ -813,7 +1022,7 @@ mod tests {
                 away_mode: Some(m),
                 ..State::default()
             };
-            assert_eq!(State::parse(&st.to_json()), Some(st));
+            assert_eq!(State::parse(&st.to_json()), Some(st.clone()));
             assert_eq!(st.effective_mode(&cfg), m, "state overrides config");
             assert_eq!(AwayMode::from_index(m.index()), Some(m));
             assert_eq!(AwayMode::parse(m.name()), Some(m));
