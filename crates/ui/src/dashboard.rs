@@ -341,7 +341,7 @@ fn queue_rows(input: &DashboardInput, q: QueueId) -> Option<Vec<QRow>> {
                     title: b.title.clone(),
                     sub: b.author.clone(),
                     right: b.percent.map_or(String::new(), |p| format!("{p}%")),
-                    target: None,
+                    target: Some(Target::Book(b.path.clone())),
                 })
                 .collect(),
         );

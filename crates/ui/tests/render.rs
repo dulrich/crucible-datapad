@@ -809,6 +809,33 @@ fn queue_index_lists_one_queue_with_a_counted_header() {
 }
 
 #[test]
+fn dashboard_bookshelf_rows_open_their_books() {
+    // 0.7.0 acceptance: the dashboard's Bookshelf tab drew its rows without targets.
+    let f = Fonts::embedded();
+    let input = tab_input(QueueId::Bookshelf);
+    for o in [P, L] {
+        let fr = dashboard(&f, &input, o);
+        let opened: Vec<_> = fr
+            .targets
+            .iter()
+            .filter_map(|(r, t)| match t {
+                Target::Book(p) => Some((*r, p.clone())),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !opened.is_empty(),
+            "{o:?}: no Book targets on the dashboard"
+        );
+        for ((r, p), b) in opened.iter().zip(&input.bookshelf) {
+            assert_eq!(p, &b.path);
+            let (x, y) = center(*r);
+            assert_eq!(hit_test(&fr, x, y), Some(Target::Book(b.path.clone())));
+        }
+    }
+}
+
+#[test]
 fn bookshelf_rows_open_their_paths() {
     let f = Fonts::embedded();
     let books = common::bookshelf();
