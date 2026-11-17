@@ -105,6 +105,14 @@ pub struct Session {
     pub pending: Option<String>,
     /// The USB button was tapped (button mode, host online): the event loop hands back and relaunches.
     pub usb_requested: bool,
+    /// A Bookshelf book was tapped: the event loop ends the session and `run` opens it.
+    pub book_requested: Option<String>,
+    /// The Bookshelf list (`cc.db`), read at session start and when the Bookshelf opens.
+    pub books: Vec<ui::BookEntry>,
+    /// The Bookshelf note when the last read failed.
+    pub books_note: Option<String>,
+    /// A list read failure was logged (logged once per session).
+    pub books_err_logged: bool,
     pub sched: Scheduler,
     /// Every redraw's waveform and mode (nav, page-turn and minute cadences).
     pub policy: RedrawPolicy,
@@ -143,7 +151,7 @@ impl Session {
         outbox: Arc<Mutex<Outbox>>,
         state_path: PathBuf,
     ) -> Session {
-        Session {
+        let mut s = Session {
             cache,
             fonts: Fonts::embedded().with_unsupported(cfg.unsupported_glyphs),
             sched: Scheduler::new(state.refresh_secs(&cfg)),
@@ -164,6 +172,10 @@ impl Session {
             busy: false,
             pending: None,
             usb_requested: false,
+            book_requested: None,
+            books: Vec::new(),
+            books_note: None,
+            books_err_logged: false,
             highlighted: None,
             turn_quiet: None,
             power_quiet: None,
@@ -173,6 +185,27 @@ impl Session {
             state_path,
             queue_tab: QueueId::Today,
             prefs: state.clone(),
+        };
+        s.load_books();
+        s
+    }
+
+    /// (Re)read the Bookshelf list; a failure empties it, sets the note and logs once.
+    pub fn load_books(&mut self) {
+        match crate::bookshelf::load(self.ops.as_mut()) {
+            Ok(b) => {
+                logf!("bookshelf: {} books", b.len());
+                self.books = b;
+                self.books_note = None;
+            }
+            Err(e) => {
+                if !self.books_err_logged {
+                    logf!("bookshelf: list unavailable: {e}");
+                    self.books_err_logged = true;
+                }
+                self.books.clear();
+                self.books_note = Some("Bookshelf unavailable".into());
+            }
         }
     }
 
@@ -264,10 +297,10 @@ impl Session {
         if queue == QueueId::Bookshelf {
             return ui::bookshelf_index(
                 &self.fonts,
-                &[],
+                &self.books,
                 page,
                 self.orientation,
-                Some("Bookshelf arrives in a later update"),
+                self.books_note.as_deref(),
             );
         }
         ui::reading_index(
@@ -336,8 +369,7 @@ impl Session {
             astro: self.astro_feed(now),
             daily: self.daily_feed(now),
             reading: self.reading_feed(now),
-            // The Bookshelf stays empty until its `cc.db` list lands.
-            bookshelf: Vec::new(),
+            bookshelf: self.books.clone(),
             queue_tab: self.queue_tab,
             density: self.prefs.density_preset(),
             light: self.light.selected(),
@@ -733,6 +765,9 @@ impl Session {
             Some(Target::Queue(q)) if matches!(self.view, View::Dashboard) => {
                 if *q == self.queue_tab {
                     // The selected tab (or its "open list" affordance) opens the list.
+                    if *q == QueueId::Bookshelf {
+                        self.load_books();
+                    }
                     self.view = View::Index { queue: *q, page: 0 };
                     self.policy.view_changed();
                 } else {
@@ -785,7 +820,11 @@ impl Session {
                 self.persist();
                 draw = Some(Wave::Nav);
             }
-            Some(Target::Book(_)) => {} // Bookshelf hand-off arrives with the Bookshelf list
+            Some(Target::Book(path)) => {
+                // The event loop ends the session; `run` opens the book after the restore.
+                logf!("bookshelf: open requested {path}");
+                self.book_requested = Some(path.clone());
+            }
             Some(Target::Usb) => {
                 if crate::usb::button_acts(self.cfg.usb, crate::usb::link()) {
                     self.usb_requested = true;
@@ -1252,7 +1291,10 @@ mod tests {
             s.render(0);
             s.on_tap(Some(&Target::Back), now, 0, no_drain);
         }
-        // Bookshelf: an empty list with its note, tapping a book is a no-op.
+        // Bookshelf: the fake's list read fails → an empty list with its note; tapping a book
+        // records the open request and draws nothing.
+        assert_eq!(s.books_note.as_deref(), Some("Bookshelf unavailable"));
+        assert!(s.books_err_logged);
         s.view = View::Index {
             queue: QueueId::Bookshelf,
             page: 0,
@@ -1260,6 +1302,37 @@ mod tests {
         s.render(0);
         let r = s.on_tap(Some(&Target::Book("/x".into())), now, 0, no_drain);
         assert_eq!(r, Req::default());
+        assert_eq!(s.book_requested.as_deref(), Some("/x"));
+    }
+
+    #[test]
+    fn bookshelf_reloads_on_open_and_lists_books() {
+        let mut t = session("books");
+        let s = &mut t.s;
+        assert!(s.books.is_empty());
+        let hex = |v: &str| v.bytes().map(|b| format!("{b:02X}")).collect::<String>();
+        let row = format!(
+            "{}|{}||1|50|application/x-kfx-ebook\n",
+            hex("/mnt/us/documents/A.kfx"),
+            hex("A")
+        );
+        s.ops = Box::new(Fake {
+            books: Some(row),
+            ..Fake::default()
+        });
+        let now = Instant::now();
+        s.queue_tab = QueueId::Bookshelf;
+        s.on_tap(Some(&Target::Queue(QueueId::Bookshelf)), now, 0, no_drain);
+        assert_eq!(s.books.len(), 1);
+        assert_eq!(s.books_note, None);
+        s.render(0);
+        assert!(s
+            .frame
+            .as_ref()
+            .unwrap()
+            .targets
+            .iter()
+            .any(|(_, t)| *t == Target::Book("/mnt/us/documents/A.kfx".into())));
     }
 
     #[test]

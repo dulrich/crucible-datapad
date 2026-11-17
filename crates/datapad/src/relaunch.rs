@@ -125,8 +125,10 @@ pub fn wait(
 }
 
 /// Another live waiter holds the pidfile.
-fn other_waiter_alive() -> bool {
-    let Some(pid) = std::fs::read_to_string(PIDFILE)
+/// `pidfile` names a live process whose cmdline contains `tag`; a stale pidfile reads as none (the
+/// caller overwrites it).
+pub fn other_waiter_alive(pidfile: &str, tag: &str) -> bool {
+    let Some(pid) = std::fs::read_to_string(pidfile)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
     else {
@@ -134,11 +136,20 @@ fn other_waiter_alive() -> bool {
     };
     pid != std::process::id()
         && std::fs::read(format!("/proc/{pid}/cmdline"))
-            .is_ok_and(|c| String::from_utf8_lossy(&c).contains("relaunch-wait"))
+            .is_ok_and(|c| String::from_utf8_lossy(&c).contains(tag))
+}
+
+/// Replace this process with the launcher (`exec sh` [`LAUNCHER`]); returns only on failure.
+pub fn exec_launcher(log: &dyn Fn(&str)) -> i32 {
+    use std::os::unix::process::CommandExt;
+    // Replaces this image, so /tmp/datapad is released before the launcher copies over it.
+    let e = std::process::Command::new("sh").arg(LAUNCHER).exec();
+    log(&format!("exec sh {LAUNCHER}: {e}"));
+    1
 }
 
 pub fn run() -> i32 {
-    if other_waiter_alive() {
+    if other_waiter_alive(PIDFILE, "relaunch-wait") {
         usb_log("relaunch: another waiter is live; exiting");
         return 0;
     }
@@ -157,11 +168,7 @@ pub fn run() -> i32 {
     if !go {
         return 0;
     }
-    use std::os::unix::process::CommandExt;
-    // Replaces this image, so /tmp/datapad is released before the launcher copies over it.
-    let e = std::process::Command::new("sh").arg(LAUNCHER).exec();
-    usb_log(&format!("relaunch: exec sh {LAUNCHER}: {e}"));
-    1
+    exec_launcher(&|m| usb_log(&format!("relaunch: {m}")))
 }
 
 #[cfg(test)]

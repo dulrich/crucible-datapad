@@ -1,6 +1,7 @@
 //! datapad: the Kindle PW3 desk dashboard session binary.
 
 mod away;
+mod bookshelf;
 mod clock;
 mod coalesce;
 mod config;
@@ -36,6 +37,7 @@ fn version_line() -> String {
 const USAGE: &str = "usage: datapad run\n\
        datapad watchdog --pid <primary> --heartbeat <file>\n\
        datapad relaunch-wait\n\
+       datapad book-wait <encoded-path>\n\
        datapad [--help | --build | --version]\n\
 \n\
 Kindle PW3 desk dashboard.\n\
@@ -43,6 +45,7 @@ Kindle PW3 desk dashboard.\n\
   run          freeze the stock UI, show the dashboard until the exit long-press, restore\n\
   watchdog     (internal) restore the stock UI if the primary hangs or dies\n\
   relaunch-wait (internal) after the USB button: relaunch once the host ejects the drive\n\
+  book-wait    (internal) after a Bookshelf open: relaunch when the reader closes to the Library\n\
   --help       print this usage and exit\n\
   --build      print the tool-scoped build id and exit\n\
   --version    print the name, semver and build id and exit\n\
@@ -57,6 +60,7 @@ enum Action {
     Run,
     Watchdog { pid: i32, heartbeat: String },
     RelaunchWait,
+    BookWait(String),
     Usage(String),
 }
 
@@ -75,6 +79,10 @@ fn decide(args: &[String]) -> Action {
     match args.first().map(String::as_str) {
         Some("run") if args.len() == 1 => Action::Run,
         Some("relaunch-wait") if args.len() == 1 => Action::RelaunchWait,
+        Some("book-wait") => match args.get(1) {
+            Some(p) if args.len() == 2 && p.starts_with('/') => Action::BookWait(p.clone()),
+            _ => Action::Usage("book-wait needs one encoded absolute path".into()),
+        },
         Some("watchdog") => {
             let val = |f: &str| {
                 args.iter()
@@ -106,6 +114,7 @@ fn main() -> ExitCode {
             return ExitCode::from(watchdog::run(pid, &heartbeat) as u8)
         }
         Action::RelaunchWait => return ExitCode::from(relaunch::run() as u8),
+        Action::BookWait(p) => return ExitCode::from(bookshelf::run(&p) as u8),
         Action::Usage(m) => {
             eprint!("datapad: {m}\n{USAGE}");
             return ExitCode::from(2);
@@ -140,6 +149,13 @@ mod tests {
         assert_eq!(decide(&v(&["run"])), Action::Run);
         assert_eq!(decide(&v(&["relaunch-wait"])), Action::RelaunchWait);
         assert_eq!(decide(&v(&["relaunch-wait", "--help"])), Action::Help);
+        assert_eq!(decide(&v(&["book-wait", "--help"])), Action::Help);
+        assert_eq!(
+            decide(&v(&["book-wait", "/mnt/us/documents/A%20b.kfx"])),
+            Action::BookWait("/mnt/us/documents/A%20b.kfx".into())
+        );
+        assert!(matches!(decide(&v(&["book-wait"])), Action::Usage(_)));
+        assert!(matches!(decide(&v(&["book-wait", "x"])), Action::Usage(_)));
         assert!(matches!(decide(&v(&[])), Action::Usage(_)));
         assert!(matches!(decide(&v(&["run", "x"])), Action::Usage(_)));
         assert_eq!(

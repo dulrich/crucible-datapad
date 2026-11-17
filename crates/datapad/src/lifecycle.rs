@@ -163,13 +163,20 @@ fn spawn_watchdog() -> Result<(), String> {
     Ok(())
 }
 
-/// The USB button's waiter, spawned after the restore: detached (own session, cwd `/`, null stdio);
-/// `run()` exits right after, so no reaper.
+/// The USB button's waiter, spawned after the restore.
 fn spawn_relaunch_waiter() -> Result<(), String> {
+    let pid = spawn_detached(&["relaunch-wait"]).map_err(|e| format!("relaunch: {e}"))?;
+    usb_log(&format!("relaunch: waiter pid {pid}"));
+    Ok(())
+}
+
+/// A waiter (`/tmp/datapad <args>`), spawned after the restore: detached (own session, cwd `/`,
+/// null stdio); `run()` exits right after, so no reaper. Returns the child's pid.
+fn spawn_detached(args: &[&str]) -> Result<u32, String> {
     use std::os::unix::process::CommandExt;
-    let exe = std::env::current_exe().map_err(|e| format!("relaunch: current_exe: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("relaunch-wait")
+    cmd.args(args)
         .current_dir("/")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -187,9 +194,28 @@ fn spawn_relaunch_waiter() -> Result<(), String> {
     )]
     let child = cmd
         .spawn()
-        .map_err(|e| format!("relaunch: spawn waiter: {e}"))?;
-    usb_log(&format!("relaunch: waiter pid {}", child.id()));
-    Ok(())
+        .map_err(|e| format!("spawn {}: {e}", args.join(" ")))?;
+    Ok(child.id())
+}
+
+/// The session has returned (its net worker joined): restore via `finish`, then, for a Bookshelf
+/// open request, start the reader and spawn `book-wait`. The open is attempted even if the restore
+/// logged failures: the stock UI is what the user needs.
+pub fn close_out(
+    book: Option<String>,
+    finish: &mut dyn FnMut(),
+    ops: &mut dyn sysops::SystemOps,
+    spawn: &mut dyn FnMut(&str) -> Result<(), String>,
+    log: &dyn Fn(&str),
+) {
+    if book.is_some() {
+        log("book: session ended, net joined; restoring");
+    }
+    finish();
+    if let Some(p) = book {
+        log(&format!("book: restored; opening {p}"));
+        crate::bookshelf::open_after_restore(ops, &p, spawn, log);
+    }
 }
 
 /// Logs what the device offers for local time, then applies the configured `TZ` override. Runs before
@@ -318,7 +344,24 @@ pub fn run() -> i32 {
         state,
         light_ok,
     );
-    finish();
+    let book = crate::bookshelf::take_open();
+    if let Some(p) = &book {
+        logf!(
+            "bookshelf: opening {p} after the restore (log {})",
+            crate::bookshelf::BOOK_LOG
+        );
+    }
+    close_out(
+        book,
+        &mut finish,
+        &mut RealOps,
+        &mut |enc| {
+            let pid = spawn_detached(&["book-wait", enc])?;
+            crate::bookshelf::book_log(&format!("book: waiter pid {pid}"));
+            Ok(())
+        },
+        &crate::bookshelf::book_log,
+    );
     logf!("datapad exiting ({code})");
     if usb::relaunch_requested() {
         if let Err(e) = spawn_relaunch_waiter() {
@@ -331,6 +374,110 @@ pub fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn book_open_op_order() {
+        use crate::sysops::tests::Fake;
+        use std::cell::RefCell;
+        // The event loop has returned (net dropped = joined) before close_out runs.
+        let ops_log = RefCell::new(vec!["session returned, net joined".to_string()]);
+        let mut fake = Fake::default();
+        close_out(
+            Some("/mnt/us/documents/A b.kfx".into()),
+            &mut || ops_log.borrow_mut().push("restore".into()),
+            &mut fake,
+            &mut |enc| {
+                ops_log.borrow_mut().push(format!("spawn book-wait {enc}"));
+                Ok(())
+            },
+            &|_| {},
+        );
+        // The appmgrd start sits between the restore and the spawn.
+        let calls = fake.calls.clone();
+        assert_eq!(
+            calls,
+            ["set com.lab126.appmgrd start app://com.lab126.booklet.reader/mnt/us/documents/A%20b.kfx"]
+        );
+        assert_eq!(
+            *ops_log.borrow(),
+            [
+                "session returned, net joined",
+                "restore",
+                "spawn book-wait /mnt/us/documents/A%20b.kfx"
+            ]
+        );
+        // Interleaving: a single recorder over all three steps.
+        let seq = RefCell::new(Vec::<String>::new());
+        struct Rec<'a>(&'a RefCell<Vec<String>>, Fake);
+        impl crate::sysops::SystemOps for Rec<'_> {
+            fn lipc_set(&mut self, p: &str, k: &str, v: &str) -> Result<(), String> {
+                self.0.borrow_mut().push(format!("{p} {k}"));
+                self.1.lipc_set(p, k, v)
+            }
+            fn lipc_get(&mut self, p: &str, k: &str) -> Result<String, String> {
+                self.1.lipc_get(p, k)
+            }
+            fn killall(&mut self, s: &str, n: &str) -> Result<(), String> {
+                self.1.killall(s, n)
+            }
+            fn fb_save(&mut self) -> Result<(), String> {
+                self.1.fb_save()
+            }
+            fn fb_restore(&mut self) -> Result<(), String> {
+                self.1.fb_restore()
+            }
+            fn fbink_full(&mut self) -> Result<(), String> {
+                self.1.fbink_full()
+            }
+            fn grab(&mut self, on: bool) -> Result<(), String> {
+                self.1.grab(on)
+            }
+            fn light_snapshot_write(&mut self, l: u8) -> Result<(), String> {
+                self.1.light_snapshot_write(l)
+            }
+            fn light_snapshot_read(&mut self) -> Option<u8> {
+                self.1.light_snapshot_read()
+            }
+            fn light_snapshot_remove(&mut self) -> Result<(), String> {
+                self.1.light_snapshot_remove()
+            }
+            fn backlight_off(&mut self) -> Result<(), String> {
+                self.1.backlight_off()
+            }
+            fn suspend(&mut self) -> Result<(), String> {
+                self.1.suspend()
+            }
+            fn wifi_driver_loaded(&mut self) -> bool {
+                self.1.wifi_driver_loaded()
+            }
+        }
+        let mut rec = Rec(&seq, Fake::default());
+        close_out(
+            Some("/x".into()),
+            &mut || seq.borrow_mut().push("restore".into()),
+            &mut rec,
+            &mut |_| {
+                seq.borrow_mut().push("spawn".into());
+                Err("spawn failed".into())
+            },
+            &|_| {},
+        );
+        assert_eq!(
+            *seq.borrow(),
+            ["restore", "com.lab126.appmgrd start", "spawn"]
+        );
+        // No request: only the restore.
+        let mut f = Fake::default();
+        let n = std::cell::Cell::new(0);
+        close_out(
+            None,
+            &mut || n.set(n.get() + 1),
+            &mut f,
+            &mut |_| Ok(()),
+            &|_| {},
+        );
+        assert_eq!((n.get(), f.calls.len()), (1, 0));
+    }
 
     #[test]
     fn marker_predicate_follows_the_file() {

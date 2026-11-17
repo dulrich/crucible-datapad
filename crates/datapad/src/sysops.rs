@@ -60,6 +60,11 @@ pub trait SystemOps {
     fn suspend(&mut self) -> Result<(), String>;
     /// Whether the Wi-Fi driver is loaded (real: [`PROC_MODULES`]); an unreadable file counts as loaded.
     fn wifi_driver_loaded(&mut self) -> bool;
+    /// The Bookshelf list query's raw output (real: [`crate::bookshelf::run_query`], read-only
+    /// `sqlite3` on `cc.db`). Fakes that never list books keep this default error.
+    fn books_query(&mut self) -> Result<String, String> {
+        Err("books_query: not available".into())
+    }
 }
 
 fn step(name: &str, r: Result<(), String>) -> bool {
@@ -361,6 +366,10 @@ impl SystemOps for RealOps {
             }
         }
     }
+
+    fn books_query(&mut self) -> Result<String, String> {
+        crate::bookshelf::run_query()
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +386,8 @@ pub(crate) mod tests {
         pub snapshot: Option<u8>,
         /// What `wifi_driver_loaded` reports (a call listed in `fail` reports loaded).
         pub driver_loaded: bool,
+        /// What `books_query` answers (`None`: an error).
+        pub books: Option<String>,
     }
 
     impl Fake {
@@ -442,6 +453,9 @@ pub(crate) mod tests {
         }
         fn wifi_driver_loaded(&mut self) -> bool {
             self.rec("wifi driver".into()).is_err() || self.driver_loaded
+        }
+        fn books_query(&mut self) -> Result<String, String> {
+            self.books.clone().ok_or_else(|| "no books".to_string())
         }
     }
 

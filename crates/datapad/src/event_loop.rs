@@ -440,6 +440,14 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                     usb::request_relaunch();
                     return usb_hand_back(&mut s, &mut net);
                 }
+                if let Some(path) = s.book_requested.take() {
+                    // The open happens in run() after finish(); the net worker joins here first.
+                    crate::bookshelf::request_open(&path);
+                    logf!("bookshelf: ending the session to open {path}; joining the net worker");
+                    drop(net);
+                    logf!("bookshelf: net worker joined");
+                    return 0;
+                }
                 let shown = apply(&mut s, &mut disp, &net, req);
                 logf!(
                     "tap {x},{y} {target:?} recognized={} rendered={} submitted={} complete={} ms",
