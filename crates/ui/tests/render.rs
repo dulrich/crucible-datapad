@@ -1,11 +1,11 @@
 mod common;
 
-use common::{busy_input, fixtures, ids, idx_feed, none, reading_item, L, P};
+use common::{busy_input, fixtures, ids, idx_feed, none, reading_item, tab_input, L, P};
 use screen::Rect;
 use std::collections::BTreeMap;
 use ui::{
     away, busy_rects, dashboard, hit_test, reading_index, CardId, Feed, Fonts, Frame, ItemLayout,
-    Target, UsbControl, HEIGHT, WIDTH,
+    QueueId, Target, UsbControl, HEIGHT, WIDTH,
 };
 
 fn fnv1a(data: &[u8]) -> u64 {
@@ -103,13 +103,7 @@ fn dashboard_hit_testing() {
     assert_eq!(hit_test(&fr, 912, 159), Some(Target::Exit));
     assert_ne!(hit_test(&fr, 911, 159), Some(Target::Exit));
     assert_ne!(hit_test(&fr, 912, 160), Some(Target::Exit));
-    for want in [
-        CardId::Clock,
-        CardId::Weather,
-        CardId::TokenBurn,
-        CardId::Fleet,
-        CardId::Reading,
-    ] {
+    for want in [CardId::Clock, CardId::Weather, CardId::TokenBurn] {
         let (r, _) = fr
             .targets
             .iter()
@@ -212,50 +206,61 @@ fn feed_notes() {
     assert_eq!(common::dashboard_input(Some(1)).weather.note(), None);
 }
 
-/// No ink in the 6 px band just inside each card's bottom border (text must not touch the frame).
-fn assert_card_bottoms_clear(name: &str, fr: &Frame) {
-    for (r, t) in &fr.targets {
-        if !matches!(t, Target::Card(c) if *c != CardId::Clock) {
-            continue;
-        }
-        let bottom = r.y + r.h as i32 - 3; // inner edge of the 3 px border
-        for y in bottom - 6..bottom {
-            for x in r.x + 3..r.x + r.w as i32 - 3 {
+/// No ink in the 4 px just below a section's rect (the weather and token-burn sections must not
+/// spill into the gap above the next section), nor between the queue column and the bottom row.
+fn assert_sections_clear(name: &str, fr: &Frame, o: ui::Orientation) {
+    let blank = |x0: i32, x1: i32, y0: i32, y1: i32, what: &str| {
+        for y in y0..y1 {
+            for x in x0..x1 {
                 assert_eq!(
                     fr.surface.pixel(x as u32, y as u32),
                     Some(255),
-                    "{name}: ink near the bottom border of {t:?} at ({x},{y})"
+                    "{name}: ink in {what} at ({x},{y})"
                 );
             }
         }
+    };
+    for (r, t) in &fr.targets {
+        if matches!(t, Target::Card(c) if *c != CardId::Clock) {
+            let bottom = r.y + r.h as i32;
+            blank(
+                r.x,
+                r.x + r.w as i32,
+                bottom,
+                bottom + 4,
+                &format!("gap under {t:?}"),
+            );
+        }
     }
+    let row_y = busy_rects(o)[1].y;
+    blank(
+        40,
+        fr.size().0 as i32 - 40,
+        row_y - 26,
+        row_y - 14,
+        "band above the bottom row",
+    );
 }
 
 #[test]
-fn card_bottoms_clear_of_text() {
+fn sections_clear_of_overflow() {
     let f = Fonts::embedded();
     for (n, fr) in fixtures(&f) {
         if n.starts_with("dashboard") {
-            assert_card_bottoms_clear(n, &fr);
+            let o = if n.ends_with("landscape") { L } else { P };
+            assert_sections_clear(n, &fr, o);
         }
     }
-    // Fleet with more than 3 hosts ("+N more") and an overlong reading title.
-    let mut input = common::dashboard_input(Some(30));
-    let host = input.status.value().unwrap().hosts[0].clone();
-    let many = ui::Status {
-        hosts: (0..6)
-            .map(|i| ui::Host {
-                host_id: format!("host-{i}"),
-                ..host.clone()
-            })
-            .collect(),
-    };
-    input.status = Feed::Fresh(feeds::cache::Cached {
-        value: many,
-        fetched_at: 0,
-        age_secs: 1,
-    });
-    assert_card_bottoms_clear("fleet-many", &dashboard(&f, &input, P));
+    // An overlong reading title and a long book title wrap and ellipsize inside the column.
+    let mut input = tab_input(QueueId::Bookshelf);
+    input.bookshelf[0].title =
+        "An extraordinarily long book title that goes on and on and on and on and on and on and on"
+            .into();
+    input.bookshelf[0].author =
+        Some("An author whose name is far too long to fit on the line at all".into());
+    for o in [P, L] {
+        assert_sections_clear("long-book", &dashboard(&f, &input, o), o);
+    }
 }
 
 #[test]
@@ -378,13 +383,13 @@ fn landscape_dashboard_cards_clear_and_hit() {
     let f = Fonts::embedded();
     for age in [Some(30), Some(7200), None] {
         let fr = dashboard(&f, &common::dashboard_input(age), L);
-        assert_card_bottoms_clear("landscape", &fr);
+        assert_sections_clear("landscape", &fr, L);
         let cards: Vec<_> = fr
             .targets
             .iter()
             .filter(|(_, t)| matches!(t, Target::Card(_)))
             .collect();
-        assert_eq!(cards.len(), 5);
+        assert_eq!(cards.len(), 3);
         for (i, (a, ta)) in cards.iter().enumerate() {
             let (x, y) = center(*a);
             assert_eq!(hit_test(&fr, x, y).as_ref(), Some(ta));
@@ -594,4 +599,161 @@ fn index_short_titles_pack_tighter_rows() {
         .filter(|(_, t)| matches!(t, Target::ReadingRow(_)))
         .count();
     assert_eq!(n, 4);
+}
+
+#[test]
+fn settings_button_hit_tests_in_both_orientations() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let fr = dashboard(&f, &common::dashboard_input(Some(30)), o);
+        let (r, _) = fr
+            .targets
+            .iter()
+            .find(|(_, t)| *t == Target::Settings)
+            .expect("settings target");
+        assert!(r.h >= 96, "{o:?} settings too short");
+        let (x, y) = center(*r);
+        assert_eq!(hit_test(&fr, x, y), Some(Target::Settings));
+        for (br, bt) in &fr.targets {
+            if *bt != Target::Settings {
+                assert!(!r.intersects(br), "{o:?} settings overlaps {bt:?}");
+            }
+        }
+        // The away-mode control left the dashboard.
+        assert!(!fr
+            .targets
+            .iter()
+            .any(|(_, t)| matches!(t, Target::AwayMode(_))));
+    }
+}
+
+#[test]
+fn queue_tabs_select_and_hit_test() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let mut hashes = Vec::new();
+        for sel in QueueId::ALL {
+            let fr = dashboard(&f, &tab_input(sel), o);
+            hashes.push(hash(&fr));
+            let queues: Vec<_> = fr
+                .targets
+                .iter()
+                .filter(|(_, t)| matches!(t, Target::Queue(_)))
+                .collect();
+            // four tabs plus the single "open list" affordance
+            assert_eq!(queues.len(), 5, "{o:?} {sel:?}");
+            for (i, q) in QueueId::ALL.into_iter().enumerate() {
+                let (r, _) = queues[i];
+                assert_eq!(queues[i].1, Target::Queue(q), "tab order");
+                let (x, y) = center(*r);
+                assert_eq!(hit_test(&fr, x, y), Some(Target::Queue(q)));
+                // the selected tab is drawn inverted, the others are not
+                let ink = fr.surface.pixel(r.x as u32 + 10, r.y as u32 + 10);
+                assert_eq!(
+                    ink,
+                    Some(if q == sel { 0 } else { 255 }),
+                    "{o:?} {sel:?} tab {q:?}"
+                );
+            }
+            let (open, t) = queues[4];
+            assert_eq!(*t, Target::Queue(sel), "open list opens the selected queue");
+            assert!(open.w > queues[0].0.w / 2 && open.h >= 48);
+            let (x, y) = center(*open);
+            assert_eq!(hit_test(&fr, x, y), Some(Target::Queue(sel)));
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), 4, "{o:?} each selection draws differently");
+    }
+}
+
+#[test]
+fn queue_rows_follow_the_selected_tab() {
+    let f = Fonts::embedded();
+    let rows = |fr: &Frame| -> Vec<String> {
+        fr.targets
+            .iter()
+            .filter_map(|(_, t)| match t {
+                Target::ReadingRow(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    // entries(40): i % 5 in {0,1} today, 2 works, 3 untagged (backlog), 4 backlog.
+    let today = rows(&dashboard(&f, &tab_input(QueueId::Today), P));
+    assert!(
+        !today.is_empty()
+            && today[0] == "item-0"
+            && today.iter().all(|id| {
+                let n: usize = id.trim_start_matches("item-").parse().unwrap();
+                n % 5 <= 1
+            })
+    );
+    let works = rows(&dashboard(&f, &tab_input(QueueId::Works), P));
+    assert!(
+        !works.is_empty()
+            && works
+                .iter()
+                .all(|id| id.trim_start_matches("item-").parse::<usize>().unwrap() % 5 == 2)
+    );
+    let backlog = rows(&dashboard(&f, &tab_input(QueueId::Backlog), L));
+    assert!(backlog
+        .iter()
+        .all(|id| id.trim_start_matches("item-").parse::<usize>().unwrap() % 5 >= 3));
+    // Bookshelf rows carry no target yet.
+    let shelf = dashboard(&f, &tab_input(QueueId::Bookshelf), P);
+    assert!(rows(&shelf).is_empty());
+    // A reading row hit-tests to its own id.
+    let fr = dashboard(&f, &tab_input(QueueId::Today), P);
+    let (r, t) = fr
+        .targets
+        .iter()
+        .find(|(_, t)| matches!(t, Target::ReadingRow(_)))
+        .unwrap();
+    let (x, y) = center(*r);
+    assert_eq!(hit_test(&fr, x, y).as_ref(), Some(t));
+}
+
+#[test]
+fn empty_queue_and_missing_astro_render() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let fr = dashboard(&f, &common::empty_queue_input(), o);
+        assert!(!fr
+            .targets
+            .iter()
+            .any(|(_, t)| matches!(t, Target::ReadingRow(_))));
+        assert_eq!(
+            fr.targets
+                .iter()
+                .filter(|(_, t)| matches!(t, Target::Queue(_)))
+                .count(),
+            5,
+            "tabs and open list stay"
+        );
+        let fresh = hash(&dashboard(&f, &common::dashboard_input(Some(30)), o));
+        let missing = hash(&dashboard(&f, &common::astro_missing_input(), o));
+        let partial = hash(&dashboard(&f, &common::astro_partial_input(), o));
+        assert!(fresh != missing && fresh != partial && missing != partial);
+        // the clock rect and the rest of the frame outside sun & moon are unchanged by missing astro
+        let a = dashboard(&f, &common::dashboard_input(Some(30)), o);
+        let b = dashboard(&f, &common::astro_missing_input(), o);
+        assert_eq!(a.dynamic, b.dynamic);
+    }
+}
+
+#[test]
+fn sun_marker_follows_the_clock() {
+    let f = Fonts::embedded();
+    let at = |clock: &str| {
+        hash(&dashboard(
+            &f,
+            &common::moon_input(common::astro(), clock),
+            P,
+        ))
+    };
+    // before sunrise, in daylight and after sunset all draw differently; the two night frames share
+    // the (marker-free) arc but not the clock text.
+    let (night, day, late) = (at("05:30"), at("14:05"), at("23:10"));
+    assert!(night != day && day != late && night != late);
 }

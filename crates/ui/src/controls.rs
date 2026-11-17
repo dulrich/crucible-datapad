@@ -166,6 +166,44 @@ pub(crate) fn strip(
     targets
 }
 
+/// Width of the dashboard's Settings button.
+pub(crate) const SETTINGS_W: i32 = 210;
+
+/// Gear glyph: eight teeth around a ring.
+fn gear(s: &mut Surface, cx: i32, cy: i32, r: i32) {
+    for k in 0..8 {
+        let a = k as f64 * std::f64::consts::FRAC_PI_4;
+        let (tx, ty) = (
+            cx + ((r + 4) as f64 * a.cos()).round() as i32,
+            cy + ((r + 4) as f64 * a.sin()).round() as i32,
+        );
+        s.fill_rect(Rect::new(tx - 4, ty - 4, 8, 8), 0);
+    }
+    ring(s, cx, cy, r + 1, r / 2 + 1, 0, 255);
+}
+
+/// The Settings button (gear + "Settings") with its top-left at (x, y), `SETTINGS_W` x `STRIP_H`.
+pub(crate) fn settings_button(
+    s: &mut Surface,
+    fonts: &Fonts,
+    x: i32,
+    y: i32,
+) -> Vec<(Rect, Target)> {
+    let r = Rect::new(x, y, SETTINGS_W as u32, STRIP_H as u32);
+    frame_rect(s, r, 3, 0);
+    gear(s, x + 42, y + STRIP_H / 2, 15);
+    fonts.draw(
+        s,
+        Weight::Bold,
+        "Settings",
+        26.0,
+        x + 78,
+        y + STRIP_H / 2 + 9,
+        0,
+    );
+    vec![(r, Target::Settings)]
+}
+
 /// Number of away-mode segments: none, gallery, quote, gallery+quote, mixed.
 pub const MODE_SEGMENTS: u8 = 5;
 const MODE_SEG_W: i32 = 66;
@@ -177,7 +215,7 @@ const MODE_LABELS: [&str; MODE_SEGMENTS as usize] = ["Off", "Image", "Quote", "B
 
 /// The away-mode segmented control with its top-left at (x, y), `STRIP_H` tall; `active` is the
 /// selected mode (clamped), drawn inverted like the light segments. Returns `AwayMode(i)` targets.
-pub(crate) fn mode_strip(
+pub fn mode_strip(
     s: &mut Surface,
     fonts: &Fonts,
     x: i32,

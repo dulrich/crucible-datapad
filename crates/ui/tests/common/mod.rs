@@ -5,8 +5,9 @@ use feeds::cache::Cached;
 use feeds::models::*;
 use std::collections::HashSet;
 use ui::{
-    away, away_with, dashboard, reading_index, AwayContent, DashboardInput, DeviceStatus, Feed,
-    Fonts, Frame, Gray, ItemLayout, Orientation, QuoteBox, ReadingEntry, ReadingIndex, UsbControl,
+    away, away_with, dashboard, reading_index, AwayContent, BookEntry, DashboardInput,
+    DeviceStatus, Feed, Fonts, Frame, Gray, ItemLayout, Orientation, QueueId, QuoteBox,
+    ReadingEntry, ReadingIndex, UsbControl,
 };
 
 /// One page of an unmarked item without image buffers (every image draws its placeholder);
@@ -31,7 +32,7 @@ fn cached<T>(value: T, age_secs: u64) -> Cached<T> {
 pub fn forecast() -> Forecast {
     let hours = (0..30)
         .map(|h| Hour {
-            time: format!("2026-11-12T{:02}:00", (14 + h) % 24),
+            time: format!("2026-11-17T{:02}:00", (14 + h) % 24),
             temp: Some(12.0 - (h % 9) as f64),
             icon: None,
         })
@@ -59,11 +60,11 @@ pub fn forecast() -> Forecast {
             icon: None,
         }),
         days: vec![
-            day(12, 13.0, 4.0, 40.0),
-            day(13, 11.0, 3.0, 10.0),
-            day(14, 9.0, 1.0, 65.0),
-            day(15, 8.0, 0.0, 20.0),
-            day(16, 10.0, 2.0, 0.0),
+            day(17, 13.0, 4.0, 40.0),
+            day(18, 11.0, 3.0, 10.0),
+            day(19, 9.0, 1.0, 65.0),
+            day(20, 8.0, 0.0, 20.0),
+            day(21, 10.0, 2.0, 0.0),
         ],
         hours,
         moon: Some(Moon {
@@ -80,19 +81,32 @@ pub fn rate_limits() -> RateLimits {
         used_percent: Some(p),
         resets_at: r.map(str::to_string),
     };
+    let src = |s: &str, windows| RateSource {
+        source: s.into(),
+        windows,
+    };
     RateLimits {
         sources: vec![
-            RateSource {
-                source: "claude".into(),
-                windows: vec![
-                    w("primary_5h", 41.5, Some("2026-11-12T18:30:00Z")),
-                    w("week_all", 63.0, Some("2026-11-15T09:00:00Z")),
+            src(
+                "claude",
+                vec![
+                    // an unknown window is skipped
+                    w("primary_5h", 41.5, Some("2026-11-17T18:30:00Z")),
+                    w("week_all", 63.0, Some("2026-11-21T15:59:00Z")),
+                    w("week_fable", 7.0, Some("2026-11-21T15:59:00Z")),
                 ],
-            },
-            RateSource {
-                source: "codex".into(),
-                windows: vec![w("primary_5h", 12.0, None), w("secondary_week", 88.0, None)],
-            },
+            ),
+            src(
+                "codex-b",
+                vec![w("primary_5h", 12.0, None), w("secondary_week", 88.0, None)],
+            ),
+            src(
+                "codex-a",
+                vec![
+                    w("primary_5h", 100.0, None),
+                    w("secondary_week", 22.0, None),
+                ],
+            ),
         ],
     }
 }
@@ -102,43 +116,6 @@ pub fn daily() -> Daily {
         total_tokens: Some(12_345_678),
         cost_usd: Some(8.25),
         calls: Some(412),
-    }
-}
-
-pub fn status() -> Status {
-    let host = |id: &str, ok, n| Host {
-        host_id: id.into(),
-        ok,
-        services: vec![serde_json::Value::Null; n],
-    };
-    Status {
-        hosts: vec![host("alpha", true, 12), host("beta", false, 3)],
-    }
-}
-
-/// One unhealthy container, more behind than the list carries, one tool behind.
-pub fn fleet() -> FleetSummary {
-    let l = |count, names: &[&str]| NameList {
-        count,
-        names: names.iter().map(|s| s.to_string()).collect(),
-    };
-    FleetSummary {
-        checked_at: Some("2026-11-12T14:00:00Z".into()),
-        running: 14,
-        total: 15,
-        unhealthy: l(1, &["conditioning"]),
-        behind: l(
-            7,
-            &[
-                "alpha-svc",
-                "beta-svc",
-                "gamma-svc",
-                "delta-svc",
-                "epsilon-svc",
-            ],
-        ),
-        tools_behind: l(1, &["trivy"]),
-        vuln_surfaces: 2,
     }
 }
 
@@ -163,10 +140,90 @@ pub fn entries(n: usize) -> ReadingIndex {
                 } else {
                     Some(format!("2026-11-{:02}", 1 + i % 12))
                 },
-                queue: None,
+                queue: match i % 5 {
+                    0 | 1 => Some("today".into()),
+                    2 => Some("works".into()),
+                    3 => None,
+                    _ => Some("backlog".into()),
+                },
             })
             .collect(),
     }
+}
+
+/// Mock-pick astronomy: Tuesday 2026-11-17, first quarter, 52.6 % lit, next full moon 2026-11-24 08:54.
+pub fn astro() -> Astro {
+    let s = |v: &str| Some(v.to_string());
+    Astro {
+        days: vec![AstroDay {
+            date: s("2026-11-17"),
+            astronomy: Some(Astronomy {
+                sunrise: s("2026-11-17T07:04"),
+                sunset: s("2026-11-17T18:12"),
+                solar_noon: s("12:38"),
+                civil_dawn: s("06:41"),
+                civil_dusk: s("18:35"),
+                nautical_dawn: s("06:09"),
+                nautical_dusk: s("19:07"),
+                astronomical_dawn: s("05:38"),
+                astronomical_dusk: s("19:38"),
+                moonrise: s("13:28"),
+                moonset: s("00:25"),
+                moon_phase: s("first-quarter"),
+                moon_illumination: Some(52.6),
+                moon_age_days: Some(7.4),
+            }),
+        }],
+        moon_events: vec![
+            MoonEvent {
+                phase: s("full"),
+                time: s("2026-11-24T08:54"),
+            },
+            MoonEvent {
+                phase: s("last-quarter"),
+                time: s("2026-12-01T10:08"),
+            },
+        ],
+        fetched_at: None,
+    }
+}
+
+/// The same day with a waning crescent moon.
+pub fn astro_waning() -> Astro {
+    let mut a = astro();
+    let m = a.days[0].astronomy.as_mut().unwrap();
+    m.moon_phase = Some("waning-crescent".into());
+    m.moon_illumination = Some(18.0);
+    m.moon_age_days = Some(25.1);
+    m.moonrise = Some("03:12".into());
+    m.moonset = Some("14:40".into());
+    a.moon_events[0].phase = Some("new".into());
+    a
+}
+
+/// A few books for the Bookshelf tab (one without author or progress).
+pub fn bookshelf() -> Vec<BookEntry> {
+    let b = |t: &str, a: Option<&str>, p: Option<u8>| BookEntry {
+        title: t.into(),
+        author: a.map(str::to_string),
+        path: format!("/mnt/us/documents/{t}.azw3"),
+        last_access: Some(1_794_000_000),
+        percent: p,
+    };
+    vec![
+        b("The Dispossessed", Some("Ursula K. Le Guin"), Some(64)),
+        b(
+            "Godel, Escher, Bach: An Eternal Golden Braid",
+            Some("Douglas Hofstadter"),
+            Some(12),
+        ),
+        b(
+            "A Pattern Language",
+            Some("Christopher Alexander"),
+            Some(38),
+        ),
+        b("Untitled scan", None, None),
+    ]
 }
 
 /// A multi-page synthetic item: `paras` paragraphs plus a heading, list items and a quote.
@@ -225,16 +282,16 @@ pub fn dashboard_input(age: Option<u64>) -> DashboardInput {
     }
     DashboardInput {
         clock: "14:05".into(),
-        date: "Thursday 12 November".into(),
+        date: "Tuesday 17 November".into(),
         device: device(),
         weather: feed(forecast(), age),
+        astro: feed(astro(), age),
         rate_limits: feed(rate_limits(), age),
         daily: feed(daily(), age),
-        status: feed(status(), age),
-        fleet: feed(fleet(), age),
-        reading: feed(entries(5), age),
+        reading: feed(entries(40), age),
+        bookshelf: bookshelf(),
+        queue_tab: QueueId::Today,
         light: 0,
-        away_mode: 0,
         busy: false,
         usb: UsbControl::Hidden,
     }
@@ -355,6 +412,53 @@ pub fn busy_input() -> DashboardInput {
     i
 }
 
+pub fn tab_input(tab: QueueId) -> DashboardInput {
+    let mut i = dashboard_input(Some(30));
+    i.queue_tab = tab;
+    i
+}
+
+/// Reading entries exist, but none is tagged for the selected tab (Works).
+pub fn empty_queue_input() -> DashboardInput {
+    let mut i = tab_input(QueueId::Works);
+    let mut idx = entries(8);
+    idx.items.retain(|e| e.queue.as_deref() != Some("works"));
+    i.reading = Feed::Fresh(cached(idx, 30));
+    i
+}
+
+pub fn astro_missing_input() -> DashboardInput {
+    let mut i = dashboard_input(Some(30));
+    i.astro = Feed::Missing(Some("no cache yet".into()));
+    i
+}
+
+/// Only some astronomy fields present: sunrise and moon illumination, nothing else.
+pub fn astro_partial_input() -> DashboardInput {
+    let mut i = dashboard_input(Some(30));
+    let a = Astro {
+        days: vec![AstroDay {
+            date: None,
+            astronomy: Some(Astronomy {
+                sunrise: Some("07:04".into()),
+                moon_illumination: Some(80.0),
+                ..Astronomy::default()
+            }),
+        }],
+        ..Astro::default()
+    };
+    i.astro = Feed::Fresh(cached(a, 30));
+    i
+}
+
+/// A fixture astro document at another clock time.
+pub fn moon_input(a: Astro, clock: &str) -> DashboardInput {
+    let mut i = dashboard_input(Some(30));
+    i.astro = Feed::Fresh(cached(a, 30));
+    i.clock = clock.into();
+    i
+}
+
 pub fn usb_input(usb: UsbControl) -> DashboardInput {
     let mut i = dashboard_input(Some(30));
     i.usb = usb;
@@ -458,6 +562,54 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 &ids(&["item-0", "item-2", "item-5"]),
                 None,
             ),
+        ),
+        (
+            "dashboard-tab-works",
+            dashboard(f, &tab_input(QueueId::Works), P),
+        ),
+        (
+            "dashboard-tab-backlog-landscape",
+            dashboard(f, &tab_input(QueueId::Backlog), L),
+        ),
+        (
+            "dashboard-bookshelf",
+            dashboard(f, &tab_input(QueueId::Bookshelf), P),
+        ),
+        (
+            "dashboard-bookshelf-landscape",
+            dashboard(f, &tab_input(QueueId::Bookshelf), L),
+        ),
+        (
+            "dashboard-queue-empty",
+            dashboard(f, &empty_queue_input(), P),
+        ),
+        (
+            "dashboard-queue-empty-landscape",
+            dashboard(f, &empty_queue_input(), L),
+        ),
+        (
+            "dashboard-astro-missing",
+            dashboard(f, &astro_missing_input(), P),
+        ),
+        (
+            "dashboard-astro-missing-landscape",
+            dashboard(f, &astro_missing_input(), L),
+        ),
+        (
+            "dashboard-moon-waning",
+            dashboard(f, &moon_input(astro_waning(), "20:40"), P),
+        ),
+        (
+            "dashboard-moon-waning-landscape",
+            dashboard(f, &moon_input(astro_waning(), "20:40"), L),
+        ),
+        (
+            "dashboard-before-sunrise",
+            dashboard(f, &moon_input(astro(), "05:30"), P),
+        ),
+        (
+            "dashboard-astro-partial",
+            dashboard(f, &astro_partial_input(), P),
         ),
         ("away-portrait", away(f, P, "14:05")),
         ("away-landscape", away(f, L, "14:05")),

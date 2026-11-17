@@ -11,8 +11,8 @@ use feeds::cache::{now_secs, Cache};
 use feeds::models::item_key;
 use screen::{Orientation, Rect};
 use ui::{
-    AwayContent, CardId, Daily, DashboardInput, DeviceStatus, Feed, FleetSummary, Fonts, Forecast,
-    Frame, ItemLayout, RateLimits, ReadingIndex, ReadingItem, Status, Target,
+    AwayContent, CardId, Daily, DashboardInput, DeviceStatus, Feed, Fonts, Forecast, Frame,
+    ItemLayout, QueueId, RateLimits, ReadingIndex, ReadingItem, Target,
 };
 
 use crate::away;
@@ -25,8 +25,7 @@ use crate::net::{self, NetDone, Outbox};
 pub use crate::sched::Wave;
 use crate::sched::{RedrawPolicy, Scheduler, Tick};
 use crate::store::{
-    classify, evict_images, item_needs_fetch, load_images, K_DAILY, K_FLEET, K_RATE, K_READING,
-    K_STATUS, K_WEATHER,
+    classify, evict_images, item_needs_fetch, load_images, K_DAILY, K_RATE, K_READING, K_WEATHER,
 };
 use crate::sysops::{SystemOps, POWERD};
 use crate::view::{is_stale, View};
@@ -190,14 +189,6 @@ impl Session {
         )
     }
 
-    fn status_feed(&self, now: u64) -> Feed<Status> {
-        classify(self.cache.read_at(K_STATUS, now), self.cfg.stale_after())
-    }
-
-    fn fleet_feed(&self, now: u64) -> Feed<FleetSummary> {
-        classify(self.cache.read_at(K_FLEET, now), self.cfg.stale_after())
-    }
-
     fn dashboard_input(&self, now: u64) -> DashboardInput {
         let l = clock::local(now);
         DashboardInput {
@@ -210,12 +201,12 @@ impl Session {
             },
             weather: self.weather_feed(now),
             rate_limits: self.rate_feed(now),
+            astro: Feed::Missing(None),
             daily: self.daily_feed(now),
-            status: self.status_feed(now),
-            fleet: self.fleet_feed(now),
             reading: self.reading_feed(now),
+            bookshelf: Vec::new(),
+            queue_tab: QueueId::Today,
             light: self.light.selected(),
-            away_mode: self.effective_mode().index(),
             busy: self.busy,
             usb: crate::usb::link().control(self.cfg.usb),
         }
@@ -285,8 +276,7 @@ impl Session {
             CardId::TokenBurn => {
                 self.rate_feed(now).note().is_some() || self.daily_feed(now).note().is_some()
             }
-            CardId::Fleet => self.status_feed(now).note().is_some(),
-            CardId::Clock | CardId::Reading => false,
+            CardId::Clock => false,
         }
     }
 
@@ -539,7 +529,11 @@ impl Session {
             }
             Some(Target::AwayMode(i)) if AwayMode::from_index(*i).is_some() => {
                 self.away_mode = AwayMode::from_index(*i);
-                logf!("away mode: {:?}", self.effective_mode());
+                logf!(
+                    "away mode: {:?} (segment {})",
+                    self.effective_mode(),
+                    self.effective_mode().index()
+                );
                 self.persist();
                 draw = Some(Wave::Nav);
             }
@@ -721,7 +715,7 @@ mod tests {
         let mut t = session("nav");
         let s = &mut t.s;
         let now = Instant::now();
-        let r = s.on_tap(Some(&Target::Card(CardId::Reading)), now, 0, no_drain);
+        let r = s.on_tap(Some(&Target::Queue(QueueId::Today)), now, 0, no_drain);
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
         assert_eq!(s.view, View::Index { page: 0 });
         cache_item(s, "a");
@@ -754,7 +748,7 @@ mod tests {
         let r = s.on_tap(Some(&Target::AwayMode(4)), now, 0, no_drain);
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
         assert_eq!(s.effective_mode(), AwayMode::Mixed);
-        assert_eq!(s.dashboard_input(0).away_mode, 4);
+        assert_eq!(s.effective_mode().index(), 4);
         let (st, err) = State::load(&s.state_path);
         assert_eq!((st.away_mode, err), (Some(AwayMode::Mixed), None));
         s.on_tap(Some(&Target::AwayMode(1)), now, 0, no_drain);

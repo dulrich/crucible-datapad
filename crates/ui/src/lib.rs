@@ -15,10 +15,13 @@ pub use away::{
     away, away_with, quote_fits, quote_fits_in, AwayContent, QuoteBox, CHIP_BAND, CHIP_FOOTPRINT,
     QUOTE_BOX_PAD, QUOTE_EDGE_PAD,
 };
-pub use dashboard::{busy_rects, dashboard, DashboardInput, DeviceStatus, UsbControl};
+pub use controls::mode_strip;
+pub use dashboard::{
+    busy_rects, dashboard, queue_count, queue_entries, DashboardInput, DeviceStatus, UsbControl,
+};
 pub use feeds::models::{
-    Daily, FleetSummary, Forecast, Host, NameList, RateLimits, ReadingEntry, ReadingIndex,
-    ReadingItem, Status,
+    Astro, AstroDay, Astronomy, Daily, FleetSummary, Forecast, Host, MoonEvent, NameList,
+    RateLimits, ReadingEntry, ReadingIndex, ReadingItem, Status,
 };
 pub use reader::{parse_pgm, reading_index, Gray, ItemLayout};
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
@@ -38,13 +41,57 @@ pub enum CardId {
     Clock,
     Weather,
     TokenBurn,
-    Fleet,
-    Reading,
+}
+
+/// The dashboard's reading queues (the exporter's `today` / `works` / `backlog`) and the
+/// device-local Bookshelf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueId {
+    Today,
+    Works,
+    Backlog,
+    Bookshelf,
+}
+
+impl QueueId {
+    /// Tab order.
+    pub const ALL: [QueueId; 4] = [
+        QueueId::Today,
+        QueueId::Works,
+        QueueId::Backlog,
+        QueueId::Bookshelf,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            QueueId::Today => "Today",
+            QueueId::Works => "Works",
+            QueueId::Backlog => "Backlog",
+            QueueId::Bookshelf => "Bookshelf",
+        }
+    }
+}
+
+/// One Bookshelf row (a book the stock reader can open); the device fills these in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookEntry {
+    pub title: String,
+    pub author: Option<String>,
+    /// Absolute path on the device.
+    pub path: String,
+    /// `p_lastAccess` (epoch seconds), if known.
+    pub last_access: Option<i64>,
+    /// Percent finished, 0..=100, if known.
+    pub percent: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Card(CardId),
+    /// A dashboard queue tab or its "open list" affordance.
+    Queue(QueueId),
+    /// The dashboard's Settings button.
+    Settings,
     /// Reading item id.
     ReadingRow(String),
     PrevPage,

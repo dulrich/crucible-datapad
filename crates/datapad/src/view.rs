@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use ui::{CardId, Frame, ReadingItem, Target};
+use ui::{Frame, ReadingItem, Target};
 
 use crate::coalesce;
 use crate::input::{Dir, Gesture};
@@ -72,7 +72,7 @@ impl View {
     /// What a tap on `target` does to the view; `None` = not a navigation.
     pub fn navigate(&self, target: &Target, pages: usize) -> Option<View> {
         match (self, target) {
-            (View::Dashboard, Target::Card(CardId::Reading)) => Some(View::Index { page: 0 }),
+            (View::Dashboard, Target::Queue(_)) => Some(View::Index { page: 0 }),
             (View::Index { .. }, Target::Back) => Some(View::Dashboard),
             (View::Item { from, .. }, Target::Back) => Some(View::Index { page: *from }),
             (View::Index { .. } | View::Item { .. }, Target::PrevPage | Target::NextPage) => self
@@ -129,6 +129,7 @@ pub fn drain_step<T>(
 pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
+    use ui::QueueId;
 
     pub(crate) fn item() -> Box<ReadingItem> {
         Box::new(
@@ -141,7 +142,7 @@ pub(crate) mod tests {
     fn navigation() {
         let d = View::Dashboard;
         assert_eq!(
-            d.navigate(&Target::Card(CardId::Reading), 1),
+            d.navigate(&Target::Queue(QueueId::Today), 1),
             Some(View::Index { page: 0 })
         );
         assert_eq!(d.navigate(&Target::Back, 1), None);
