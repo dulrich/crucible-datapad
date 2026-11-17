@@ -31,6 +31,12 @@ use crate::store::{
 use crate::sysops::{SystemOps, POWERD};
 use crate::view::{is_stale, View};
 
+/// Consecutive wedge-kind failed windows before the status line turns into a restart hint.
+pub const WEDGE_RUN: u32 = 3;
+/// The Wi-Fi field of the status line once the wi-fi is judged wedged (`Battery 100% · Wi-Fi <this> ·
+/// refreshed 12:34` fits the 850 px status width at 24 px; see the `stuck_hint_fits_the_status_line` test).
+pub const STUCK_HINT: &str = "stuck - restart Kindle";
+
 /// A command for the network worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetCmd {
@@ -83,6 +89,8 @@ pub struct Session {
     pub layout: Option<ItemLayout>,
     pub frame: Option<Frame>,
     pub wifi_note: String,
+    /// Consecutive failed windows of the wedge kind ([`net::is_wedge`]); a success resets it.
+    pub wifi_wedged: u32,
     pub last_refresh: Option<String>,
     pub battery: Option<u8>,
     pub orientation: Orientation,
@@ -104,9 +112,13 @@ pub struct Session {
     /// A page turn redraw blocks the loop; page input touched down before it finished is stale
     /// (hammering the zone) and dropped rather than queued into more turns.
     pub turn_quiet: Option<Instant>,
-    /// A whole-frame redraw blocks the loop; power presses made before it finished queue up and
-    /// would replay as a burst of away toggles, so they are dropped instead.
+    /// A whole-frame redraw that a power press caused blocks the loop; power presses made before it
+    /// finished queue up and would replay as a burst of away toggles, so they are dropped instead.
+    /// Other whole-frame redraws (refresh results, ticks, navigation) do not stamp it.
     pub power_quiet: Option<Instant>,
+    /// Away exit asked for a redraw (the scheduler's next tick, not a draw the handler returns): the
+    /// whole-frame draws up to and including that tick's count as power-caused.
+    pub power_redraw: bool,
     /// Away rotation index (persisted in `state.json`).
     pub away_next: u32,
     /// The mode picked on the dashboard control (persisted); overrides `cfg.away.mode`.
@@ -136,6 +148,7 @@ impl Session {
             layout: None,
             frame: None,
             wifi_note: "off".into(),
+            wifi_wedged: 0,
             last_refresh: None,
             battery: None,
             orientation: state.orientation,
@@ -148,6 +161,7 @@ impl Session {
             highlighted: None,
             turn_quiet: None,
             power_quiet: None,
+            power_redraw: false,
             away_next: state.away_next,
             away_mode: state.away_mode,
             state_path,
@@ -282,10 +296,21 @@ impl Session {
     fn refresh_done(&mut self, r: &Result<(), String>) -> Vec<String> {
         self.busy = false;
         match r {
-            Ok(()) => self.wifi_note = "off".into(),
+            Ok(()) => {
+                self.wifi_wedged = 0;
+                self.wifi_note = "off".into();
+            }
             Err(e) => {
                 logf!("refresh: wi-fi: {e}");
-                self.wifi_note = "refused".into();
+                // Other errors (OTA, cancel, unexpected prior) neither count nor reset.
+                if net::is_wedge(e) {
+                    self.wifi_wedged += 1;
+                }
+                self.wifi_note = if self.wifi_wedged >= WEDGE_RUN {
+                    STUCK_HINT.into()
+                } else {
+                    "refused".into()
+                };
             }
         }
         let mut ids = Vec::new();
@@ -372,6 +397,20 @@ impl Session {
         }
     }
 
+    /// The away screen was drawn (only a power press entering away draws it).
+    pub fn drawn_away(&mut self, at: Instant) {
+        self.power_quiet = Some(at);
+    }
+
+    /// A whole-frame redraw finished at `at` (`tick`: the scheduler's tick, which is where the away-exit
+    /// redraw lands). Only draws a power press caused stamp `power_quiet`; the tick ends that run.
+    pub fn drawn_whole(&mut self, at: Instant, tick: bool) {
+        if self.power_redraw {
+            self.power_quiet = Some(at);
+            self.power_redraw &= !tick;
+        }
+    }
+
     /// A power-key press: toggle away (light, prefetch) and draw the away screen on entry.
     pub fn on_power(&mut self, now: u64) -> Req {
         let mut req = Req::default();
@@ -380,6 +419,7 @@ impl Session {
             req.net.push(NetCmd::DropPrefetch);
         }
         if step.draw_away {
+            self.power_redraw = false;
             let mode = self.effective_mode();
             let content = away::load_content(
                 mode,
@@ -399,6 +439,7 @@ impl Session {
         } else {
             // The scheduler's first tick out of the pause is the single full redraw.
             self.sched.screen_changed();
+            self.power_redraw = true;
         }
         req
     }
@@ -914,7 +955,7 @@ mod tests {
 
     #[test]
     fn post_resume_press_is_fresh_and_exits_away_once() {
-        use crate::suspend::{Suspender, AWAY_GRACE};
+        use crate::suspend::{Suspender, AWAY_GRACE, DRIVER_MARGIN};
         use crate::view::is_stale;
         let mut t = session("resume");
         let s = &mut t.s;
@@ -927,7 +968,17 @@ mod tests {
         let mut z = Suspender::new(true);
         let t0 = Instant::now();
         z.track(s.ops.as_mut(), s.light.away(), t0, 0);
-        assert!(z.step(s.ops.as_mut(), true, true, t0 + AWAY_GRACE, &|| 0, &|| {}));
+        // The driver reads unloaded: seen once, then asleep after the teardown margin.
+        let seen = t0 + AWAY_GRACE;
+        assert!(!z.step(s.ops.as_mut(), true, true, seen, &|| 0, &|| {}));
+        assert!(z.step(
+            s.ops.as_mut(),
+            true,
+            true,
+            seen + DRIVER_MARGIN,
+            &|| 0,
+            &|| {}
+        ));
         let press = Instant::now();
         assert!(!is_stale(s.power_quiet, press), "the wake press is fresh");
         s.on_power(0);
@@ -941,5 +992,86 @@ mod tests {
             &|| 0,
             &|| {}
         ));
+    }
+
+    fn wedge(s: &mut Session, e: &str) {
+        s.on_net(NetDone::Refreshed(Err(e.into())));
+    }
+
+    #[test]
+    fn stuck_hint_after_three_wedge_failures_cleared_by_success() {
+        let mut t = session("stuck");
+        let s = &mut t.s;
+        for n in 1..=2 {
+            wedge(s, "lipc: cmState");
+            assert_eq!((s.wifi_note.as_str(), s.wifi_wedged), ("refused", n));
+        }
+        // OTA / cancel / unexpected prior neither count nor reset.
+        wedge(s, "cancelled");
+        wedge(s, "unexpected wirelessEnable value \"x\"");
+        assert_eq!((s.wifi_note.as_str(), s.wifi_wedged), ("refused", 2));
+        wedge(s, "timed out waiting for CONNECTED");
+        assert_eq!(s.wifi_note, STUCK_HINT);
+        wedge(s, "cancelled");
+        assert_eq!((s.wifi_note.as_str(), s.wifi_wedged), (STUCK_HINT, 3));
+        s.on_net(NetDone::Refreshed(Ok(())));
+        assert_eq!((s.wifi_note.as_str(), s.wifi_wedged), ("off", 0));
+        wedge(s, "lipc: cmState");
+        assert_eq!(s.wifi_note, "refused", "the run starts over");
+    }
+
+    #[test]
+    fn stuck_hint_fits_the_status_line() {
+        let t = session("fit");
+        let line = format!("Battery 100% \u{b7} Wi-Fi {STUCK_HINT} \u{b7} refreshed 12:34");
+        let w = t.s.fonts.measure(ui::Weight::Regular, &line, 24.0);
+        // The status line is ellipsized at 850 px in both orientations (ui `dashboard`).
+        assert!(w <= 850, "{line:?} is {w} px");
+    }
+
+    #[test]
+    fn press_during_a_refresh_result_redraw_is_honored_once() {
+        let mut t = session("honor");
+        let s = &mut t.s;
+        let press = Instant::now();
+        let r = s.on_net(NetDone::Refreshed(Ok(())));
+        assert!(matches!(r.draws.as_slice(), [Draw::Whole { .. }]));
+        s.drawn_whole(Instant::now(), false);
+        s.drawn_whole(Instant::now(), true);
+        assert!(!is_stale(s.power_quiet, press), "not a power-caused redraw");
+        s.on_power(0);
+        assert!(s.light.away(), "one toggle");
+    }
+
+    #[test]
+    fn presses_queued_during_power_redraws_are_dropped() {
+        let mut t = session("drop");
+        let s = &mut t.s;
+        // Away entry: the away draw stamps.
+        let before = Instant::now();
+        s.on_power(0);
+        assert!(s.light.away());
+        s.drawn_away(Instant::now());
+        assert!(is_stale(s.power_quiet, before));
+        // Away exit: the redraw is a later tick; a refresh result may be drawn first.
+        s.power_quiet = None;
+        s.on_power(0);
+        assert!(!s.light.away());
+        let queued = Instant::now();
+        s.drawn_whole(Instant::now(), false); // refresh result applied before the tick
+        assert!(
+            is_stale(s.power_quiet, queued),
+            "queued behind the result redraw"
+        );
+        let queued = Instant::now();
+        s.drawn_whole(Instant::now(), true); // the exit redraw itself
+        assert!(
+            is_stale(s.power_quiet, queued),
+            "queued behind the exit redraw"
+        );
+        // The run is over: later redraws no longer stamp.
+        let stamp = s.power_quiet;
+        s.drawn_whole(Instant::now(), true);
+        assert_eq!(s.power_quiet, stamp);
     }
 }

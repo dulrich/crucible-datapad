@@ -99,7 +99,8 @@ enum Held {
     UsbLink(bool),
 }
 
-/// A power press made before the last whole-frame redraw finished is stale and dropped.
+/// A power press made before the last power-caused whole-frame redraw (away entry or exit) finished
+/// is stale and dropped; presses during any other redraw are honored.
 fn fresh_power(s: &Session, at: Instant) -> bool {
     let stale = is_stale(s.power_quiet, at);
     if stale {
@@ -153,7 +154,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                 let (w, m) = s.policy.away();
                 disp.whole(&f, w, m);
                 s.highlighted = None;
-                s.power_quiet = Some(Instant::now());
+                s.drawn_away(Instant::now());
             }
             Draw::Whole {
                 wave,
@@ -169,7 +170,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                     };
                     shown.timing = disp.whole(f, w, m);
                 }
-                s.power_quiet = Some(Instant::now());
+                s.drawn_whole(Instant::now(), false);
                 if turned {
                     s.turn_quiet = Some(Instant::now());
                 }
@@ -210,7 +211,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         }
                     } else {
                         disp.whole(f, w, m);
-                        s.power_quiet = Some(Instant::now());
+                        s.drawn_whole(Instant::now(), true);
                     }
                 }
             }

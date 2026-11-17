@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use feeds::wifi::{with_wifi, Lipc, RealLipc, WifiOpts};
+use feeds::wifi::{with_wifi, Lipc, RealLipc, WifiError, WifiOpts};
 
 use crate::logf;
 use crate::sysops::SystemOps;
@@ -520,6 +520,13 @@ fn force_radio_off(
     }
 }
 
+/// Whether a refused window's error text is the wedge kind: a lipc failure or the CONNECTED
+/// timeout (`feeds::wifi::WifiError::{Lipc, ConnectTimeout}`, as rendered by `to_string`). OTA not
+/// blocked, an unexpected prior value and a cancel are not.
+pub fn is_wedge(err: &str) -> bool {
+    err.starts_with("lipc: ") || err == WifiError::ConnectTimeout.to_string()
+}
+
 /// Results for the main loop (sent as `In::Net`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetDone {
@@ -790,6 +797,18 @@ mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn wedge_kinds_are_lipc_and_connect_timeout_only() {
+        let wedge = [WifiError::Lipc("cmState".into()), WifiError::ConnectTimeout];
+        let other = [
+            WifiError::OtaNotBlocked(vec!["x".into()]),
+            WifiError::UnexpectedPrior("maybe".into()),
+            WifiError::Cancelled,
+        ];
+        assert!(wedge.iter().all(|e| is_wedge(&e.to_string())));
+        assert!(!other.iter().any(|e| is_wedge(&e.to_string())));
     }
 
     #[test]

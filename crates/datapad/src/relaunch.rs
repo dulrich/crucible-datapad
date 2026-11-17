@@ -223,6 +223,9 @@ mod tests {
         fn suspend(&mut self) -> Result<(), String> {
             Err("no".into())
         }
+        fn wifi_driver_loaded(&mut self) -> bool {
+            true
+        }
     }
 
     /// Runs the loop on a fake clock (each sleep advances it); `None` = still waiting at `cap` polls.

@@ -24,6 +24,18 @@ pub const FBINK: &str = "/mnt/us/libkh/bin/fbink";
 pub const TOUCH: &str = "/dev/input/event1";
 /// Kernel suspend control; `mem` blocks until resume (spike `references/kindle-pw3-suspend-spike-2026-11-15.md`).
 pub const POWER_STATE: &str = "/sys/power/state";
+/// Loaded kernel modules; the Wi-Fi driver (`ath6kl_sdio`) is the last thing a radio-off teardown unloads.
+pub const PROC_MODULES: &str = "/proc/modules";
+
+/// Whether `/proc/modules` text lists the Wi-Fi driver: any line whose first whitespace field starts
+/// with `ath6kl`. Only the first field counts: `cfg80211`'s line lists `ath6kl_sdio` as a user.
+pub fn driver_loaded(modules: &str) -> bool {
+    modules.lines().any(|l| {
+        l.split_whitespace()
+            .next()
+            .is_some_and(|m| m.starts_with("ath6kl"))
+    })
+}
 
 pub trait SystemOps {
     fn lipc_set(&mut self, publisher: &str, prop: &str, value: &str) -> Result<(), String>;
@@ -46,6 +58,8 @@ pub trait SystemOps {
     fn backlight_off(&mut self) -> Result<(), String>;
     /// Suspend to RAM (real: write `mem` to [`POWER_STATE`]); returns after resume.
     fn suspend(&mut self) -> Result<(), String>;
+    /// Whether the Wi-Fi driver is loaded (real: [`PROC_MODULES`]); an unreadable file counts as loaded.
+    fn wifi_driver_loaded(&mut self) -> bool;
 }
 
 fn step(name: &str, r: Result<(), String>) -> bool {
@@ -337,6 +351,16 @@ impl SystemOps for RealOps {
     fn suspend(&mut self) -> Result<(), String> {
         std::fs::write(POWER_STATE, "mem").map_err(|e| format!("write {POWER_STATE}: {e}"))
     }
+
+    fn wifi_driver_loaded(&mut self) -> bool {
+        match std::fs::read_to_string(PROC_MODULES) {
+            Ok(t) => driver_loaded(&t),
+            Err(e) => {
+                logf!("read {PROC_MODULES}: {e}; counting the wi-fi driver as loaded");
+                true
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -351,6 +375,8 @@ pub(crate) mod tests {
         pub fail: Vec<String>,
         pub values: Vec<(&'static str, &'static str)>,
         pub snapshot: Option<u8>,
+        /// What `wifi_driver_loaded` reports (a call listed in `fail` reports loaded).
+        pub driver_loaded: bool,
     }
 
     impl Fake {
@@ -414,6 +440,9 @@ pub(crate) mod tests {
         fn suspend(&mut self) -> Result<(), String> {
             self.rec("suspend".into())
         }
+        fn wifi_driver_loaded(&mut self) -> bool {
+            self.rec("wifi driver".into()).is_err() || self.driver_loaded
+        }
     }
 
     pub const RESTORE: [&str; 8] = [
@@ -433,6 +462,17 @@ pub(crate) mod tests {
         r.insert(2, format!("set com.lab126.powerd flIntensity {v}"));
         r.insert(3, "snapshot remove".into());
         r
+    }
+
+    #[test]
+    fn proc_modules_parsing() {
+        let loaded = "ath6kl_sdio 123456 0 - Live 0x0\ncfg80211 200000 1 ath6kl_sdio, Live 0x0\n";
+        assert!(driver_loaded(loaded));
+        // cfg80211 lists ath6kl_sdio as a user only: the driver itself is gone.
+        assert!(!driver_loaded(
+            "cfg80211 200000 1 ath6kl_sdio, Live 0x0\nmmc_core 1 0 - Live 0x0\n"
+        ));
+        assert!(!driver_loaded(""));
     }
 
     #[test]

@@ -16,6 +16,11 @@ pub const RESUME_GRACE: Duration = Duration::from_secs(3);
 pub const BACKOFF: Duration = Duration::from_secs(45);
 /// Consecutive failed writes before giving up for the away interval.
 pub const MAX_FAILURES: u32 = 3;
+/// Margin after the Wi-Fi driver is first seen unloaded before `mem` may be written. Measured teardown
+/// after `wirelessEnable 0` runs 1.8-2.1 s until `ath6kl_sdio` leaves `/proc/modules`
+/// (`references/device-logs/2026-11-16/teardown-1794903673.log`); the unload is the last step, so this
+/// margin only covers the gap between the unload and the observation.
+pub const DRIVER_MARGIN: Duration = Duration::from_secs(1);
 pub const CMD: &str = "com.lab126.cmd";
 
 /// Why the session stays awake.
@@ -32,6 +37,19 @@ pub enum Why {
     GaveUp,
     /// `wirelessEnable` did not read `0` (or could not be read) this away interval.
     RadioOn,
+    /// The Wi-Fi driver is still loaded, or was first seen unloaded less than [`DRIVER_MARGIN`] ago.
+    /// Not sticky: re-checked on the next loop iteration.
+    DriverTeardown,
+}
+
+/// The Wi-Fi driver as far as the decision knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Driver {
+    Unread,
+    /// Loaded, or unloaded for less than [`DRIVER_MARGIN`].
+    Waiting,
+    /// Unloaded for at least [`DRIVER_MARGIN`].
+    Gone,
 }
 
 /// `wirelessEnable` as far as the decision knows.
@@ -47,6 +65,8 @@ pub enum Decision {
     Stay(Why),
     /// Everything else holds: read `wirelessEnable` and decide again.
     ReadRadio,
+    /// Everything else holds and the radio is off: read the driver state and decide again.
+    ReadDriver,
     Suspend,
 }
 
@@ -60,6 +80,7 @@ pub struct Inputs {
     pub backoff: bool,
     pub failures: u32,
     pub radio: Radio,
+    pub driver: Driver,
 }
 
 /// The pure suspend decision; the radio is read last (it costs an lipc call).
@@ -81,8 +102,10 @@ pub fn decide(i: &Inputs) -> Decision {
     } else if !i.net_idle {
         Why::NetBusy
     } else {
-        return match i.radio {
-            Radio::Off => Decision::Suspend,
+        return match (i.radio, i.driver) {
+            (Radio::Off, Driver::Gone) => Decision::Suspend,
+            (Radio::Off, Driver::Waiting) => Decision::Stay(Why::DriverTeardown),
+            (Radio::Off, Driver::Unread) => Decision::ReadDriver,
             _ => Decision::ReadRadio,
         };
     };
@@ -114,6 +137,12 @@ pub struct Suspender {
     failures: u32,
     /// Sticky for the away interval once the radio did not read `0`.
     radio_on: bool,
+    /// When the driver was first seen unloaded (cleared whenever it reads loaded or the net is busy).
+    driver_gone_at: Option<Instant>,
+    /// When the teardown gate first blocked this away interval (cleared when it logs the clear).
+    wait_since: Option<Instant>,
+    /// The block was logged this away interval.
+    wait_logged: bool,
 }
 
 impl Suspender {
@@ -125,6 +154,9 @@ impl Suspender {
             retry_at: None,
             failures: 0,
             radio_on: false,
+            driver_gone_at: None,
+            wait_since: None,
+            wait_logged: false,
         }
     }
 
@@ -141,7 +173,14 @@ impl Suspender {
         }
     }
 
-    fn inputs(&self, quiet: bool, net_idle: bool, now: Instant, radio: Radio) -> Inputs {
+    fn inputs(
+        &self,
+        quiet: bool,
+        net_idle: bool,
+        now: Instant,
+        radio: Radio,
+        driver: Driver,
+    ) -> Inputs {
         let since = |t: Option<Instant>, g: Duration| t.is_none_or(|t| now.duration_since(t) >= g);
         Inputs {
             away: self.away_at.is_some(),
@@ -155,6 +194,43 @@ impl Suspender {
             backoff: self.retry_at.is_some_and(|t| now < t),
             failures: self.failures,
             radio: if self.radio_on { Radio::NotOff } else { radio },
+            driver,
+        }
+    }
+
+    /// Read whether the Wi-Fi driver is loaded and fold it into the first-seen-unloaded stamp.
+    fn read_driver(&mut self, ops: &mut dyn SystemOps, now: Instant) -> Driver {
+        if ops.wifi_driver_loaded() {
+            self.driver_gone_at = None;
+            return Driver::Waiting;
+        }
+        let since = *self.driver_gone_at.get_or_insert(now);
+        if now.duration_since(since) >= DRIVER_MARGIN {
+            Driver::Gone
+        } else {
+            Driver::Waiting
+        }
+    }
+
+    /// Log the teardown gate: once when it first blocks, once when it clears (with the wait).
+    fn gate_log(&mut self, d: Decision, now: Instant) {
+        match d {
+            Decision::Stay(Why::DriverTeardown) => {
+                self.wait_since.get_or_insert(now);
+                if !self.wait_logged {
+                    self.wait_logged = true;
+                    logf!("suspend: waiting for wi-fi driver teardown");
+                }
+            }
+            Decision::Suspend => {
+                if let Some(t) = self.wait_since.take() {
+                    logf!(
+                        "suspend: wi-fi driver gone after {} ms",
+                        now.duration_since(t).as_millis()
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
@@ -169,7 +245,11 @@ impl Suspender {
         wall: &dyn Fn() -> u64,
         beat: &dyn Fn(),
     ) -> bool {
-        let mut d = decide(&self.inputs(quiet, net_idle, now, Radio::Unread));
+        if !net_idle {
+            // A window may have the radio up: any earlier "driver gone" observation is void.
+            self.driver_gone_at = None;
+        }
+        let mut d = decide(&self.inputs(quiet, net_idle, now, Radio::Unread, Driver::Unread));
         if d == Decision::ReadRadio {
             let r = ops.lipc_get(CMD, "wirelessEnable");
             let radio = radio_of(&r);
@@ -177,7 +257,12 @@ impl Suspender {
                 logf!("suspend: wirelessEnable {r:?}, not 0; staying awake this away interval");
                 self.radio_on = true;
             }
-            d = decide(&self.inputs(quiet, net_idle, now, radio));
+            d = decide(&self.inputs(quiet, net_idle, now, radio, Driver::Unread));
+        }
+        if d == Decision::ReadDriver {
+            let driver = self.read_driver(ops, now);
+            d = decide(&self.inputs(quiet, net_idle, now, Radio::Off, driver));
+            self.gate_log(d, now);
         }
         if d != Decision::Suspend {
             return false;
@@ -231,6 +316,7 @@ mod tests {
         backoff: false,
         failures: 0,
         radio: Radio::Off,
+        driver: Driver::Gone,
     };
 
     #[test]
@@ -241,6 +327,16 @@ mod tests {
             ..OK
         };
         assert_eq!(decide(&unread), Decision::ReadRadio);
+        let unread = Inputs {
+            driver: Driver::Unread,
+            ..OK
+        };
+        assert_eq!(decide(&unread), Decision::ReadDriver);
+        let waiting = Inputs {
+            driver: Driver::Waiting,
+            ..OK
+        };
+        assert_eq!(decide(&waiting), Decision::Stay(Why::DriverTeardown));
         for (i, why) in [
             (Inputs { away: false, ..OK }, Why::NotAway),
             (
@@ -300,6 +396,12 @@ mod tests {
         f.calls.iter().filter(|c| *c == "suspend").count()
     }
 
+    /// Observe the driver unloaded at `at`, then step once the margin has passed (what suspends).
+    fn settled(s: &mut Suspender, f: &mut Fake, at: Instant) -> bool {
+        assert!(!step(s, f, at, true), "first observation waits the margin");
+        step(s, f, at + DRIVER_MARGIN, true)
+    }
+
     /// Enter away at `t0` and step at `t0 + secs`.
     fn step(s: &mut Suspender, f: &mut Fake, at: Instant, net_idle: bool) -> bool {
         s.step(f, true, net_idle, at, &|| 1000, &|| {})
@@ -320,7 +422,7 @@ mod tests {
         assert!(!step(&mut s, &mut f, late, false), "window open");
         assert!(!s.step(&mut f, false, true, late, &|| 1000, &|| {}), "busy");
         assert_eq!(suspends(&f), 0);
-        assert!(step(&mut s, &mut f, late, true));
+        assert!(settled(&mut s, &mut f, late));
         assert_eq!(suspends(&f), 1);
         assert!(f
             .calls
@@ -350,8 +452,74 @@ mod tests {
             // A new away interval reads it again.
             s.track(&mut f, false, late, 1000);
             s.track(&mut f, true, late, 1000);
-            assert!(step(&mut s, &mut f, late + AWAY_GRACE, true));
+            assert!(settled(&mut s, &mut f, late + AWAY_GRACE));
         }
+    }
+
+    #[test]
+    fn teardown_gate_holds_while_loaded_and_through_the_margin() {
+        let t0 = Instant::now();
+        let late = t0 + AWAY_GRACE;
+        let mut f = radio("0");
+        f.driver_loaded = true;
+        let mut s = Suspender::new(true);
+        s.track(&mut f, true, t0, 1000);
+        for ms in [0, 500, 1500, 5000] {
+            assert!(!step(
+                &mut s,
+                &mut f,
+                late + Duration::from_millis(ms),
+                true
+            ));
+        }
+        assert_eq!(suspends(&f), 0, "loaded: stays awake, not sticky");
+        // Unloaded: the margin runs from the first observation.
+        f.driver_loaded = false;
+        let seen = late + Duration::from_secs(6);
+        assert!(!step(&mut s, &mut f, seen, true));
+        let almost = DRIVER_MARGIN - Duration::from_millis(1);
+        assert!(!step(&mut s, &mut f, seen + almost, true));
+        assert_eq!(suspends(&f), 0);
+        assert!(step(&mut s, &mut f, seen + DRIVER_MARGIN, true));
+        assert_eq!(suspends(&f), 1);
+        // Loaded again (a window ran): the observation is void, the margin starts over.
+        f.driver_loaded = true;
+        let again = seen + Duration::from_secs(60);
+        assert!(!step(&mut s, &mut f, again, true));
+        f.driver_loaded = false;
+        assert!(!step(&mut s, &mut f, again + Duration::from_secs(1), true));
+        assert!(step(
+            &mut s,
+            &mut f,
+            again + Duration::from_secs(1) + DRIVER_MARGIN,
+            true
+        ));
+    }
+
+    #[test]
+    fn teardown_gate_not_read_until_everything_else_holds_and_error_is_loaded() {
+        let t0 = Instant::now();
+        let late = t0 + AWAY_GRACE;
+        let mut f = radio("0");
+        let mut s = Suspender::new(true);
+        s.track(&mut f, true, t0, 1000);
+        assert!(
+            !step(&mut s, &mut f, t0 + Duration::from_secs(1), true),
+            "grace"
+        );
+        assert!(!step(&mut s, &mut f, late, false), "window open");
+        assert!(!f.calls.iter().any(|c| c == "wifi driver"));
+        // An unreadable /proc/modules counts as loaded.
+        f.fail = vec!["wifi driver".into()];
+        for ms in [0u64, 2000, 10_000] {
+            assert!(!step(
+                &mut s,
+                &mut f,
+                late + Duration::from_millis(ms),
+                true
+            ));
+        }
+        assert_eq!(suspends(&f), 0);
     }
 
     #[test]
@@ -361,7 +529,8 @@ mod tests {
         let mut s = Suspender::new(true);
         s.track(&mut f, true, t0, 1000);
         let late = Instant::now() + AWAY_GRACE;
-        assert!(step(&mut s, &mut f, late, true));
+        assert!(settled(&mut s, &mut f, late));
+        let late = late + DRIVER_MARGIN;
         // Still away, no press: held within the resume grace, then suspends again.
         assert!(!step(&mut s, &mut f, late + Duration::from_secs(1), true));
         assert!(step(&mut s, &mut f, late + RESUME_GRACE, true));
@@ -376,6 +545,8 @@ mod tests {
         let mut s = Suspender::new(true);
         s.track(&mut f, true, t0, 1000);
         let mut at = Instant::now() + AWAY_GRACE;
+        assert!(!step(&mut s, &mut f, at, true), "observe the driver");
+        at += DRIVER_MARGIN;
         for n in 1..=MAX_FAILURES {
             assert!(step(&mut s, &mut f, at, true));
             assert_eq!(suspends(&f), n as usize);
@@ -391,7 +562,7 @@ mod tests {
         f.fail.clear();
         s.track(&mut f, false, at, 1000);
         s.track(&mut f, true, at, 1000);
-        assert!(step(&mut s, &mut f, at + AWAY_GRACE, true));
+        assert!(settled(&mut s, &mut f, at + AWAY_GRACE));
         assert_eq!(
             f.calls.last().map(String::as_str),
             Some("get com.lab126.powerd battLevel")
