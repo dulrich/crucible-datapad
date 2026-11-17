@@ -4,6 +4,12 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.6.1 — 2026-11-16
+
+- datapad-feed: note images are encoded when the Kindle asks for them, behind a 96 MiB cache, instead of all being held in memory. The exporter settles at about 265 MiB instead of 2.0–2.2 GiB. A full rebuild takes about 0.5 s instead of about 72 s, so the hourly re-render no longer burns a minute of CPU. The images of the top 10 index items, and of any item fetched, are encoded ahead of the request. A first fetch of an image takes about 40–80 ms.
+- datapad-feed: the user unit sets `MemoryHigh=400M` and `MemoryMax=672M`, from the measured plateau. To pick them up, reinstall the unit (`cp deploy/datapad-feed.service ~/.config/systemd/user/`, then `systemctl --user daemon-reload` and restart it).
+- datapad-feed: item revision values change, so after the upgrade the Kindle fetches its cached reading items again once. The device binary is unchanged.
+
 ## 0.6.0 — 2026-11-16
 
 - datapad: plugging into a computer no longer ends the session. The dashboard stays up and shows a USB button; tap it, then unplug and plug the cable back in: the stock UI appears and the drive mounts on the computer on the replug (a tap does not mount the drive by itself; if you tap within a few seconds of plugging in and the drive mounts at once, just eject, without replugging). After you eject, or unplug, datapad starts again by itself within about 15 s. If the cable is already in when datapad starts, the dashboard says "replug for USB" until the cable is plugged in again. A wall charger never shows the button.
