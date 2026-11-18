@@ -482,8 +482,50 @@ pub struct State {
     pub usb_mode: Option<String>,
     /// Token-burn style, an index into `ui::BurnStyle::ALL` (default 0, Arc).
     pub burn_style: Option<u8>,
-    /// Page memory: where each recently left item stood, oldest leave first (see [`PageMemo`]).
+    /// Legacy page memory (0.7.x): where each recently left item stood, oldest leave first (see
+    /// [`PageMemo`]). Written back unchanged on every save until an item's first open converts
+    /// (or drops) its memo; never written to by new leaves.
     pub pages: Vec<PageMemo>,
+    /// Reading positions of books, oldest leave first (key `books`), one per book id.
+    pub book_anchors: Vec<BookAnchor>,
+    /// Reading positions of notes (reading items), oldest leave first (key `notes`), one per id.
+    pub note_anchors: Vec<NoteAnchor>,
+    /// When a book was last opened in datapad (key `last_read`), oldest first, one per book id.
+    pub book_reads: Vec<BookRead>,
+}
+
+/// Anchors are kept separately per kind so note churn never evicts a book.
+pub const BOOK_ANCHORS_MAX: usize = 64;
+pub const NOTE_ANCHORS_MAX: usize = 64;
+/// Bound of the datapad last-read list (the Bookshelf ordering).
+pub const BOOK_READS_MAX: usize = 128;
+
+/// Where a book was left: a text anchor in the rev `rev` (`section`, source `block`, `char`
+/// offset), plus the book-wide percent read when it was left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookAnchor {
+    pub id: String,
+    pub rev: String,
+    pub section: u32,
+    pub block: u32,
+    pub char: u32,
+    pub percent: u8,
+}
+
+/// Where a note was left: a text anchor (`block`, `char`) and the percent read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteAnchor {
+    pub id: String,
+    pub block: u32,
+    pub char: u32,
+    pub percent: u8,
+}
+
+/// A book's last datapad open, epoch seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookRead {
+    pub id: String,
+    pub at: u64,
 }
 
 /// How many items the page memory keeps (the most recently left).
@@ -515,6 +557,9 @@ impl Default for State {
             usb_mode: None,
             burn_style: None,
             pages: Vec::new(),
+            book_anchors: Vec::new(),
+            note_anchors: Vec::new(),
+            book_reads: Vec::new(),
         }
     }
 }
@@ -543,6 +588,92 @@ struct StateFile {
     // Raw: a malformed page map drops only the map, never the file.
     #[serde(default)]
     pages: serde_json::Value,
+    #[serde(default)]
+    books: serde_json::Value,
+    #[serde(default)]
+    notes: serde_json::Value,
+    #[serde(default)]
+    last_read: serde_json::Value,
+}
+
+/// A raw array's entries parsed one by one (a malformed entry drops only itself), the newest
+/// `max` kept (oldest first), later duplicates of an id replacing earlier ones.
+fn parse_list<T>(
+    v: &serde_json::Value,
+    max: usize,
+    one: impl Fn(&serde_json::Value) -> Option<T>,
+    id: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    let Some(a) = v.as_array() else {
+        return Vec::new();
+    };
+    let mut out: Vec<T> = Vec::new();
+    for e in a.iter().filter_map(one) {
+        out.retain(|x| id(x) != id(&e));
+        out.push(e);
+    }
+    if out.len() > max {
+        out.drain(..out.len() - max);
+    }
+    out
+}
+
+fn num_u32(e: &serde_json::Value, k: &str) -> Option<u32> {
+    u32::try_from(e.get(k)?.as_u64()?).ok()
+}
+
+fn percent_of(e: &serde_json::Value) -> Option<u8> {
+    u8::try_from(e.get("pct")?.as_u64()?)
+        .ok()
+        .filter(|p| *p <= 100)
+}
+
+fn parse_books(v: &serde_json::Value) -> Vec<BookAnchor> {
+    parse_list(
+        v,
+        BOOK_ANCHORS_MAX,
+        |e| {
+            Some(BookAnchor {
+                id: e.get("id")?.as_str()?.to_string(),
+                rev: e.get("rev")?.as_str()?.to_string(),
+                section: num_u32(e, "s")?,
+                block: num_u32(e, "b")?,
+                char: num_u32(e, "c")?,
+                percent: percent_of(e)?,
+            })
+        },
+        |a| &a.id,
+    )
+}
+
+fn parse_notes(v: &serde_json::Value) -> Vec<NoteAnchor> {
+    parse_list(
+        v,
+        NOTE_ANCHORS_MAX,
+        |e| {
+            Some(NoteAnchor {
+                id: e.get("id")?.as_str()?.to_string(),
+                block: num_u32(e, "b")?,
+                char: num_u32(e, "c")?,
+                percent: percent_of(e)?,
+            })
+        },
+        |a| &a.id,
+    )
+}
+
+fn parse_reads(v: &serde_json::Value) -> Vec<BookRead> {
+    parse_list(
+        v,
+        BOOK_READS_MAX,
+        |e| {
+            Some(BookRead {
+                id: e.get("id")?.as_str()?.to_string(),
+                at: e.get("at")?.as_u64()?,
+            })
+        },
+        |a| &a.id,
+    )
 }
 
 /// The page memory of a raw `pages` value (an array, oldest first); anything else, and any
@@ -629,11 +760,66 @@ impl State {
             usb_mode: f.usb_mode.as_str().map(str::to_string),
             burn_style: small_index(&f.burn_style, ui::BurnStyle::ALL.len()),
             pages: parse_pages(&f.pages),
+            book_anchors: parse_books(&f.books),
+            note_anchors: parse_notes(&f.notes),
+            book_reads: parse_reads(&f.last_read),
         })
+    }
+
+    /// Record where a book was left: newest last, one entry per id, the newest
+    /// [`BOOK_ANCHORS_MAX`] kept.
+    pub fn remember_book(&mut self, a: BookAnchor) {
+        self.book_anchors.retain(|m| m.id != a.id);
+        self.book_anchors.push(a);
+        let n = self.book_anchors.len();
+        if n > BOOK_ANCHORS_MAX {
+            self.book_anchors.drain(..n - BOOK_ANCHORS_MAX);
+        }
+    }
+
+    /// The anchor of book `id`, only for the rev it was taken in.
+    pub fn book_anchor(&self, id: &str, rev: &str) -> Option<&BookAnchor> {
+        self.book_anchors
+            .iter()
+            .find(|a| a.id == id && a.rev == rev)
+    }
+
+    /// Record where a note was left (newest last, one per id, the newest [`NOTE_ANCHORS_MAX`]).
+    pub fn remember_note(&mut self, a: NoteAnchor) {
+        self.note_anchors.retain(|m| m.id != a.id);
+        self.note_anchors.push(a);
+        let n = self.note_anchors.len();
+        if n > NOTE_ANCHORS_MAX {
+            self.note_anchors.drain(..n - NOTE_ANCHORS_MAX);
+        }
+    }
+
+    pub fn note_anchor(&self, id: &str) -> Option<&NoteAnchor> {
+        self.note_anchors.iter().find(|a| a.id == id)
+    }
+
+    /// Record a datapad open of book `id` at `at` (epoch seconds).
+    pub fn remember_read(&mut self, id: &str, at: u64) {
+        self.book_reads.retain(|m| m.id != id);
+        self.book_reads.push(BookRead {
+            id: id.to_string(),
+            at,
+        });
+        let n = self.book_reads.len();
+        if n > BOOK_READS_MAX {
+            self.book_reads.drain(..n - BOOK_READS_MAX);
+        }
+    }
+
+    /// Remove and return the legacy page memo of `id` (its first open converts or drops it).
+    pub fn take_page_memo(&mut self, id: &str) -> Option<PageMemo> {
+        let i = self.pages.iter().position(|m| m.id == id)?;
+        Some(self.pages.remove(i))
     }
 
     /// Record where an item was left: the newest leave goes last, the same id replaces its older
     /// entry, and only the newest [`PAGE_MEMORY_MAX`] are kept.
+    #[cfg(test)]
     pub fn remember_page(&mut self, memo: PageMemo) {
         self.pages.retain(|m| m.id != memo.id);
         self.pages.push(memo);
@@ -643,6 +829,7 @@ impl State {
     }
 
     /// The remembered page of `id`, only when it was left under this orientation and preset.
+    #[cfg(test)]
     pub fn recall_page(&self, id: &str, orientation: Orientation, preset: u8) -> Option<usize> {
         self.pages
             .iter()
@@ -713,6 +900,35 @@ impl State {
                 })
                 .collect();
             extra += &format!(",\"pages\":{}", serde_json::Value::from(a));
+        }
+        if !self.book_anchors.is_empty() {
+            let a: Vec<serde_json::Value> = self
+                .book_anchors
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.id, "rev": m.rev, "s": m.section, "b": m.block, "c": m.char,
+                        "pct": m.percent,
+                    })
+                })
+                .collect();
+            extra += &format!(",\"books\":{}", serde_json::Value::from(a));
+        }
+        if !self.note_anchors.is_empty() {
+            let a: Vec<serde_json::Value> = self
+                .note_anchors
+                .iter()
+                .map(|m| serde_json::json!({"id": m.id, "b": m.block, "c": m.char, "pct": m.percent}))
+                .collect();
+            extra += &format!(",\"notes\":{}", serde_json::Value::from(a));
+        }
+        if !self.book_reads.is_empty() {
+            let a: Vec<serde_json::Value> = self
+                .book_reads
+                .iter()
+                .map(|m| serde_json::json!({"id": m.id, "at": m.at}))
+                .collect();
+            extra += &format!(",\"last_read\":{}", serde_json::Value::from(a));
         }
         format!(
             "{{\"orientation\":\"{o}\",\"light\":{},\"away_next\":{}{mode}{extra}}}\n",
@@ -1243,5 +1459,83 @@ mod tests {
             ) != (5, 3, 2)
         });
         assert!(windows_differ, "not a fixed 5/3/2 period-10 cycle");
+    }
+
+    #[test]
+    fn anchors_are_bounded_separately_and_round_trip() {
+        let mut st = State::default();
+        let book = |i: usize| BookAnchor {
+            id: format!("b{i}"),
+            rev: "r".into(),
+            section: i as u32,
+            block: 2,
+            char: 3,
+            percent: 50,
+        };
+        let note = |i: usize| NoteAnchor {
+            id: format!("n{i}"),
+            block: 1,
+            char: 0,
+            percent: 7,
+        };
+        st.remember_book(book(0));
+        // Note churn never evicts a book.
+        for i in 0..(NOTE_ANCHORS_MAX + 30) {
+            st.remember_note(note(i));
+        }
+        assert_eq!(st.note_anchors.len(), NOTE_ANCHORS_MAX);
+        assert_eq!(
+            st.note_anchors.last().unwrap().id,
+            format!("n{}", NOTE_ANCHORS_MAX + 29)
+        );
+        assert!(st.book_anchor("b0", "r").is_some());
+        assert_eq!(st.book_anchor("b0", "other"), None, "rev must match");
+        // The newest books are kept; one entry per id.
+        for i in 1..(BOOK_ANCHORS_MAX + 10) {
+            st.remember_book(book(i));
+        }
+        st.remember_book(book(5));
+        assert_eq!(st.book_anchors.len(), BOOK_ANCHORS_MAX);
+        assert_eq!(st.book_anchors.last().unwrap().id, "b5");
+        assert!(st.book_anchor("b0", "r").is_none(), "oldest book aged out");
+        for i in 0..(BOOK_READS_MAX + 5) {
+            st.remember_read(&format!("b{i}"), 100 + i as u64);
+        }
+        assert_eq!(st.book_reads.len(), BOOK_READS_MAX);
+        assert_eq!(State::parse(&st.to_json()), Some(st));
+    }
+
+    #[test]
+    fn malformed_anchor_entries_drop_only_themselves() {
+        let st = State::parse(
+            r#"{"orientation":"portrait","light":0,
+            "books":[{"id":"a","rev":"r","s":1,"b":2,"c":3,"pct":40},{"id":1,"rev":"r","s":1,"b":2,"c":3,"pct":4},
+                     {"id":"c","rev":"r","s":1,"b":2,"c":3,"pct":101},{"id":"d","rev":"r","s":1,"b":-2,"c":3,"pct":4},
+                     {"id":"e","rev":"r","s":0,"b":0,"c":0,"pct":0}],
+            "notes":[{"id":"n","b":1,"c":2,"pct":9},{"id":"bad"},"x"],
+            "last_read":[{"id":"a","at":5},{"id":"b","at":"no"}],
+            "pages":[{"id":"legacy","page":2,"o":"portrait","preset":1}]}"#,
+        )
+        .unwrap();
+        let ids: Vec<_> = st.book_anchors.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a", "e"]);
+        assert_eq!(st.note_anchors.len(), 1);
+        assert_eq!(st.book_reads.len(), 1);
+        assert_eq!(st.pages.len(), 1, "legacy memos load beside anchors");
+        // Not a list at all: dropped without failing the file.
+        let st =
+            State::parse(r#"{"orientation":"portrait","light":0,"books":5,"notes":{}}"#).unwrap();
+        assert!(st.book_anchors.is_empty() && st.note_anchors.is_empty());
+        // Legacy memos are written back unchanged beside the anchors.
+        let st = State {
+            pages: vec![PageMemo {
+                id: "i".into(),
+                page: 4,
+                orientation: Orientation::Landscape,
+                preset: 2,
+            }],
+            ..State::default()
+        };
+        assert_eq!(State::parse(&st.to_json()), Some(st));
     }
 }

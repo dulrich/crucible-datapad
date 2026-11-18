@@ -44,7 +44,6 @@ pub enum Job {
     Fetch(String),
     /// A user open of an exporter book (staging + swap of its current rev); jumps the queue like
     /// `Fetch`.
-    #[allow(dead_code)] // WP-5 enqueues it
     BookOpen(String),
     /// Fetch the images of `section` and the next one of the book's complete rev `rev`
     /// (prefetch class: FIFO, dropped with the prefetch).

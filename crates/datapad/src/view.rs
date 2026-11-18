@@ -32,8 +32,29 @@ pub enum View {
         origin: Origin,
         queue: QueueId,
     },
-    /// Settings, opened from the dashboard or an item; Back returns to `from` exactly.
+    /// Settings, opened from the dashboard, an item or a book; Back returns to `from` exactly.
     Settings {
+        from: Box<View>,
+    },
+    /// An open book at `section`, `page` of that section's layout; `origin` is where it was
+    /// opened from (the Bookshelf index page, or the dashboard tab). `rev` is the revision read.
+    Book {
+        id: String,
+        rev: String,
+        section: u32,
+        page: usize,
+        origin: Origin,
+    },
+    /// The book's table of contents (a paged list); Back returns to `from` (the book view).
+    Toc {
+        page: usize,
+        from: Box<View>,
+    },
+    /// A footnote body (`id` in `Book.notes`); Back returns to `from` exactly (a book view, or
+    /// the note a note-reference inside a footnote was followed from).
+    Note {
+        id: String,
+        page: usize,
         from: Box<View>,
     },
 }
@@ -42,8 +63,23 @@ impl View {
     /// The current page of a paged view.
     pub fn page(&self) -> usize {
         match self {
-            View::Index { page, .. } | View::Item { page, .. } => *page,
+            View::Index { page, .. }
+            | View::Item { page, .. }
+            | View::Book { page, .. }
+            | View::Toc { page, .. }
+            | View::Note { page, .. } => *page,
             View::Dashboard | View::Settings { .. } => 0,
+        }
+    }
+
+    /// The reading view underneath Settings, contents and footnote sub-views (the view itself
+    /// otherwise): where the reading position lives.
+    pub fn base(&self) -> &View {
+        match self {
+            View::Settings { from } | View::Toc { from, .. } | View::Note { from, .. } => {
+                from.base()
+            }
+            v => v,
         }
     }
 
@@ -62,15 +98,55 @@ impl View {
                 origin,
                 queue,
             },
+            View::Book {
+                id,
+                rev,
+                section,
+                origin,
+                ..
+            } => View::Book {
+                id,
+                rev,
+                section,
+                page,
+                origin,
+            },
+            View::Toc { from, .. } => View::Toc { page, from },
+            View::Note { id, from, .. } => View::Note { id, page, from },
             v => v,
         }
     }
 
-    /// The same view at page 0 (pagination changes with orientation); Settings resets the view
-    /// it returns to.
+    /// A book view moved to `section`, `page` (any other view unchanged).
+    pub fn with_section(self, section: u32, page: usize) -> View {
+        match self {
+            View::Book {
+                id, rev, origin, ..
+            } => View::Book {
+                id,
+                rev,
+                section,
+                page,
+                origin,
+            },
+            v => v,
+        }
+    }
+
+    /// The same view at page 0 (pagination changes with orientation); sub-views reset the view
+    /// they return to.
     pub fn first_page(self) -> View {
         match self {
             View::Settings { from } => View::Settings {
+                from: Box::new(from.first_page()),
+            },
+            View::Toc { from, .. } => View::Toc {
+                page: 0,
+                from: Box::new(from.first_page()),
+            },
+            View::Note { id, from, .. } => View::Note {
+                id,
+                page: 0,
                 from: Box::new(from.first_page()),
             },
             v => v.with_page(0),
@@ -80,7 +156,11 @@ impl View {
     /// An index or item view's page clamped to the rendered page count (other views unchanged).
     pub fn clamp_page(self, pages: usize) -> View {
         match self {
-            View::Index { .. } | View::Item { .. } => {
+            View::Index { .. }
+            | View::Item { .. }
+            | View::Book { .. }
+            | View::Toc { .. }
+            | View::Note { .. } => {
                 let page = self.page().min(pages.max(1) - 1);
                 self.with_page(page)
             }
@@ -91,10 +171,10 @@ impl View {
     /// The page a turn target moves to, if the turn is possible (`None` = clamped or not a turn).
     pub fn turned_page(&self, target: &Target, pages: usize) -> Option<usize> {
         let last = pages.max(1) - 1;
-        let page = match self {
-            View::Index { page, .. } | View::Item { page, .. } => *page,
-            View::Dashboard | View::Settings { .. } => return None,
-        };
+        if !self.paged() {
+            return None;
+        }
+        let page = self.page();
         match target {
             Target::PrevPage if page > 0 => Some(page - 1),
             Target::NextPage if page < last => Some(page + 1),
@@ -107,10 +187,22 @@ impl View {
     pub fn navigate(&self, target: &Target, pages: usize) -> Option<View> {
         match (self, target) {
             (View::Dashboard, Target::Queue(q)) => Some(View::Index { queue: *q, page: 0 }),
-            (View::Dashboard | View::Item { .. }, Target::Settings) => Some(View::Settings {
-                from: Box::new(self.clone()),
+            (View::Dashboard | View::Item { .. } | View::Book { .. }, Target::Settings) => {
+                Some(View::Settings {
+                    from: Box::new(self.clone()),
+                })
+            }
+            (
+                View::Settings { from } | View::Toc { from, .. } | View::Note { from, .. },
+                Target::Back,
+            ) => Some((**from).clone()),
+            (View::Book { origin, .. }, Target::Back) => Some(match origin {
+                Origin::Dashboard => View::Dashboard,
+                Origin::Index(page) => View::Index {
+                    queue: QueueId::Bookshelf,
+                    page: *page,
+                },
             }),
-            (View::Settings { from }, Target::Back) => Some((**from).clone()),
             (View::Index { .. }, Target::Back) => Some(View::Dashboard),
             (View::Item { origin, queue, .. }, Target::Back) => Some(match origin {
                 Origin::Dashboard => View::Dashboard,
@@ -119,7 +211,14 @@ impl View {
                     page: *page,
                 },
             }),
-            (View::Index { .. } | View::Item { .. }, Target::PrevPage | Target::NextPage) => self
+            (
+                View::Index { .. }
+                | View::Item { .. }
+                | View::Book { .. }
+                | View::Toc { .. }
+                | View::Note { .. },
+                Target::PrevPage | Target::NextPage,
+            ) => self
                 .turned_page(target, pages)
                 .map(|p| self.clone().with_page(p)),
             _ => None,
@@ -127,7 +226,50 @@ impl View {
     }
 
     fn paged(&self) -> bool {
-        matches!(self, View::Index { .. } | View::Item { .. })
+        matches!(
+            self,
+            View::Index { .. }
+                | View::Item { .. }
+                | View::Book { .. }
+                | View::Toc { .. }
+                | View::Note { .. }
+        )
+    }
+}
+
+/// Where a (coalesced) page-turn batch lands in a book: this section's page, or a page of the
+/// adjacent section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookTurn {
+    /// Stay in the section at this page.
+    Page(usize),
+    /// The next section, at this page (the caller clamps it to that section's last page).
+    Next(usize),
+    /// The previous section, this many pages before its end (0 = its last page; the caller
+    /// clamps it to that section's first page).
+    Prev(usize),
+}
+
+/// The destination of a net `delta` pages from `page` of a section of `pages` pages, with
+/// `has_prev`/`has_next` neighbours. A batch crosses at most one section boundary: the overshoot
+/// past the edge counts into the adjacent section (forward: 1 over = its page 0; backward: 1 under
+/// = its last page), and anything beyond that section is clamped by the caller. With no
+/// neighbour the page clamps at the book's edge. `delta == 0` stays.
+pub fn book_turn(
+    page: usize,
+    delta: i32,
+    pages: usize,
+    has_prev: bool,
+    has_next: bool,
+) -> BookTurn {
+    let last = pages.max(1) as i64 - 1;
+    let to = page as i64 + i64::from(delta);
+    if to > last && has_next {
+        BookTurn::Next((to - last - 1) as usize)
+    } else if to < 0 && has_prev {
+        BookTurn::Prev((-to - 1) as usize)
+    } else {
+        BookTurn::Page(to.clamp(0, last) as usize)
     }
 }
 
@@ -438,5 +580,64 @@ pub(crate) mod tests {
             drain_step(&i, None, None, Some(Gesture::Tap(1, 1)), t0, hold),
             coalesce::Step::Barrier(Gesture::Tap(1, 1))
         );
+    }
+
+    #[test]
+    fn book_turn_crosses_at_most_one_section() {
+        use BookTurn::*;
+        // Inside the section.
+        assert_eq!(book_turn(2, 1, 5, true, true), Page(3));
+        assert_eq!(book_turn(2, -2, 5, true, true), Page(0));
+        // One past the last page: page 0 of the next; one before the first: the previous's end.
+        assert_eq!(book_turn(4, 1, 5, true, true), Next(0));
+        assert_eq!(book_turn(0, -1, 5, true, true), Prev(0));
+        // A batch counts its overshoot into the neighbour (the caller clamps it there).
+        assert_eq!(book_turn(3, 4, 5, true, true), Next(2));
+        assert_eq!(book_turn(1, -4, 5, true, true), Prev(2));
+        // The book's edges clamp.
+        assert_eq!(book_turn(4, 3, 5, true, false), Page(4));
+        assert_eq!(book_turn(0, -3, 5, false, true), Page(0));
+        assert_eq!(book_turn(0, 0, 5, true, true), Page(0));
+    }
+
+    #[test]
+    fn book_views_back_and_pages() {
+        let book = View::Book {
+            id: "b".into(),
+            rev: "r".into(),
+            section: 2,
+            page: 3,
+            origin: Origin::Index(1),
+        };
+        assert_eq!(
+            book.navigate(&Target::Back, 9),
+            Some(View::Index {
+                queue: QueueId::Bookshelf,
+                page: 1
+            })
+        );
+        let toc = View::Toc {
+            page: 0,
+            from: Box::new(book.clone()),
+        };
+        assert_eq!(toc.navigate(&Target::Back, 2), Some(book.clone()));
+        let note = View::Note {
+            id: "n".into(),
+            page: 1,
+            from: Box::new(toc.clone()),
+        };
+        assert_eq!(note.navigate(&Target::Back, 2), Some(toc.clone()));
+        assert_eq!(note.base(), &book);
+        assert_eq!(book.navigate(&Target::NextPage, 9).unwrap().page(), 4);
+        // Settings opens from a book and Back returns to it exactly.
+        let s = book.navigate(&Target::Settings, 4).unwrap();
+        assert_eq!(s.navigate(&Target::Back, 4), Some(book.clone()));
+        // Rotation resets the page of the book and of its sub-views.
+        assert_eq!(book.clone().first_page().page(), 0);
+        assert_eq!(
+            toc.first_page().navigate(&Target::Back, 1).unwrap().page(),
+            0
+        );
+        assert_eq!(book.with_section(5, 2).page(), 2);
     }
 }

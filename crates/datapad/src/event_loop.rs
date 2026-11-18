@@ -128,6 +128,12 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
             NetCmd::Fetch(id) => {
                 net.enqueue(Job::Fetch(id));
             }
+            NetCmd::BookOpen(id) => {
+                net.enqueue(Job::BookOpen(id));
+            }
+            NetCmd::BookImages { id, rev, section } => {
+                net.enqueue(Job::BookImages { id, rev, section });
+            }
             NetCmd::Prefetch(ids) => prefetch(net, ids),
             NetCmd::OutboxChanged => net.outbox_changed(),
             NetCmd::DropPrefetch => net.drop_prefetch(),

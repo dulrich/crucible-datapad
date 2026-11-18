@@ -66,7 +66,6 @@ fn plock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Pin (or unpin) the book revision in use.
-#[allow(dead_code)] // WP-5 consumes
 pub fn set_in_use(p: Option<(String, String)>) {
     *plock(&IN_USE) = p;
 }
@@ -196,7 +195,6 @@ impl BookStore {
     }
 
     /// The cached index is known stale (a 404 on a pinned rev); the next refresh re-reads it.
-    #[allow(dead_code)] // WP-5 consumes
     pub fn index_stale(&self) -> bool {
         self.root.join("index.stale").exists()
     }
@@ -224,7 +222,6 @@ impl BookStore {
 
     /// The on-disk images of section `n`, keyed by `src` (raw PGM; same shape as
     /// `store::load_images`).
-    #[allow(dead_code)] // WP-5 consumes
     pub fn load_section_images(&self, id: &str, rev: &str, n: u32) -> HashMap<String, Vec<u8>> {
         let Some(sec) = self.load_section(id, rev, n) else {
             return HashMap::new();
@@ -611,7 +608,6 @@ fn dir_bytes(p: &Path) -> u64 {
 
 /// One Bookshelf row (WP-5 maps it into ui rows).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // WP-5 consumes
 pub struct ShelfRow {
     pub title: String,
     pub author: Option<String>,
@@ -624,7 +620,6 @@ pub struct ShelfRow {
 }
 
 /// File stem: basename without its last extension (a leading dot is not an extension).
-#[allow(dead_code)] // WP-5 consumes (via join)
 fn stem(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     match name.rfind('.') {
@@ -637,7 +632,6 @@ fn stem(path: &str) -> &str {
 /// book id (the first row per book claims it); unmatched rows keep `book: None`; index entries
 /// with no row are listed with `path: None`. Order: datapad last-read desc (books with an entry
 /// first, `last_read` is book id -> epoch secs), then `p_lastAccess` desc, then title.
-#[allow(dead_code)] // WP-5 consumes
 pub fn join(
     cc: &[ui::BookEntry],
     index: &BookIndex,
