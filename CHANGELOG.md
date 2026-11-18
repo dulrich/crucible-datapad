@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.8.2 — 2026-11-18
+
 - datapad-feed: the away quotes also come from `<vault>/quotes/<collection>/<yyyy-mm-dd>.md` (the 3-2-1 archive; no `daily/day` needed), merged newest-first with the daily notes and deduplicated ignoring markup, zero-width characters and quote glyphs. A rotating window of `--quote-window N` quotes (default 120; `0` = all) is served and advances each local day. Quotes over 4096 bytes (or a name/source over 512) are dropped.
 
 ## 0.8.1 — 2026-11-18
