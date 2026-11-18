@@ -1,0 +1,235 @@
+//! Feed accessors, queue order and item navigation, and the dashboard, index and Settings inputs.
+
+use crate::clock;
+use crate::config::{AwayMode, UsbMode};
+use crate::net;
+use crate::session::Session;
+use crate::store::{classify, K_ASTRO, K_DAILY, K_RATE, K_READING, K_WEATHER};
+use crate::view::View;
+use screen::Orientation;
+use std::collections::HashSet;
+use ui::{
+    Astro, BarNav, CardId, Daily, DashboardInput, DeviceStatus, Feed, Forecast, Frame, IndexMarks,
+    QueueId, RateLimits, ReadingIndex, SettingsInput, Target, REFRESH_CHOICES_MIN,
+};
+
+impl Session {
+    /// The feed refresh interval in force (Settings override, else `config.json`).
+    pub fn refresh_secs(&self) -> u64 {
+        self.prefs.refresh_secs(&self.cfg)
+    }
+
+    /// Cached feeds older than this are Stale: twice the effective refresh interval, so a
+    /// Settings change moves it too.
+    pub fn stale_after(&self) -> u64 {
+        self.refresh_secs() * 2
+    }
+
+    /// Suspend while away, as in force from the next away entry.
+    pub fn suspend_enabled(&self) -> bool {
+        self.prefs.suspend_enabled(&self.cfg)
+    }
+
+    pub fn reading_feed(&self, now: u64) -> Feed<ReadingIndex> {
+        if self.cfg.reading_base().is_none() {
+            return Feed::Missing(Some("not configured".into()));
+        }
+        classify(self.cache.read_at(K_READING, now), self.stale_after())
+    }
+
+    fn weather_feed(&self, now: u64) -> Feed<Forecast> {
+        classify(self.cache.read_at(K_WEATHER, now), self.stale_after())
+    }
+
+    fn astro_feed(&self, now: u64) -> Feed<Astro> {
+        classify(self.cache.read_at(K_ASTRO, now), self.stale_after())
+    }
+
+    fn rate_feed(&self, now: u64) -> Feed<RateLimits> {
+        classify(self.cache.read_at(K_RATE, now), self.stale_after())
+    }
+
+    fn daily_feed(&self, now: u64) -> Feed<Daily> {
+        classify(
+            self.cache.read_at::<Daily>(K_DAILY, now),
+            self.stale_after(),
+        )
+    }
+
+    /// The ids the queue's index lists, in index order: the queue's entries minus the locally
+    /// read ones (what `reading_index` shows), plus `keep` (the open item, so marking it read
+    /// does not lose its neighbours).
+    pub(super) fn queue_order(&self, queue: QueueId, keep: Option<&str>, now: u64) -> Vec<String> {
+        let read = self.read_set();
+        match self.reading_feed(now).value() {
+            Some(idx) if queue != QueueId::Bookshelf => ui::queue_entries(idx, queue)
+                .into_iter()
+                .filter(|e| !read.contains(&e.id) || keep == Some(e.id.as_str()))
+                .map(|e| e.id.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The reader bar state of the open item: neighbours in its queue's filtered order. An item
+    /// that is not in the queue at all (the index refreshed it away) has neither neighbour and
+    /// no position.
+    pub(super) fn item_nav(
+        &self,
+        queue: QueueId,
+        id: &str,
+        now: u64,
+        progress: Option<u8>,
+    ) -> BarNav {
+        let order = self.queue_order(queue, Some(id), now);
+        match order.iter().position(|x| x == id) {
+            Some(i) => BarNav {
+                prev: i > 0,
+                next: i + 1 < order.len(),
+                position: Some((i + 1, order.len())),
+                progress,
+            },
+            None => BarNav {
+                progress,
+                ..BarNav::default()
+            },
+        }
+    }
+
+    /// The neighbour of the open item (`step` -1 / +1) in its queue's order.
+    pub(super) fn neighbour(&self, step: i32, now: u64) -> Option<String> {
+        let View::Item { item, queue, .. } = &self.view else {
+            return None;
+        };
+        let order = self.queue_order(*queue, Some(&item.id), now);
+        let i = order.iter().position(|x| *x == item.id)?;
+        let j = if step < 0 { i.checked_sub(1)? } else { i + 1 };
+        order.get(j).cloned()
+    }
+
+    /// The frame of one index page (a queue's reading rows, or the empty Bookshelf).
+    pub(super) fn index_frame(&self, queue: QueueId, page: usize, now: u64) -> Frame {
+        if queue == QueueId::Bookshelf {
+            return ui::bookshelf_index(
+                &self.fonts,
+                &self.books,
+                page,
+                self.orientation,
+                self.books_note.as_deref(),
+            );
+        }
+        ui::reading_index(
+            &self.fonts,
+            &self.reading_feed(now),
+            Some(queue),
+            page,
+            self.orientation,
+            &IndexMarks {
+                read: self.read_set(),
+                pending: self.pending.clone(),
+                progress: self.note_progress(),
+            },
+        )
+    }
+
+    /// The index page that lists `id` (Back from an item that next/prev moved); `fallback` when
+    /// the id is not listed (marked read meanwhile).
+    pub(super) fn index_page_of(
+        &self,
+        queue: QueueId,
+        id: &str,
+        fallback: usize,
+        now: u64,
+    ) -> usize {
+        let pages = self.index_frame(queue, 0, now).pages;
+        for p in 0..pages {
+            let f = self.index_frame(queue, p, now);
+            if f.targets
+                .iter()
+                .any(|(_, t)| matches!(t, Target::ReadingRow(r) if r == id))
+            {
+                return p;
+            }
+        }
+        fallback.min(pages.max(1) - 1)
+    }
+
+    pub(super) fn settings_input(&self) -> SettingsInput {
+        let mins = self.refresh_secs() / 60;
+        let refresh = (0..REFRESH_CHOICES_MIN.len())
+            .min_by_key(|&i| u64::from(REFRESH_CHOICES_MIN[i]).abs_diff(mins))
+            .unwrap_or(0);
+        // The USB mode shown is the one for the next launch (override, else the launch value).
+        let usb = self.prefs.usb_mode(&self.cfg);
+        SettingsInput {
+            away_mode: self.effective_mode().index(),
+            light: self.light.selected(),
+            orientation: u8::from(self.orientation == Orientation::Landscape),
+            reader_size: self.prefs.reader_preset(),
+            density: self.prefs.density_preset(),
+            refresh: refresh as u8,
+            suspend: self.suspend_enabled(),
+            usb_mode: u8::from(usb == UsbMode::Handback),
+            burn_style: self.prefs.burn_style().index(),
+        }
+    }
+
+    pub(super) fn dashboard_input(&self, now: u64) -> DashboardInput {
+        let l = clock::local(now);
+        DashboardInput {
+            clock: clock::hhmm(&l),
+            date: clock::long_date(&l),
+            device: DeviceStatus {
+                battery_pct: self.battery,
+                wifi: self.wifi_note.clone(),
+                last_refresh: self.last_refresh.clone(),
+            },
+            weather: self.weather_feed(now),
+            rate_limits: self.rate_feed(now),
+            astro: self.astro_feed(now),
+            daily: self.daily_feed(now),
+            reading: self.reading_feed(now),
+            bookshelf: self.books.clone(),
+            progress: self.note_progress(),
+            queue_tab: self.queue_tab,
+            density: self.prefs.density_preset(),
+            light: self.light.selected(),
+            busy: self.busy,
+            usb: crate::usb::link().control(self.cfg.usb),
+            utc_offset: clock::utc_offset(now),
+            burn_style: self.prefs.burn_style(),
+        }
+    }
+
+    /// The away mode in force: the dashboard pick, else `config.json`'s default.
+    pub fn effective_mode(&self) -> AwayMode {
+        self.away_mode.unwrap_or(self.cfg.away.mode)
+    }
+
+    pub fn read_set(&self) -> HashSet<String> {
+        net::lock(&self.outbox).read_set()
+    }
+
+    /// Only the feeds of `card` are read (a non-fresh one asks for a refresh).
+    pub(super) fn card_needs_refresh(&self, card: &CardId, now: u64) -> bool {
+        match card {
+            CardId::Weather => self.weather_feed(now).note().is_some(),
+            CardId::TokenBurn => {
+                self.rate_feed(now).note().is_some() || self.daily_feed(now).note().is_some()
+            }
+            CardId::Clock => false,
+        }
+    }
+
+    /// Item ids of the reading rows on the frame (the visible index page).
+    pub fn visible_rows(&self) -> Vec<String> {
+        self.frame
+            .iter()
+            .flat_map(|f| f.targets.iter())
+            .filter_map(|(_, t)| match t {
+                Target::ReadingRow(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}

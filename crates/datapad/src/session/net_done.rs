@@ -1,0 +1,174 @@
+//! Network worker results: feed refresh completion and book/image jobs.
+
+use crate::clock;
+use crate::logf;
+use crate::net;
+use crate::net::NetDone;
+use crate::sched::Wave;
+use crate::session::{Draw, NetCmd, Req, Session, STUCK_HINT, WEDGE_RUN};
+use crate::store::{evict_images, K_READING};
+use crate::view::View;
+use feeds::cache::now_secs;
+use std::collections::HashSet;
+use ui::{QueueId, ReadingIndex};
+
+impl Session {
+    /// A finished Refresh (worker result): clear busy, note Wi-Fi, set `last_refresh`, evict images
+    /// the cached index no longer lists (on every outcome, success or failure), and on success
+    /// prune confirmed marks it no longer lists. Returns the index ids in order.
+    fn refresh_done(&mut self, r: &Result<(), String>) -> Vec<String> {
+        self.busy = false;
+        match r {
+            Ok(()) => {
+                self.wifi_wedged = 0;
+                self.wifi_note = "off".into();
+            }
+            Err(e) => {
+                logf!("refresh: wi-fi: {e}");
+                // Other errors (OTA, cancel, unexpected prior) neither count nor reset.
+                if net::is_wedge(e) {
+                    self.wifi_wedged += 1;
+                }
+                self.wifi_note = if self.wifi_wedged >= WEDGE_RUN {
+                    STUCK_HINT.into()
+                } else {
+                    "refused".into()
+                };
+            }
+        }
+        let mut ids = Vec::new();
+        if let Ok(Some(c)) = self.cache.read::<ReadingIndex>(K_READING) {
+            ids = c.value.items.into_iter().map(|e| e.id).collect();
+            evict_images(self.cache.dir(), &ids);
+            if r.is_ok() {
+                let listed: HashSet<String> = ids.iter().cloned().collect();
+                net::lock(&self.outbox).prune_confirmed(&listed);
+            }
+        }
+        self.last_refresh = Some(clock::hhmm(&clock::local(now_secs())));
+        ids
+    }
+
+    /// A network worker result.
+    pub fn on_net(&mut self, done: NetDone) -> Req {
+        let mut req = Req::default();
+        let away = self.light.away();
+        let whole = Draw::Whole {
+            wave: Wave::Nav,
+            turned: false,
+            prefetch_index: false,
+        };
+        match done {
+            NetDone::Refreshed(r) => {
+                let ids = self.refresh_done(&r);
+                req.net.push(NetCmd::Prefetch(net::prefetch_ids(
+                    ids,
+                    &self.read_set(),
+                    self.cfg.prefetch_top,
+                    away,
+                )));
+                if !away && matches!(self.view, View::Dashboard | View::Index { .. }) {
+                    req.draws.push(whole);
+                }
+            }
+            NetDone::Fetched { id, ok } => {
+                if self.pending.as_deref() == Some(id.as_str()) {
+                    self.pending = None;
+                    let item = if ok { self.open_cached(&id) } else { None };
+                    if item.is_none() {
+                        logf!("item {id}: fetch failed; open abandoned");
+                    }
+                    // A row tapped on the dashboard opens too (the view is still the dashboard).
+                    if let (
+                        Some((item, images)),
+                        View::Dashboard | View::Index { .. } | View::Item { .. },
+                    ) = (item, &self.view)
+                    {
+                        self.open_item(item, images);
+                    }
+                    if !away {
+                        req.draws.push(whole);
+                    }
+                } else if !ok {
+                    logf!("item {id}: fetch failed");
+                }
+            }
+            NetDone::BookOpened { id, ok } => {
+                logf!("book {id}: open job done ok={ok}");
+                if self.pending_book.as_deref() == Some(id.as_str()) {
+                    self.pending_book = None;
+                    let loaded = if ok { self.store.load_book(&id) } else { None };
+                    match loaded {
+                        Some((book, rev))
+                            if matches!(self.view, View::Dashboard | View::Index { .. }) =>
+                        {
+                            if self.start_book(book, rev) {
+                                self.book_hints(&mut req);
+                                if !away {
+                                    req.draws.push(whole);
+                                }
+                            }
+                        }
+                        Some(_) => {}
+                        None => logf!("book {id}: open failed; staying on the Bookshelf"),
+                    }
+                } else if !away && self.refresh_images() {
+                    req.draws.push(whole);
+                }
+            }
+            NetDone::BookIndex => {
+                self.rejoin();
+                let shelf = matches!(
+                    self.view,
+                    View::Dashboard
+                        | View::Index {
+                            queue: QueueId::Bookshelf,
+                            ..
+                        }
+                );
+                if !away && shelf {
+                    req.draws.push(whole);
+                }
+            }
+        }
+        req
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::net::NetDone;
+    use crate::session::testkit::*;
+    use crate::session::STUCK_HINT;
+
+    #[test]
+    fn stuck_hint_after_three_wedge_failures_cleared_by_success() {
+        let mut t = session("stuck");
+        let s = &mut t.s;
+        for n in 1..=2 {
+            wedge(s, "lipc: cmState");
+            assert_eq!((s.wifi_note.as_str(), s.wifi_wedged), ("refused", n));
+        }
+        // OTA / cancel / unexpected prior neither count nor reset.
+        wedge(s, "cancelled");
+        wedge(s, "unexpected wirelessEnable value \"x\"");
+        assert_eq!((s.wifi_note.as_str(), s.wifi_wedged), ("refused", 2));
+        wedge(s, "timed out waiting for CONNECTED");
+        assert_eq!(s.wifi_note, STUCK_HINT);
+        wedge(s, "cancelled");
+        assert_eq!((s.wifi_note.as_str(), s.wifi_wedged), (STUCK_HINT, 3));
+        s.on_net(NetDone::Refreshed(Ok(())));
+        assert_eq!((s.wifi_note.as_str(), s.wifi_wedged), ("off", 0));
+        wedge(s, "lipc: cmState");
+        assert_eq!(s.wifi_note, "refused", "the run starts over");
+    }
+
+    #[test]
+    fn stuck_hint_fits_the_status_line() {
+        let t = session("fit");
+        let line = format!("Battery 100% \u{b7} Wi-Fi {STUCK_HINT} \u{b7} refreshed 12:34");
+        let w = t.s.fonts.measure(ui::Weight::Regular, &line, 24.0);
+        // The status line is ellipsized at 850 px in both orientations (ui `dashboard`).
+        assert!(w <= 850, "{line:?} is {w} px");
+    }
+}

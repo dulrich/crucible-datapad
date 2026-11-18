@@ -1,0 +1,426 @@
+//! Tap dispatch: the view-specific tap handlers and Settings changes.
+
+use crate::coalesce;
+use crate::config::{AwayMode, UsbMode};
+use crate::event_loop::After;
+use crate::logf;
+use crate::net;
+use crate::sched::Wave;
+use crate::session::{Draw, NetCmd, Req, Resume, Session};
+use crate::view::{is_stale, Origin, View};
+use screen::Orientation;
+use std::time::Instant;
+use ui::{QueueId, Setting, Target, REFRESH_CHOICES_MIN};
+
+/// What a tap redraws: the wave, and whether it turned a page (`None` = no redraw).
+type Redraw = Option<(Wave, bool)>;
+
+impl Session {
+    /// A tap or swipe resolved to `target` (touched down at `t_down`). A page turn calls
+    /// `drain(self, first)` to fold the already-queued turns: it returns `(net delta, turns)`.
+    /// The targets every view treats alike go first ([`Session::tap_any`]); the rest dispatch on
+    /// the view, then the target.
+    pub fn on_tap(
+        &mut self,
+        target: Option<&Target>,
+        t_down: Instant,
+        now: u64,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Req {
+        let mut req = Req::default();
+        // Any tap abandons a pending uncached open (a row tap below may set a new one).
+        let abandoned = self.pending.take();
+        self.pending_book = None;
+        let mut draw = match target {
+            Some(t) => match self.tap_any(t, now, &mut req) {
+                Some(d) => d,
+                None => match &self.view {
+                    View::Dashboard => self.tap_dashboard(t, t_down, now, &mut req, drain),
+                    View::Item { .. } => self.tap_item(t, t_down, now, &mut req, drain),
+                    View::Book { .. } => self.tap_book(t, t_down, drain),
+                    View::Toc { .. } => self.tap_toc(t, t_down, now, &mut req, drain),
+                    View::Note { .. } => self.tap_note(t, t_down, now, &mut req, drain),
+                    View::Index { .. } | View::Settings { .. } => {
+                        self.tap_paged(t, t_down, now, &mut req, drain)
+                    }
+                },
+            },
+            None => None,
+        };
+        if draw.is_none() && abandoned.is_some() && self.pending.is_none() {
+            draw = Some((Wave::Nav, false)); // clear the abandoned row's busy state
+        }
+        if matches!(self.view, View::Book { .. }) {
+            self.book_hints(&mut req);
+        }
+        if let Some((wave, turned)) = draw {
+            req.draws.push(Draw::Whole {
+                wave,
+                turned,
+                prefetch_index: true,
+            });
+        }
+        req
+    }
+
+    /// The targets that mean the same in whatever view they are tapped (controls, rows, the exit
+    /// intents): `None` = a per-view target. A control whose value is refused draws nothing.
+    fn tap_any(&mut self, t: &Target, now: u64, req: &mut Req) -> Option<Redraw> {
+        let nav = |w: Option<Wave>| w.map(|w| (w, false));
+        Some(match t {
+            Target::Card(c) if !self.card_needs_refresh(c, now) => None,
+            Target::Card(_) | Target::Refresh => {
+                self.start_refresh(req);
+                self.sched.refreshed(now);
+                None
+            }
+            Target::Light(i) if *i <= 2 => {
+                self.light.select(self.ops.as_mut(), *i);
+                self.persist();
+                Some((Wave::Nav, false))
+            }
+            Target::AwayMode(i) if AwayMode::from_index(*i).is_some() => {
+                self.away_mode = AwayMode::from_index(*i);
+                logf!(
+                    "away mode: {:?} (segment {})",
+                    self.effective_mode(),
+                    self.effective_mode().index()
+                );
+                self.persist();
+                Some((Wave::Nav, false))
+            }
+            Target::Light(_) | Target::AwayMode(_) => None,
+            Target::Rotate => Some((self.rotate(), false)),
+            Target::Set(s) => nav(self.apply(*s)),
+            Target::ReadingRow(id) => nav(self.open_row(id, req)),
+            Target::OpenBook(id) => nav(self.open_book(id, req)),
+            Target::Book(path) => {
+                // The event loop ends the session; `run` opens the book after the restore.
+                logf!("bookshelf: open requested {path}");
+                self.after = After::OpenBook(path.clone());
+                None
+            }
+            Target::Usb => {
+                if crate::usb::button_acts(self.cfg.usb, crate::usb::link()) {
+                    self.after = After::UsbRelaunch;
+                } else {
+                    logf!(
+                        "usb button: ignored (mode {:?}, link {:?})",
+                        self.cfg.usb,
+                        crate::usb::link()
+                    );
+                }
+                None
+            }
+            _ => return None,
+        })
+    }
+
+    /// A Settings control: validate its index (one no control produces changes nothing and draws
+    /// nothing), set, persist, and the wave to redraw with. Orientation rotates.
+    fn apply(&mut self, s: Setting) -> Option<Wave> {
+        match s {
+            Setting::Orientation(i) => {
+                // The orientation in force is no change.
+                let to = i <= 1 && (i == 1) != (self.orientation == Orientation::Landscape);
+                return to.then(|| self.rotate());
+            }
+            Setting::ReaderSize(i) if usize::from(i) < ui::READER_SIZES.len() => {
+                self.hold();
+                self.prefs.reader_size = Some(i);
+                self.drop_layouts();
+            }
+            Setting::Density(i) if usize::from(i) < ui::DENSITIES.len() => {
+                self.prefs.density = Some(i);
+            }
+            Setting::Refresh(i) if usize::from(i) < REFRESH_CHOICES_MIN.len() => {
+                self.prefs.refresh_min = Some(REFRESH_CHOICES_MIN[usize::from(i)]);
+                self.sched.set_refresh_secs(self.refresh_secs());
+            }
+            Setting::Suspend(on) => self.prefs.suspend = Some(on),
+            Setting::BurnStyle(i) if ui::BurnStyle::from_index(i).is_some() => {
+                self.prefs.burn_style = Some(i);
+            }
+            // Persisted only: the running session keeps the mode it launched with.
+            Setting::UsbMode(i) if i <= 1 => {
+                self.prefs.usb_mode = Some(if i == 1 {
+                    UsbMode::Handback
+                } else {
+                    UsbMode::Button
+                });
+            }
+            _ => return None,
+        }
+        self.persist();
+        Some(Wave::Nav)
+    }
+
+    /// The dashboard: a queue tab selects it, the selected one opens its list.
+    fn tap_dashboard(
+        &mut self,
+        t: &Target,
+        t_down: Instant,
+        now: u64,
+        req: &mut Req,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Redraw {
+        let Target::Queue(q) = t else {
+            return self.tap_paged(t, t_down, now, req, drain);
+        };
+        if *q == self.queue_tab {
+            // The selected tab (or its "open list" affordance) opens the list.
+            if *q == QueueId::Bookshelf {
+                self.load_books();
+            }
+            self.view = View::Index { queue: *q, page: 0 };
+            self.policy.view_changed();
+        } else {
+            self.queue_tab = *q;
+        }
+        Some((Wave::Nav, false))
+    }
+
+    /// An open item: its read mark and Back (to the page of the queue's index that holds it).
+    fn tap_item(
+        &mut self,
+        t: &Target,
+        t_down: Instant,
+        now: u64,
+        req: &mut Req,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Redraw {
+        let View::Item {
+            item,
+            origin,
+            queue,
+            ..
+        } = &self.view
+        else {
+            return None;
+        };
+        match t {
+            Target::MarkRead => {
+                let mut o = net::lock(&self.outbox);
+                let m = o.toggle(&item.id);
+                if let Err(e) = o.save() {
+                    logf!("outbox save: {e}");
+                }
+                drop(o);
+                logf!("mark-read {}: {m}", item.id);
+                req.net.push(NetCmd::OutboxChanged);
+            }
+            Target::Back => {
+                // The item last shown may sit on another index page than the one it was
+                // opened from (next/prev), so find its page in the queue's current index.
+                let (id, origin, queue) = (item.id.clone(), *origin, *queue);
+                self.leave_reading();
+                self.view = match origin {
+                    Origin::Dashboard => View::Dashboard,
+                    Origin::Index(from) => View::Index {
+                        queue,
+                        page: self.index_page_of(queue, &id, from, now),
+                    },
+                };
+                self.policy.view_changed();
+            }
+            _ => return self.tap_paged(t, t_down, now, req, drain),
+        }
+        Some((Wave::Nav, false))
+    }
+
+    /// An open book: section steps, contents, a note reference, Back (closing it) and page turns
+    /// across sections.
+    fn tap_book(
+        &mut self,
+        t: &Target,
+        t_down: Instant,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Redraw {
+        let View::Book { section, .. } = &self.view else {
+            return None;
+        };
+        let section = *section;
+        match t {
+            Target::PrevItem | Target::NextItem => {
+                let n = self
+                    .open_book_src()
+                    .map_or(0, |b| b.book.sections.len() as u32);
+                let to = if *t == Target::PrevItem {
+                    section.checked_sub(1)
+                } else {
+                    (section + 1 < n).then_some(section + 1)
+                };
+                match to {
+                    Some(sec) if self.set_section(sec, None, 0) => self.policy.view_changed(),
+                    _ => {
+                        logf!("book nav: no such section");
+                        return None;
+                    }
+                }
+            }
+            Target::Toc => {
+                self.view = View::Toc {
+                    page: 0,
+                    from: Box::new(self.view.clone()),
+                };
+                self.policy.view_changed();
+            }
+            Target::Note(id) => return self.open_note(id),
+            Target::Back => {
+                self.leave_reading();
+                let v = self.view.navigate(&Target::Back, 1)?;
+                self.close_book();
+                self.rejoin();
+                self.view = v;
+                self.policy.view_changed();
+            }
+            _ => {
+                return match coalesce::turn_of(t) {
+                    Some(_) if is_stale(self.turn_quiet, t_down) => {
+                        logf!("page turn: dropped (touched during redraw)");
+                        None
+                    }
+                    Some(first) => self.book_turn(first, drain).map(|w| (w, true)),
+                    None => self.tap_navigate(t),
+                };
+            }
+        }
+        Some((Wave::Nav, false))
+    }
+
+    /// The book's contents: an entry jumps to its anchor.
+    fn tap_toc(
+        &mut self,
+        t: &Target,
+        t_down: Instant,
+        now: u64,
+        req: &mut Req,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Redraw {
+        let Target::TocEntry(n) = t else {
+            return self.tap_paged(t, t_down, now, req, drain);
+        };
+        let jump = match (self.open_book_src(), self.view.base()) {
+            (
+                Some(bk),
+                View::Book {
+                    id, rev, origin, ..
+                },
+            ) => bk.book.toc.get(*n as usize).map(|e| {
+                let last = bk.book.sections.len().max(1) as u32 - 1;
+                let a = e.anchor;
+                let section = a.section.min(last);
+                let v = View::Book {
+                    id: id.clone(),
+                    rev: rev.clone(),
+                    section,
+                    page: 0,
+                    origin: *origin,
+                };
+                (v, section, a.block, a.char)
+            }),
+            _ => None,
+        };
+        let Some((v, section, block, char)) = jump else {
+            logf!("toc: no entry {n}");
+            return None;
+        };
+        self.view = v;
+        self.resume = Some(Resume::Anchor {
+            section,
+            block,
+            char,
+        });
+        self.policy.view_changed();
+        Some((Wave::Nav, false))
+    }
+
+    /// A footnote: a note reference inside it follows that note.
+    fn tap_note(
+        &mut self,
+        t: &Target,
+        t_down: Instant,
+        now: u64,
+        req: &mut Req,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Redraw {
+        match t {
+            Target::Note(id) => self.open_note(id),
+            _ => self.tap_paged(t, t_down, now, req, drain),
+        }
+    }
+
+    /// Open footnote `id` of the open book over the current view (Back returns to it).
+    fn open_note(&mut self, id: &str) -> Redraw {
+        if !self
+            .open_book_src()
+            .is_some_and(|b| b.book.notes.iter().any(|x| x.id == id))
+        {
+            logf!("note {id}: not in the book");
+            return None;
+        }
+        self.view = View::Note {
+            id: id.to_string(),
+            page: 0,
+            from: Box::new(self.view.clone()),
+        };
+        self.policy.view_changed();
+        Some((Wave::Nav, false))
+    }
+
+    /// What every view but a book does with the rest: next/prev item (the queue's neighbour),
+    /// then page turns (the queued ones folded in, then one render) and navigation.
+    fn tap_paged(
+        &mut self,
+        t: &Target,
+        t_down: Instant,
+        now: u64,
+        req: &mut Req,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Redraw {
+        if let Target::PrevItem | Target::NextItem = t {
+            let step = if *t == Target::PrevItem { -1 } else { 1 };
+            return match self.neighbour(step, now) {
+                Some(id) => self.open_row(&id, req).map(|w| (w, false)),
+                None => {
+                    logf!("item nav: no neighbour");
+                    None
+                }
+            };
+        }
+        match coalesce::turn_of(t) {
+            Some(_) if is_stale(self.turn_quiet, t_down) => {
+                logf!("page turn: dropped (touched during redraw)");
+                None
+            }
+            Some(first) if self.view.turned_page(t, self.pages()).is_some() => {
+                let p0 = self.view.page();
+                let (delta, n) = drain(self, first);
+                let p = coalesce::final_page(p0, delta, self.pages());
+                if n > 1 {
+                    logf!("page turn: coalesced {n} -> page {p}");
+                }
+                if p == p0 {
+                    return None;
+                }
+                self.view.set_page(p);
+                // Full-cadence page turns never touch the nav cadence.
+                Some((self.policy.page_turn(), true))
+            }
+            _ => self.tap_navigate(t),
+        }
+    }
+
+    /// The view's own navigation for `t` (Settings, Back from a list or a sub-view); entering
+    /// Settings leaves the reading position held.
+    fn tap_navigate(&mut self, t: &Target) -> Redraw {
+        let v = self.view.navigate(t, self.pages())?;
+        if matches!(v, View::Settings { .. }) {
+            self.leave_reading();
+            self.hold();
+        }
+        self.view = v;
+        self.policy.view_changed();
+        Some((Wave::Nav, false))
+    }
+}

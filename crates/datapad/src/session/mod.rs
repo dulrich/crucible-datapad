@@ -1,0 +1,434 @@
+//! The session state and its event handlers. Every handler mutates the session and returns a
+//! [`Req`]: the network commands to issue and the draws to make, in order. Only the applier in
+//! `event_loop.rs` touches the display or the network worker.
+
+mod book;
+mod feeds;
+mod net_done;
+mod reading;
+mod tap;
+#[cfg(test)]
+mod tap_tests;
+#[cfg(test)]
+mod testkit;
+mod tick;
+
+use crate::books;
+use crate::books::BookStore;
+use crate::config::{AwayMode, Config};
+use crate::event_loop::After;
+use crate::light::Light;
+use crate::logf;
+use crate::net::Outbox;
+pub use crate::sched::Wave;
+use crate::sched::{RedrawPolicy, Scheduler};
+use crate::state;
+use crate::state::{Prefs, State};
+use crate::sysops::SystemOps;
+use crate::view::{is_stale, View};
+use ::feeds::cache::Cache;
+use reading::Reading;
+use screen::{Orientation, Rect};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use ui::{AwayContent, Fonts, Frame, QueueId};
+
+/// Consecutive wedge-kind failed windows before the status line turns into a restart hint.
+pub const WEDGE_RUN: u32 = 3;
+/// The Wi-Fi field of the status line once the wi-fi is judged wedged (`Battery 100% · Wi-Fi <this> ·
+/// refreshed 12:34` fits the 850 px status width at 24 px; see the `stuck_hint_fits_the_status_line` test).
+pub const STUCK_HINT: &str = "stuck - restart Kindle";
+
+/// A command for the network worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetCmd {
+    /// Queue a Refresh (logged "refresh: queued" when it was not already queued).
+    Refresh,
+    /// A user-requested item fetch.
+    Fetch(String),
+    /// Prefetch these ids (skipped when empty).
+    Prefetch(Vec<String>),
+    OutboxChanged,
+    DropPrefetch,
+    /// A user open of an exporter book (stage + swap of its current rev, or the first fetch).
+    BookOpen(String),
+    /// Fetch the images of `section` (and one ahead) of the complete rev `rev`.
+    BookImages {
+        id: String,
+        rev: String,
+        section: u32,
+    },
+}
+
+/// Where the next layout of the open item or book lands: a text anchor, or a legacy page memo's
+/// page (converted to an anchor once the layout exists).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resume {
+    Anchor { section: u32, block: u32, char: u32 },
+    Page(usize),
+}
+
+/// Whole percent of `done` over `total`, rounded and clamped to 0..=100 (0 when `total` is 0).
+pub(crate) fn percent(done: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    ((done.min(total) * 100 + total / 2) / total) as u8
+}
+
+fn frac_percent(f: f32) -> u8 {
+    (f * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+/// One draw, applied in order after the request's network commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Draw {
+    /// Render, then partials of the busy rects only (status GL16, refresh segment DU).
+    Busy,
+    /// The away screen with this clock, GC16 full; clears the highlight.
+    Away { hhmm: String, content: AwayContent },
+    /// Render and draw the whole frame; then `drawn_full`, clear the highlight, start the
+    /// page-turn quiet window if `turned`, and prefetch a shown index page if `prefetch_index`.
+    Whole {
+        wave: Wave,
+        turned: bool,
+        prefetch_index: bool,
+    },
+    /// Flash the touch-down highlight of the target under this logical point.
+    Highlight(i32, i32),
+    /// The scheduler's tick redraw, as the policy decided it: the whole frame, or (`dynamic`) only
+    /// the frame's dynamic rects (the minute clock partial).
+    Tick { wave: Wave, dynamic: bool },
+}
+
+/// What a handler asks the applier to do.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Req {
+    pub net: Vec<NetCmd>,
+    pub draws: Vec<Draw>,
+}
+
+pub struct Session {
+    pub cfg: Config,
+    pub cache: Cache,
+    pub fonts: Fonts,
+    pub view: View,
+    pub frame: Option<Frame>,
+    pub wifi_note: String,
+    /// Consecutive failed windows of the wedge kind ([`net::is_wedge`]); a success resets it.
+    pub wifi_wedged: u32,
+    pub last_refresh: Option<String>,
+    pub battery: Option<u8>,
+    pub orientation: Orientation,
+    pub light: Light,
+    pub ops: Box<dyn SystemOps>,
+    /// Mark-read outbox, shared with the network worker.
+    pub outbox: Arc<Mutex<Outbox>>,
+    /// A Refresh is queued or running.
+    pub busy: bool,
+    /// An uncached open waiting on its `Fetch` (index row drawn busy).
+    pub pending: Option<String>,
+    /// The exit intent a tap set: the USB button (button mode, host online: the event loop hands back
+    /// and `run` relaunches) or a Bookshelf book (the event loop ends the session, `run` opens it).
+    pub after: After,
+    /// The Bookshelf rows: the `cc.db` list, or (with a cached book index) its join with the index.
+    pub books: Vec<ui::BookEntry>,
+    /// The raw `cc.db` list, read at session start and when the Bookshelf opens.
+    cc_books: Vec<ui::BookEntry>,
+    /// The device book store (tests point it at a temp root).
+    pub store: BookStore,
+    /// The open item or book (any of its reading, contents, footnote or Settings views).
+    read: Option<Reading>,
+    /// Where the next layout of the open item or book lands (see [`Resume`]).
+    resume: Option<Resume>,
+    /// An uncached book open waiting on its `BookOpen` job.
+    pub pending_book: Option<String>,
+    /// Wall time of the last open-section image re-read (throttle).
+    last_img_check: u64,
+    /// The Bookshelf note when the last read failed.
+    pub books_note: Option<String>,
+    /// A list read failure was logged (logged once per session).
+    pub books_err_logged: bool,
+    pub sched: Scheduler,
+    /// Every redraw's waveform and mode (nav, page-turn and minute cadences).
+    pub policy: RedrawPolicy,
+    /// The flashed touch-down highlight, until a redraw replaces or clears it.
+    pub highlighted: Option<Rect>,
+    /// A page turn redraw blocks the loop; page input touched down before it finished is stale
+    /// (hammering the zone) and dropped rather than queued into more turns.
+    pub turn_quiet: Option<Instant>,
+    /// A whole-frame redraw that a power press caused blocks the loop; power presses made before it
+    /// finished queue up and would replay as a burst of away toggles, so they are dropped instead.
+    /// Other whole-frame redraws (refresh results, ticks, navigation) do not stamp it.
+    pub power_quiet: Option<Instant>,
+    /// Away exit asked for a redraw (the scheduler's next tick, not a draw the handler returns): the
+    /// whole-frame draws up to and including that tick's count as power-caused.
+    pub power_redraw: bool,
+    /// Away rotation index (persisted in `state.json`).
+    pub away_next: u32,
+    /// The mode picked on the dashboard control (persisted); overrides `cfg.away.mode`.
+    pub away_mode: Option<AwayMode>,
+    pub state_path: PathBuf,
+    /// The dashboard's selected queue tab (not persisted).
+    pub queue_tab: QueueId,
+    /// The Settings overrides and reading positions as loaded and changed (orientation, light
+    /// and the away fields are the session's own fields above; `persist` joins the two).
+    pub prefs: Prefs,
+}
+
+/// The config state path (a constant on the device; tests use a temp file).
+pub fn state_path() -> PathBuf {
+    PathBuf::from(state::STATE_PATH)
+}
+
+impl Session {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cfg: Config,
+        cache: Cache,
+        state: &State,
+        light: Light,
+        ops: Box<dyn SystemOps>,
+        outbox: Arc<Mutex<Outbox>>,
+        state_path: PathBuf,
+    ) -> Session {
+        let mut s = Session {
+            cache,
+            fonts: Fonts::embedded().with_unsupported(cfg.unsupported_glyphs),
+            sched: Scheduler::new(state.prefs.refresh_secs(&cfg)),
+            policy: RedrawPolicy::new(cfg.waveforms, cfg.full_refresh_every),
+            cfg,
+            view: View::Dashboard,
+            frame: None,
+            wifi_note: "off".into(),
+            wifi_wedged: 0,
+            last_refresh: None,
+            battery: None,
+            orientation: state.orientation,
+            light,
+            ops,
+            outbox,
+            busy: false,
+            pending: None,
+            after: After::None,
+            books: Vec::new(),
+            cc_books: Vec::new(),
+            store: BookStore::new(books::BOOKS_DIR),
+            read: None,
+            resume: None,
+            pending_book: None,
+            last_img_check: 0,
+            books_note: None,
+            books_err_logged: false,
+            highlighted: None,
+            turn_quiet: None,
+            power_quiet: None,
+            power_redraw: false,
+            away_next: state.away_next,
+            away_mode: state.away_mode,
+            state_path,
+            queue_tab: QueueId::Today,
+            prefs: state.prefs.clone(),
+        };
+        s.load_books();
+        s
+    }
+
+    /// (Re)read the Bookshelf list; a failure empties the `cc.db` list, sets the note (when no
+    /// index-only rows remain) and logs once.
+    pub fn load_books(&mut self) {
+        match crate::bookshelf::load(self.ops.as_mut()) {
+            Ok(b) => {
+                logf!("bookshelf: {} books", b.len());
+                self.cc_books = b;
+                self.rejoin();
+                self.books_note = None;
+            }
+            Err(e) => {
+                if !self.books_err_logged {
+                    logf!("bookshelf: list unavailable: {e}");
+                    self.books_err_logged = true;
+                }
+                self.cc_books.clear();
+                self.rejoin();
+                self.books_note = self
+                    .books
+                    .is_empty()
+                    .then(|| "Bookshelf unavailable".into());
+            }
+        }
+    }
+
+    /// Rebuild the Bookshelf rows: the `cc.db` list as is without a cached index, else its join
+    /// with the index (a row's percent is the stored book progress for the index's rev, else the
+    /// stock one).
+    pub fn rejoin(&mut self) {
+        let Some(idx) = self.store.load_index() else {
+            self.books = self.cc_books.clone();
+            return;
+        };
+        let reads: HashMap<String, u64> = self
+            .prefs
+            .book_reads
+            .iter()
+            .map(|r| (r.id.clone(), r.at))
+            .collect();
+        let revs: HashMap<&str, &str> = idx
+            .books
+            .iter()
+            .map(|e| (e.id.as_str(), e.rev.as_str()))
+            .collect();
+        self.books = books::join(&self.cc_books, &idx, &reads)
+            .into_iter()
+            .map(|r| {
+                let stored = r.book.as_deref().and_then(|id| {
+                    let a = self.prefs.book_anchor(id, revs.get(id)?)?;
+                    Some(a.percent)
+                });
+                ui::BookEntry {
+                    title: r.title,
+                    author: r.author,
+                    path: r.path.unwrap_or_default(),
+                    last_access: r.last_access,
+                    percent: stored.or(r.percent),
+                    book: r.book,
+                }
+            })
+            .collect();
+    }
+
+    /// Stored note progress (item id -> percent) for the index rows and the dashboard.
+    fn note_progress(&self) -> HashMap<String, u8> {
+        self.prefs
+            .note_anchors
+            .iter()
+            .map(|a| (a.id.clone(), a.percent))
+            .collect()
+    }
+
+    /// Page count of the frame on screen (1 before the first render).
+    pub fn pages(&self) -> usize {
+        self.frame.as_ref().map_or(1, |f| f.pages)
+    }
+
+    pub fn render(&mut self, now: u64) {
+        // A note's layout lives only while its item view is shown (its images stay).
+        if !matches!(self.view, View::Item { .. }) {
+            if let Some(r) = self.read.as_mut().filter(|r| r.book.is_none()) {
+                r.sec = None;
+            }
+        }
+        let frame = match &self.view {
+            View::Dashboard => {
+                ui::dashboard(&self.fonts, &self.dashboard_input(now), self.orientation)
+            }
+            View::Index { queue, page } => self.index_frame(*queue, *page, now),
+            View::Settings { .. } => {
+                ui::settings(&self.fonts, &self.settings_input(), self.orientation)
+            }
+            View::Toc { page, .. } => {
+                let toc = self.open_book_src().map_or(&[][..], |b| &b.book.toc[..]);
+                ui::toc_index(&self.fonts, toc, *page, self.orientation)
+            }
+            View::Note { id, page, .. } => {
+                let note = self
+                    .open_book_src()
+                    .and_then(|b| b.book.notes.iter().find(|n| n.id == *id))
+                    .cloned()
+                    .unwrap_or_default();
+                ui::note_page(
+                    &self.fonts,
+                    &note,
+                    *page,
+                    self.orientation,
+                    self.prefs.reader_preset(),
+                    &|_| None,
+                )
+            }
+            View::Item { .. } | View::Book { .. } => {
+                match self.settle().and_then(|_| self.reading_frame(now)) {
+                    Some(f) => f,
+                    None => {
+                        logf!("book: section unreadable; back to the Bookshelf");
+                        self.close_book();
+                        self.view = View::Index {
+                            queue: QueueId::Bookshelf,
+                            page: 0,
+                        };
+                        return self.render(now);
+                    }
+                }
+            }
+        };
+        // The page is clamped here, where the page count is known: a remembered page opens
+        // unclamped (`open_item`) and lands on the last page when the item got shorter.
+        self.view.clamp_page(frame.pages);
+        self.frame = Some(frame);
+    }
+
+    /// The session is ending: persist the open item's or book's anchor with the rest of the state
+    /// and unpin the book.
+    pub fn on_exit(&mut self) {
+        self.leave_reading();
+        self.close_book();
+    }
+
+    fn persist(&self) {
+        let st = State {
+            orientation: self.orientation,
+            light: self.light.selected(),
+            away_next: self.away_next,
+            away_mode: self.away_mode,
+            prefs: self.prefs.clone(),
+        };
+        // State::save itself is silent once storage was handed back to USB.
+        match st.save(Path::new(&self.state_path)) {
+            Ok(()) => logf!(
+                "state saved: {} book anchors, {} note anchors, {} legacy page memos",
+                st.prefs.book_anchors.len(),
+                st.prefs.note_anchors.len(),
+                st.prefs.pages.len()
+            ),
+            Err(e) => logf!("state save: {e}"),
+        }
+    }
+
+    /// A rotation: toggle the orientation, restart pagination, persist.
+    fn rotate(&mut self) -> Wave {
+        // The position the item or book was left at, under the orientation that paginated it.
+        self.record_position();
+        self.hold();
+        self.drop_layouts();
+        self.orientation = self.orientation.toggled();
+        self.view.first_page();
+        logf!("rotate: now {:?}", self.orientation);
+        self.persist();
+        self.policy.rotate()
+    }
+
+    /// A touch-down at `at`: highlight its target unless it is stale page input.
+    pub fn on_down(&mut self, x: i32, y: i32, at: Instant) -> Req {
+        let mut req = Req::default();
+        if !is_stale(self.turn_quiet, at) {
+            req.draws.push(Draw::Highlight(x, y));
+        }
+        req
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::session::percent;
+
+    #[test]
+    fn percent_rounds_and_clamps() {
+        assert_eq!(percent(0, 0), 0);
+        assert_eq!(percent(1, 3), 33);
+        assert_eq!(percent(2, 3), 67);
+        assert_eq!(percent(9, 3), 100);
+        assert_eq!(percent(1, 200), 1);
+        assert_eq!(percent(1, 201), 0);
+    }
+}
