@@ -3,7 +3,7 @@
 
 use crate::ota::ota_check;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -21,37 +21,43 @@ pub trait Lipc {
     fn set_prop(&self, publisher: &str, prop: &str, value: &str) -> Result<(), String>;
 }
 
-/// Shells out to `lipc-get-prop` / `lipc-set-prop`.
+/// Shells out to `lipc-get-prop` / `lipc-set-prop` through [`lipc_get`] / [`lipc_set`].
 pub struct RealLipc;
 
 impl Lipc for RealLipc {
     fn get_prop(&self, publisher: &str, prop: &str) -> Result<String, String> {
-        let o = Command::new("lipc-get-prop")
-            .args([publisher, prop])
-            .output()
-            .map_err(|e| format!("lipc-get-prop: {e}"))?;
-        if !o.status.success() {
-            return Err(format!(
-                "lipc-get-prop {publisher} {prop} exited {}",
-                o.status
-            ));
-        }
-        Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+        lipc_get(publisher, prop)
     }
 
     fn set_prop(&self, publisher: &str, prop: &str, value: &str) -> Result<(), String> {
-        let s = Command::new("lipc-set-prop")
-            .args([publisher, prop, value])
-            .status()
-            .map_err(|e| format!("lipc-set-prop: {e}"))?;
-        if s.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "lipc-set-prop {publisher} {prop} {value} exited {s}"
-            ))
-        }
+        lipc_set(publisher, prop, value)
     }
+}
+
+/// `lipc-get-prop <publisher> <prop>`, trimmed stdout. The one lipc runner, shared with datapad's
+/// `RealOps`: stdin and stderr null, stdout captured.
+pub fn lipc_get(publisher: &str, prop: &str) -> Result<String, String> {
+    let out = lipc("lipc-get-prop", &[publisher, prop], Stdio::piped())?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// `lipc-set-prop <publisher> <prop> <value>`, all stdio null.
+pub fn lipc_set(publisher: &str, prop: &str, value: &str) -> Result<(), String> {
+    lipc("lipc-set-prop", &[publisher, prop, value], Stdio::null()).map(drop)
+}
+
+fn lipc(tool: &str, args: &[&str], stdout: Stdio) -> Result<Vec<u8>, String> {
+    let o = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("{tool}: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("{tool} {} exited {}", args.join(" "), o.status));
+    }
+    Ok(o.stdout)
 }
 
 #[derive(Debug, PartialEq, Eq)]

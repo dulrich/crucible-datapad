@@ -10,14 +10,13 @@
 //! The waiter logs only to [`BOOK_LOG`] and never writes `/mnt/us`; its pidfile is its own
 //! ([`PIDFILE`]), so a live USB `relaunch-wait` and a book waiter never block each other.
 
-use std::sync::Mutex;
 use std::time::Duration;
 
 use ui::BookEntry;
 
-use crate::clock;
-use crate::relaunch;
+use crate::log::line_to;
 use crate::sysops::{SystemOps, APPMGRD};
+use crate::waiter::{self, Step};
 
 pub const DB: &str = "/var/local/cc.db";
 pub const SQLITE: &str = "/usr/bin/sqlite3";
@@ -62,18 +61,6 @@ hex(coalesce(j_credits,'')), coalesce(p_lastAccess,''), coalesce(p_percentFinish
 FROM Entries WHERE p_mimeType IN ('application/x-kfx-ebook','application/x-mobipocket-ebook',\
 'application/x-mobi8-ebook','application/pdf') AND p_location LIKE '/mnt/us/documents/%' \
 ORDER BY p_lastAccess DESC;";
-
-/// One line to [`BOOK_LOG`] (append, best effort).
-pub fn book_log(msg: &str) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(BOOK_LOG)
-    {
-        let _ = writeln!(f, "{} [{}] {msg}", clock::stamp(), std::process::id());
-    }
-}
 
 // ---- list -------------------------------------------------------------------------------------
 
@@ -236,17 +223,6 @@ pub fn reader_uri(encoded: &str) -> String {
     format!("{READER_URI}{encoded}")
 }
 
-static OPEN: Mutex<Option<String>> = Mutex::new(None);
-
-/// The session's book-open request (the raw path), acted on by `run` after `finish()`.
-pub fn request_open(path: &str) {
-    *OPEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_string());
-}
-
-pub fn take_open() -> Option<String> {
-    OPEN.lock().unwrap_or_else(|e| e.into_inner()).take()
-}
-
 /// After the restore: spawn the waiter, which issues the reader start once the restore's Home has
 /// settled ([`PRESTART_MS`]). If the spawn fails, start the reader directly (no relaunch follows).
 pub fn open_after_restore(
@@ -363,7 +339,7 @@ pub fn decide(phase: Phase, obs: Obs, prev: Obs, elapsed_ms: u64, reissued: bool
     }
 }
 
-/// Read appmgrd (and, in the settle, volumd via the relaunch observation).
+/// Read appmgrd (and, in the settle, volumd via [`waiter::volumd`]).
 pub fn observe(ops: &mut dyn SystemOps, enc: &str, phase: Phase, log: &dyn Fn(&str)) -> Obs {
     let mut get = |k: &str| match ops.lipc_get(APPMGRD, k) {
         Ok(v) => Some(v.trim().to_string()),
@@ -387,7 +363,7 @@ pub fn observe(ops: &mut dyn SystemOps, enc: &str, phase: Phase, log: &dyn Fn(&s
         Obs::Settings
     } else if app == LIBRARY_APP && (view == LIBRARY_VIEW || view == HOME_VIEW) {
         let storage =
-            (phase == Phase::Settle).then(|| relaunch::observe(ops, log) == relaunch::Obs::Back);
+            (phase == Phase::Settle).then(|| waiter::volumd(ops, log) == waiter::Vol::Back);
         Obs::Main {
             library: view == LIBRARY_VIEW,
             storage,
@@ -413,17 +389,15 @@ pub fn wait(
     sleep: &mut dyn FnMut(Duration),
     log: &dyn Fn(&str),
 ) -> bool {
-    let mut phase = Phase::Prestart;
-    let mut since = now_ms();
     let mut reissued = false;
     let mut prev = Obs::Unknown;
     let uri = reader_uri(enc);
     log(&format!(
         "book-wait: waiting up to {PRESTART_MS} ms for Home to settle, then starting {uri}"
     ));
-    loop {
+    waiter::poll_loop(Phase::Prestart, POLL, now_ms, sleep, |phase, elapsed| {
         let obs = observe(ops, enc, phase, log);
-        let next = decide(phase, obs, prev, now_ms().saturating_sub(since), reissued);
+        let next = decide(phase, obs, prev, elapsed(), reissued);
         prev = obs;
         match next {
             Next::Start => {
@@ -437,20 +411,19 @@ pub fn wait(
                     Err(e) => log(&format!("book-wait: {why}; start {uri}: FAILED: {e}")),
                 }
                 log("book-wait: Prestart -> Opening");
-                phase = Phase::Opening;
-                since = now_ms();
+                Step::Enter(Phase::Opening)
             }
             Next::Exit => {
                 log(&format!(
                     "book-wait: {phase:?} ended by {obs:?}; not relaunching"
                 ));
-                return false;
+                Step::Done(false)
             }
             Next::Launch => {
                 log(&format!(
                     "book-wait: back to {obs:?} (settled), storage live; relaunching"
                 ));
-                return true;
+                Step::Done(true)
             }
             Next::Reissue => {
                 reissued = true;
@@ -458,40 +431,27 @@ pub fn wait(
                     Ok(()) => log(&format!("book-wait: re-issued start {uri}")),
                     Err(e) => log(&format!("book-wait: re-issue start FAILED: {e}")),
                 }
+                Step::Stay
             }
-            Next::Poll(p, changed) => {
-                if changed {
-                    log(&format!("book-wait: {phase:?} -> {p:?}"));
-                    phase = p;
-                    since = now_ms();
-                }
+            Next::Poll(p, true) => {
+                log(&format!("book-wait: {phase:?} -> {p:?}"));
+                Step::Enter(p)
             }
+            Next::Poll(_, false) => Step::Stay,
         }
-        sleep(POLL);
-    }
+    })
 }
 
 pub fn run(enc: &str) -> i32 {
-    if relaunch::other_waiter_alive(PIDFILE, "book-wait") {
-        book_log("book-wait: another waiter is live; exiting");
-        return 0;
-    }
-    if let Err(e) = std::fs::write(PIDFILE, format!("{}\n", std::process::id())) {
-        book_log(&format!("book-wait: pidfile: {e}"));
-    }
-    let t0 = std::time::Instant::now();
-    let go = wait(
-        &mut crate::sysops::RealOps,
-        enc,
-        &mut || t0.elapsed().as_millis() as u64,
-        &mut std::thread::sleep,
-        &book_log,
-    );
-    let _ = std::fs::remove_file(PIDFILE);
-    if !go {
-        return 0;
-    }
-    relaunch::exec_launcher(&book_log)
+    let log = |m: &str| line_to(BOOK_LOG, m);
+    waiter::run(
+        PIDFILE,
+        "book-wait",
+        "book-wait",
+        &log,
+        &log,
+        |ops, now_ms, sleep, log| wait(ops, enc, now_ms, sleep, log),
+    )
 }
 
 #[cfg(test)]
@@ -648,7 +608,7 @@ mod tests {
             Ok(())
         }
         fn lipc_get(&mut self, p: &str, k: &str) -> Result<String, String> {
-            if p == relaunch::VOLUMD {
+            if p == crate::relaunch::VOLUMD {
                 return Ok(match (k, self.storage_back) {
                     ("driveModeState", true) => "0",
                     ("driveModeState", false) => "1",

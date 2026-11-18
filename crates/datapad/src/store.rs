@@ -323,12 +323,13 @@ fn item_images(item: &ReadingItem) -> Vec<(String, u32)> {
 
 /// Write an image file (parent dir, tmp + rename): refused once storage was handed back to USB.
 pub fn write_image_file(path: &Path, body: &[u8]) -> Result<(), String> {
-    if crate::lifecycle::handed_back() {
-        return Err("storage handed back to USB".to_string());
-    }
-    let dir = path.parent().ok_or("no parent")?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    feeds::cache::write_atomic(path, body).map_err(|e| e.to_string())
+    // Refused (handed back): `Err("storage handed back to USB")`, nothing created.
+    crate::lifecycle::guarded_write(|| {
+        let dir = path.parent().ok_or("no parent")?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        feeds::cache::write_atomic(path, body).map_err(|e| e.to_string())
+    })
+    .map_err(|r| r.to_string())?
 }
 
 /// Fetch one image to `path` (tmp + rename); a failed or non-PGM response is logged and skipped.
@@ -396,9 +397,11 @@ pub fn stale_image_dirs(present: &[String], keep: &[String]) -> Vec<String> {
 /// Policy: after every finished refresh (success or failure), remove `cache/img/<id>/` for every
 /// id not in the cached reading index (the caller runs this whenever that index is readable). Only real (non-symlink) directories directly under `cache/img/` are removed.
 pub fn evict_images(cache_dir: &Path, keep: &[String]) {
-    if crate::lifecycle::handed_back() {
-        return;
-    }
+    // Refused (handed back): return early, nothing removed.
+    let _ = crate::lifecycle::guarded_remove(|| evict_stale_images(cache_dir, keep));
+}
+
+fn evict_stale_images(cache_dir: &Path, keep: &[String]) {
     let root = cache_dir.join(IMG_DIR);
     let Ok(rd) = std::fs::read_dir(&root) else {
         return;

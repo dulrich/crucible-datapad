@@ -97,7 +97,10 @@ pub fn run(pid: i32, heartbeat: &str) -> i32 {
         // /mnt/us may be written after it. The watchdog knows neither mode nor link: the charger decides.
         if crate::usb::charger_present() {
             if let Err(e) = crate::lifecycle::mark_handback() {
-                crate::lifecycle::usb_log(&format!("watchdog: marker FAILED: {e}"));
+                crate::log::line_to(
+                    crate::lifecycle::USB_LOG,
+                    &format!("watchdog: marker FAILED: {e}"),
+                );
             }
         }
         restore(&mut RealOps, &AtomicBool::new(false));

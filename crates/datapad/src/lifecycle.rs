@@ -11,7 +11,7 @@ use screen::{Framebuffer, Orientation, Oriented, Screen};
 use crate::clock;
 use crate::config::{self, Config};
 use crate::display::Display;
-use crate::event_loop::session;
+use crate::event_loop::{session, After};
 use crate::logf;
 use crate::state::{self, State};
 use crate::sysops::{self, RealOps};
@@ -52,6 +52,35 @@ pub fn handed_back() -> bool {
     marker_path().exists()
 }
 
+/// A `/mnt/us` write or remove refused because storage was handed back to USB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("storage handed back to USB")
+    }
+}
+
+/// The one guarded write under `/mnt/us`: runs `write` only while storage is not handed back.
+/// Each caller maps [`Refused`] to what it does when silenced (early return, silent `Ok` or `Err`).
+pub fn guarded_write<T>(write: impl FnOnce() -> T) -> Result<T, Refused> {
+    guard(write)
+}
+
+/// The one guarded remove under `/mnt/us` (eviction): as [`guarded_write`].
+pub fn guarded_remove<T>(remove: impl FnOnce() -> T) -> Result<T, Refused> {
+    guard(remove)
+}
+
+fn guard<T>(f: impl FnOnce() -> T) -> Result<T, Refused> {
+    if handed_back() {
+        Err(Refused)
+    } else {
+        Ok(f())
+    }
+}
+
 /// [`handed_back`] inverted, as a plain `fn` for `feeds::cache::Cache::with_write_guard`.
 pub fn writes_allowed() -> bool {
     !handed_back()
@@ -70,16 +99,14 @@ pub fn clear_stale_marker() {
     let _ = std::fs::remove_file(marker_path());
 }
 
-/// One line to [`USB_LOG`] (append, best effort).
-pub fn usb_log(msg: &str) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(USB_LOG)
-    {
-        let _ = writeln!(f, "{} [{}] {msg}", clock::stamp(), std::process::id());
-    }
+/// One line to [`USB_LOG`] (via the one `/tmp` appender, [`crate::log::line_to`]).
+fn usb_line(msg: &str) {
+    crate::log::line_to(USB_LOG, msg);
+}
+
+/// One line to [`crate::bookshelf::BOOK_LOG`] (same appender).
+fn book_line(msg: &str) {
+    crate::log::line_to(crate::bookshelf::BOOK_LOG, msg);
 }
 
 /// Process-wide restore state: the panic hook, signal path and normal exit share one flag.
@@ -114,7 +141,7 @@ pub fn finish() {
     // exports the drive at once, so the marker goes first (button, exit gesture, signal, panic alike).
     if usb::marker_before_restore(usb::mode(), usb::link()) {
         if let Err(e) = mark_handback() {
-            usb_log(&format!("finish: marker FAILED: {e}"));
+            usb_line(&format!("finish: marker FAILED: {e}"));
         }
     }
     if TOOK_OVER.get().is_some() {
@@ -135,28 +162,9 @@ pub fn beat() {
 }
 
 fn spawn_watchdog() -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args([
-        "watchdog",
-        "--pid",
-        &std::process::id().to_string(),
-        "--heartbeat",
-        HEARTBEAT,
-    ])
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null());
-    // SAFETY: the closure runs in the forked child before exec and only calls setsid(2), which is
-    // async-signal-safe; its failure is ignored (the child still runs, just in our session).
-    unsafe {
-        cmd.pre_exec(|| {
-            setsid();
-            Ok(())
-        });
-    }
-    let child = cmd.spawn().map_err(|e| format!("spawn watchdog: {e}"))?;
+    let pid = std::process::id().to_string();
+    let child = spawn_setsid(&["watchdog", "--pid", &pid, "--heartbeat", HEARTBEAT], None)?
+        .map_err(|e| format!("spawn watchdog: {e}"))?;
     WATCHDOG_PID.store(child.id() as i32, Ordering::SeqCst);
     logf!("watchdog pid {}", child.id());
     // Reap it in the background so a finished watchdog never lingers as a zombie.
@@ -170,36 +178,47 @@ fn spawn_watchdog() -> Result<(), String> {
 /// The USB button's waiter, spawned after the restore.
 fn spawn_relaunch_waiter() -> Result<(), String> {
     let pid = spawn_detached(&["relaunch-wait"]).map_err(|e| format!("relaunch: {e}"))?;
-    usb_log(&format!("relaunch: waiter pid {pid}"));
+    usb_line(&format!("relaunch: waiter pid {pid}"));
     Ok(())
 }
 
 /// A waiter (`/tmp/datapad <args>`), spawned after the restore: detached (own session, cwd `/`,
 /// null stdio); `run()` exits right after, so no reaper. Returns the child's pid.
 fn spawn_detached(args: &[&str]) -> Result<u32, String> {
+    #[allow(
+        clippy::zombie_processes,
+        reason = "run() exits right after; init reaps it"
+    )]
+    let child =
+        spawn_setsid(args, Some("/"))?.map_err(|e| format!("spawn {}: {e}", args.join(" ")))?;
+    Ok(child.id())
+}
+
+/// `<current_exe> <args>` in its own session (setsid), null stdio, in `cwd` (else ours). The outer
+/// error is `current_exe`'s; the inner one the spawn's, for the caller to word.
+fn spawn_setsid(
+    args: &[&str],
+    cwd: Option<&str>,
+) -> Result<std::io::Result<std::process::Child>, String> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = std::process::Command::new(exe);
     cmd.args(args)
-        .current_dir("/")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // SAFETY: as in `spawn_watchdog`: only the async-signal-safe setsid(2) runs in the child.
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
+    }
+    // SAFETY: the closure runs in the forked child before exec and only calls setsid(2), which is
+    // async-signal-safe; its failure is ignored (the child still runs, just in our session).
     unsafe {
         cmd.pre_exec(|| {
             setsid();
             Ok(())
         });
     }
-    #[allow(
-        clippy::zombie_processes,
-        reason = "run() exits right after; init reaps it"
-    )]
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn {}: {e}", args.join(" ")))?;
-    Ok(child.id())
+    Ok(cmd.spawn())
 }
 
 /// The session has returned (its net worker joined): restore via `finish`, then, for a Bookshelf
@@ -341,7 +360,7 @@ pub fn run() -> i32 {
         finish();
         return 1;
     }
-    let code = session(
+    let (code, after) = session(
         cfg,
         Display {
             fb: Oriented::new(fb, state.orientation),
@@ -350,7 +369,7 @@ pub fn run() -> i32 {
         state,
         light_ok,
     );
-    let book = crate::bookshelf::take_open();
+    let book = after.book().map(str::to_string);
     if let Some(p) = &book {
         logf!(
             "bookshelf: opening {p} after the restore (log {})",
@@ -363,15 +382,15 @@ pub fn run() -> i32 {
         &mut RealOps,
         &mut |enc| {
             let pid = spawn_detached(&["book-wait", enc])?;
-            crate::bookshelf::book_log(&format!("book: waiter pid {pid}"));
+            book_line(&format!("book: waiter pid {pid}"));
             Ok(())
         },
-        &crate::bookshelf::book_log,
+        &book_line,
     );
     logf!("datapad exiting ({code})");
-    if usb::relaunch_requested() {
+    if after == After::UsbRelaunch {
         if let Err(e) = spawn_relaunch_waiter() {
-            usb_log(&e);
+            usb_line(&e);
         }
     }
     code
@@ -488,8 +507,15 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         test_marker(&d.join("m"));
         assert!(!handed_back() && writes_allowed());
+        assert_eq!(guarded_write(|| 1), Ok(1));
         mark_handback().unwrap();
         assert!(handed_back() && !writes_allowed());
+        // Refused: neither closure runs, and the refusal reads as the writers' old message.
+        let ran = std::cell::Cell::new(false);
+        assert_eq!(guarded_write(|| ran.set(true)), Err(Refused));
+        assert_eq!(guarded_remove(|| ran.set(true)), Err(Refused));
+        assert!(!ran.get());
+        assert_eq!(Refused.to_string(), "storage handed back to USB");
         clear_stale_marker();
         assert!(!handed_back());
         let _ = std::fs::remove_dir_all(&d);
@@ -502,11 +528,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         test_marker(&d.join("m"));
-        // The event loop's button branch: gated, then relaunch flag + the hand-back marker.
+        // The event loop's button branch: gated, then the relaunch intent + the hand-back marker.
         assert!(usb::button_acts(UsbMode::Button, usb::Link::Button));
-        usb::request_relaunch();
+        let after = After::UsbRelaunch;
         mark_handback().unwrap();
-        assert!(usb::relaunch_requested() && handed_back());
+        assert!(after == After::UsbRelaunch && after.book().is_none() && handed_back());
         // The watchdog marks when the charger file reads 1, not otherwise.
         let c = d.join("present");
         std::fs::write(&c, "1\n").unwrap();

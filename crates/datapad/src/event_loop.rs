@@ -234,6 +234,32 @@ fn prefetch(net: &NetHandle, ids: Vec<String>) {
     }
 }
 
+/// What `run()` does after the restore, as the session ended: the session's typed exit intent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum After {
+    /// Exit gesture, signal, input loss: restore only.
+    #[default]
+    None,
+    /// The USB button: the hand-back ran; spawn `relaunch-wait` after the restore.
+    UsbRelaunch,
+    /// A Bookshelf book (raw path): spawn `book-wait` for it after the restore.
+    OpenBook(String),
+}
+
+impl After {
+    /// The book to open, for [`After::OpenBook`].
+    pub fn book(&self) -> Option<&str> {
+        match self {
+            After::OpenBook(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+fn usb_line(msg: &str) {
+    crate::log::line_to(lifecycle::USB_LOG, msg);
+}
+
 /// How long the USB exit waits for the net worker before it gives up and exits anyway.
 const USB_JOIN_BOUND: Duration = Duration::from_secs(3);
 
@@ -244,20 +270,20 @@ fn usb_hand_back(s: &mut Session, net: &mut NetHandle) -> i32 {
     // The open item's page goes into state.json before the marker (nothing writes after it).
     s.on_exit();
     if let Err(e) = lifecycle::mark_handback() {
-        lifecycle::usb_log(&format!("usb host: marker FAILED: {e}"));
+        usb_line(&format!("usb host: marker FAILED: {e}"));
     }
-    lifecycle::usb_log("usb host: hand-back");
+    usb_line("usb host: hand-back");
     net::bounded_exit(
         net,
         USB_JOIN_BOUND,
         &net::radio_on_by_window,
         s.ops.as_mut(),
-        &lifecycle::usb_log,
+        &usb_line,
     );
     0
 }
 
-pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> i32 {
+pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> (i32, After) {
     let (tx, rx) = mpsc::channel();
     input_thread(tx.clone());
     power_thread(tx.clone());
@@ -323,7 +349,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         if STOP.load(Ordering::SeqCst) {
             logf!("signal received, exiting");
             s.on_exit();
-            return 0;
+            return (0, After::None);
         }
         let timeout = if rec.is_down() {
             Duration::from_millis(50)
@@ -370,11 +396,11 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         }
         if let Some(online) = usb_edge {
             match usb::edge_action(s.cfg.usb, online) {
-                usb::EdgeAction::HandBack => return usb_hand_back(&mut s, &mut net),
+                usb::EdgeAction::HandBack => return (usb_hand_back(&mut s, &mut net), After::None),
                 usb::EdgeAction::Ignore => {}
                 usb::EdgeAction::SetLink(l) => {
                     usb::set_link(l);
-                    lifecycle::usb_log(&format!("usb link: {l:?}"));
+                    usb_line(&format!("usb link: {l:?}"));
                     if matches!(s.view, View::Dashboard) && !s.light.away() {
                         let req = Req {
                             draws: vec![Draw::Whole {
@@ -404,7 +430,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
             Some(Gesture::Exit) => {
                 logf!("exit gesture");
                 s.on_exit();
-                return 0;
+                return (0, After::None);
             }
             Some(g) if s.light.away() => logf!("away: ignoring {g:?}"),
             Some(Gesture::Down(x, y)) => {
@@ -446,19 +472,22 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                 if s.orientation != orientation {
                     rec.set_orientation(s.orientation);
                 }
-                if std::mem::take(&mut s.usb_requested) {
-                    lifecycle::usb_log("usb button: hand-back and relaunch");
-                    usb::request_relaunch();
-                    return usb_hand_back(&mut s, &mut net);
-                }
-                if let Some(path) = s.book_requested.take() {
-                    s.on_exit();
-                    // The open happens in run() after finish(); the net worker joins here first.
-                    crate::bookshelf::request_open(&path);
-                    logf!("bookshelf: ending the session to open {path}; joining the net worker");
-                    drop(net);
-                    logf!("bookshelf: net worker joined");
-                    return 0;
+                match std::mem::take(&mut s.after) {
+                    After::None => {}
+                    After::UsbRelaunch => {
+                        usb_line("usb button: hand-back and relaunch");
+                        return (usb_hand_back(&mut s, &mut net), After::UsbRelaunch);
+                    }
+                    After::OpenBook(path) => {
+                        s.on_exit();
+                        // The open happens in run() after finish(); the net worker joins here first.
+                        logf!(
+                            "bookshelf: ending the session to open {path}; joining the net worker"
+                        );
+                        drop(net);
+                        logf!("bookshelf: net worker joined");
+                        return (0, After::OpenBook(path));
+                    }
                 }
                 let shown = apply(&mut s, &mut disp, &net, req);
                 logf!(

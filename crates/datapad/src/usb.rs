@@ -1,9 +1,9 @@
 //! USB host handling state, shared process-wide: the configured mode (`usb.mode`), the live link
-//! state (drives the dashboard control and the storage-silent restore in `finish()`), the relaunch
-//! request (the button) and the charger read the watchdog uses. Pure decisions are tested here.
+//! state (drives the dashboard control and the storage-silent restore in `finish()`) and the charger
+//! read the watchdog uses. Pure decisions are tested here.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use crate::config::UsbMode;
@@ -110,7 +110,6 @@ pub fn charger_present() -> bool {
 
 static MODE: OnceLock<UsbMode> = OnceLock::new();
 static LINK: AtomicU8 = AtomicU8::new(0);
-static RELAUNCH: AtomicBool = AtomicBool::new(false);
 
 /// Set once by `run()` after the config is loaded. Before that (and in the watchdog) the mode reads
 /// as handback, which never writes a marker from `finish()`.
@@ -128,14 +127,6 @@ pub fn link() -> Link {
 
 pub fn set_link(l: Link) {
     LINK.store(l.code(), Ordering::SeqCst);
-}
-
-pub fn request_relaunch() {
-    RELAUNCH.store(true, Ordering::SeqCst);
-}
-
-pub fn relaunch_requested() -> bool {
-    RELAUNCH.load(Ordering::SeqCst)
 }
 
 #[cfg(test)]

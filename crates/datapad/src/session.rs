@@ -21,6 +21,7 @@ use crate::books::{self, BookStore};
 use crate::clock;
 use crate::coalesce;
 use crate::config::{AwayMode, Config, UsbMode};
+use crate::event_loop::After;
 use crate::light::Light;
 use crate::logf;
 use crate::net::{self, NetDone, Outbox};
@@ -168,10 +169,9 @@ pub struct Session {
     pub busy: bool,
     /// An uncached open waiting on its `Fetch` (index row drawn busy).
     pub pending: Option<String>,
-    /// The USB button was tapped (button mode, host online): the event loop hands back and relaunches.
-    pub usb_requested: bool,
-    /// A Bookshelf book was tapped: the event loop ends the session and `run` opens it.
-    pub book_requested: Option<String>,
+    /// The exit intent a tap set: the USB button (button mode, host online: the event loop hands back
+    /// and `run` relaunches) or a Bookshelf book (the event loop ends the session, `run` opens it).
+    pub after: After,
     /// The Bookshelf rows: the `cc.db` list, or (with a cached book index) its join with the index.
     pub books: Vec<ui::BookEntry>,
     /// The raw `cc.db` list, read at session start and when the Bookshelf opens.
@@ -248,8 +248,7 @@ impl Session {
             outbox,
             busy: false,
             pending: None,
-            usb_requested: false,
-            book_requested: None,
+            after: After::None,
             books: Vec::new(),
             cc_books: Vec::new(),
             store: BookStore::new(books::BOOKS_DIR),
@@ -1306,11 +1305,11 @@ impl Session {
             Some(Target::Book(path)) => {
                 // The event loop ends the session; `run` opens the book after the restore.
                 logf!("bookshelf: open requested {path}");
-                self.book_requested = Some(path.clone());
+                self.after = After::OpenBook(path.clone());
             }
             Some(Target::Usb) => {
                 if crate::usb::button_acts(self.cfg.usb, crate::usb::link()) {
-                    self.usb_requested = true;
+                    self.after = After::UsbRelaunch;
                 } else {
                     logf!(
                         "usb button: ignored (mode {:?}, link {:?})",
@@ -2118,7 +2117,7 @@ mod tests {
         s.render(0);
         let r = s.on_tap(Some(&Target::Book("/x".into())), now, 0, no_drain);
         assert_eq!(r, Req::default());
-        assert_eq!(s.book_requested.as_deref(), Some("/x"));
+        assert_eq!(s.after.book(), Some("/x"));
     }
 
     #[test]
@@ -3169,7 +3168,7 @@ mod tests {
         });
         assert_eq!((r, s.pending_book.clone()), (Req::default(), None));
         assert!(matches!(s.view, View::Index { .. }));
-        assert_eq!(s.book_requested, None);
+        assert_eq!(s.after.book(), None);
         // Pending again; the book lands and opens.
         tapped(s);
         put_book(
@@ -3246,7 +3245,7 @@ mod tests {
             no_drain,
         );
         assert_eq!(r, Req::default());
-        assert_eq!(s.book_requested.as_deref(), Some("/mnt/us/documents/x.kfx"));
+        assert_eq!(s.after.book(), Some("/mnt/us/documents/x.kfx"));
     }
 
     #[test]

@@ -23,6 +23,7 @@ mod sysops;
 mod uevent;
 mod usb;
 mod view;
+mod waiter;
 mod watchdog;
 
 use std::process::ExitCode;

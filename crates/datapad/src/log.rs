@@ -12,15 +12,28 @@ static LOG: Mutex<Option<(PathBuf, File)>> = Mutex::new(None);
 
 /// Open `<DIR>/<name>.log` for appending. Errors leave logging on stderr.
 pub fn init(name: &str) {
-    if crate::lifecycle::handed_back() {
-        return;
-    }
-    let _ = fs::create_dir_all(DIR);
-    let path = PathBuf::from(DIR).join(format!("{name}.log"));
-    if let Ok(f) = OpenOptions::new().create(true).append(true).open(&path) {
-        if let Ok(mut g) = LOG.lock() {
-            *g = Some((path, f));
+    // Refused (handed back): return early, logging stays on stderr.
+    let _ = crate::lifecycle::guarded_write(|| {
+        let _ = fs::create_dir_all(DIR);
+        let path = PathBuf::from(DIR).join(format!("{name}.log"));
+        if let Ok(f) = OpenOptions::new().create(true).append(true).open(&path) {
+            if let Ok(mut g) = LOG.lock() {
+                *g = Some((path, f));
+            }
         }
+    });
+}
+
+/// One line to a `/tmp` log at `path` (append, best effort): the hand-back and waiter logs, which
+/// stay live after the hand-back because they never touch `/mnt/us`.
+pub fn line_to(path: &str, msg: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(
+            f,
+            "{} [{}] {msg}",
+            crate::clock::stamp(),
+            std::process::id()
+        );
     }
 }
 
@@ -38,19 +51,19 @@ pub fn log(msg: &str) {
 /// storage was handed back to USB: neither the rotation `rename` nor the write touches `/mnt/us`.
 fn append(slot: &mut Option<(PathBuf, File)>, line: &str) {
     match slot.as_mut() {
+        // Refused (handed back): return early, the line is dropped.
         Some((path, f)) => {
-            if crate::lifecycle::handed_back() {
-                return;
-            }
-            if f.metadata().map(|m| m.len() > CAP).unwrap_or(false) {
-                let mut old = path.clone().into_os_string();
-                old.push(".1");
-                let _ = fs::rename(&*path, &old);
-                if let Ok(nf) = OpenOptions::new().create(true).append(true).open(&*path) {
-                    *f = nf;
+            let _ = crate::lifecycle::guarded_write(|| {
+                if f.metadata().map(|m| m.len() > CAP).unwrap_or(false) {
+                    let mut old = path.clone().into_os_string();
+                    old.push(".1");
+                    let _ = fs::rename(&*path, &old);
+                    if let Ok(nf) = OpenOptions::new().create(true).append(true).open(&*path) {
+                        *f = nf;
+                    }
                 }
-            }
-            let _ = f.write_all(line.as_bytes());
+                let _ = f.write_all(line.as_bytes());
+            });
         }
         None => eprint!("{line}"),
     }

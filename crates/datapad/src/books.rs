@@ -21,7 +21,7 @@
 //!
 //! # Writes and the USB hand-back
 //! Every mutation (mkdir, file write, rename, remove) is one [`step`]: it holds [`STORE_GATE`] and
-//! first checks `lifecycle::handed_back()`, abandoning with an error (no further write) when set.
+//! first runs through `lifecycle::guarded_write`, abandoning with an error (no further write) once handed back.
 //! `lifecycle::mark_handback` takes the gate with a bounded wait ([`gate_wait`], 2 s) before writing
 //! the marker, so an in-flight step finishes first; if the wait expires the marker is written anyway
 //! and the next step's check abandons. The watchdog is a separate process and does not take the
@@ -93,10 +93,10 @@ pub fn gate_wait(wait: Duration) -> Option<MutexGuard<'static, ()>> {
 /// One store mutation: gate held, hand-back checked first.
 fn step<T>(f: impl FnOnce() -> std::io::Result<T>) -> Result<T, String> {
     let _g = plock(&STORE_GATE);
-    if crate::lifecycle::handed_back() {
-        return Err("storage handed back to USB".to_string());
-    }
-    f().map_err(|e| e.to_string())
+    // Refused (handed back): `Err("storage handed back to USB")`, the step not run.
+    crate::lifecycle::guarded_write(f)
+        .map_err(|r| r.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 // ---- fetch seam ----

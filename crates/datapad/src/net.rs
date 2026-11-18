@@ -234,17 +234,18 @@ impl Outbox {
 
     /// Atomic save (tmp + fsync + rename) of `{ "<id>": bool }`.
     pub fn save(&self) -> Result<(), String> {
-        if crate::lifecycle::handed_back() {
-            return Ok(());
-        }
-        let m: BTreeMap<&str, bool> = self
-            .entries
-            .iter()
-            .map(|(k, e)| (k.as_str(), e.value))
-            .collect();
-        let body = serde_json::to_string(&m).map_err(|e| e.to_string())? + "\n";
-        feeds::cache::write_atomic(&self.path, body.as_bytes())
-            .map_err(|e| format!("write {}: {e}", self.path.display()))
+        // Refused (handed back): a silent `Ok`, nothing written.
+        crate::lifecycle::guarded_write(|| {
+            let m: BTreeMap<&str, bool> = self
+                .entries
+                .iter()
+                .map(|(k, e)| (k.as_str(), e.value))
+                .collect();
+            let body = serde_json::to_string(&m).map_err(|e| e.to_string())? + "\n";
+            feeds::cache::write_atomic(&self.path, body.as_bytes())
+                .map_err(|e| format!("write {}: {e}", self.path.display()))
+        })
+        .unwrap_or(Ok(()))
     }
 
     /// The device's view of the mark: the queued value, else the confirmed state.

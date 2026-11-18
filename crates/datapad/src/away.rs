@@ -189,9 +189,14 @@ pub fn stale_away_files(present: &[String], keep: &HashSet<String>) -> Vec<Strin
 /// empty one is a bad round, never a reason to evict); only regular files directly under the
 /// directory, never following symlinks.
 pub fn evict_away(cache_dir: &Path, index: &AwayIndex) {
-    if index.gallery.is_empty() || crate::lifecycle::handed_back() {
+    if index.gallery.is_empty() {
         return;
     }
+    // Refused (handed back): return early, nothing removed.
+    let _ = crate::lifecycle::guarded_remove(|| evict_stale_away(cache_dir, index));
+}
+
+fn evict_stale_away(cache_dir: &Path, index: &AwayIndex) {
     let root = cache_dir.join(AWAY_DIR);
     let Ok(rd) = std::fs::read_dir(&root) else {
         return;

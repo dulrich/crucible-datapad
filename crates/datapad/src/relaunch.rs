@@ -8,8 +8,11 @@
 
 use std::time::Duration;
 
-use crate::lifecycle::usb_log;
-use crate::sysops::{RealOps, SystemOps};
+use crate::lifecycle::USB_LOG;
+use crate::log::line_to;
+use crate::sysops::SystemOps;
+pub use crate::waiter::Vol as Obs;
+use crate::waiter::{self, Step};
 
 pub const VOLUMD: &str = "com.lab126.volumd";
 pub const PIDFILE: &str = "/tmp/datapad-relaunch.pid";
@@ -18,17 +21,6 @@ pub const POLL: Duration = Duration::from_secs(2);
 /// Phase 1 cap: no export within this → the host never took the drive; exit without relaunch.
 pub const EXPORT_WAIT_MS: u64 = 300_000;
 pub const SETTLE_MS: u64 = 5_000;
-
-/// One poll of volumd.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Obs {
-    /// `driveModeState` 1.
-    Exported,
-    /// `driveModeState` 0 and `userstoreIsAvailable` 1.
-    Back,
-    /// A transient (2, 3), 0 without the userstore, a lipc error or an unparsable value.
-    Other,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -61,33 +53,6 @@ pub fn decide(phase: Phase, obs: Obs, elapsed_ms: u64) -> Next {
     }
 }
 
-/// Read volumd once; unknowns are logged and never count as back.
-pub fn observe(ops: &mut dyn SystemOps, log: &dyn Fn(&str)) -> Obs {
-    let dms = match ops.lipc_get(VOLUMD, "driveModeState") {
-        Ok(s) => s,
-        Err(e) => {
-            log(&format!("relaunch: driveModeState: {e}"));
-            return Obs::Other;
-        }
-    };
-    match dms.trim().parse::<u8>() {
-        Ok(1) => Obs::Exported,
-        Ok(0) => match ops.lipc_get(VOLUMD, "userstoreIsAvailable") {
-            Ok(u) if u.trim() == "1" => Obs::Back,
-            Ok(_) => Obs::Other,
-            Err(e) => {
-                log(&format!("relaunch: userstoreIsAvailable: {e}"));
-                Obs::Other
-            }
-        },
-        Ok(_) => Obs::Other,
-        Err(_) => {
-            log(&format!("relaunch: driveModeState unparsable {dms:?}"));
-            Obs::Other
-        }
-    }
-}
-
 /// The waiting loop: true means launch, false means exit without relaunching.
 pub fn wait(
     ops: &mut dyn SystemOps,
@@ -95,80 +60,39 @@ pub fn wait(
     sleep: &mut dyn FnMut(Duration),
     log: &dyn Fn(&str),
 ) -> bool {
-    let mut phase = Phase::WaitExport;
-    let mut since = now_ms();
     log("relaunch: waiting for the host to take the drive");
-    loop {
-        let obs = observe(ops, log);
-        match decide(phase, obs, now_ms().saturating_sub(since)) {
+    waiter::poll_loop(Phase::WaitExport, POLL, now_ms, sleep, |phase, elapsed| {
+        let obs = waiter::volumd(ops, log);
+        match decide(phase, obs, elapsed()) {
             Next::Exit => {
                 log(&format!(
                     "relaunch: no export within {} s; not relaunching",
                     EXPORT_WAIT_MS / 1000
                 ));
-                return false;
+                Step::Done(false)
             }
             Next::Launch => {
                 log("relaunch: storage back and settled; launching");
-                return true;
+                Step::Done(true)
             }
-            Next::Poll(p, changed) => {
-                if changed {
-                    log(&format!("relaunch: {phase:?} -> {p:?}"));
-                    phase = p;
-                    since = now_ms();
-                }
+            Next::Poll(p, true) => {
+                log(&format!("relaunch: {phase:?} -> {p:?}"));
+                Step::Enter(p)
             }
+            Next::Poll(_, false) => Step::Stay,
         }
-        sleep(POLL);
-    }
-}
-
-/// Another live waiter holds the pidfile.
-/// `pidfile` names a live process whose cmdline contains `tag`; a stale pidfile reads as none (the
-/// caller overwrites it).
-pub fn other_waiter_alive(pidfile: &str, tag: &str) -> bool {
-    let Some(pid) = std::fs::read_to_string(pidfile)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-    else {
-        return false;
-    };
-    pid != std::process::id()
-        && std::fs::read(format!("/proc/{pid}/cmdline"))
-            .is_ok_and(|c| String::from_utf8_lossy(&c).contains(tag))
-}
-
-/// Replace this process with the launcher (`exec sh` [`LAUNCHER`]); returns only on failure.
-pub fn exec_launcher(log: &dyn Fn(&str)) -> i32 {
-    use std::os::unix::process::CommandExt;
-    // Replaces this image, so /tmp/datapad is released before the launcher copies over it.
-    let e = std::process::Command::new("sh").arg(LAUNCHER).exec();
-    log(&format!("exec sh {LAUNCHER}: {e}"));
-    1
+    })
 }
 
 pub fn run() -> i32 {
-    if other_waiter_alive(PIDFILE, "relaunch-wait") {
-        usb_log("relaunch: another waiter is live; exiting");
-        return 0;
-    }
-    if let Err(e) = std::fs::write(PIDFILE, format!("{}\n", std::process::id())) {
-        usb_log(&format!("relaunch: pidfile: {e}"));
-    }
-    let t0 = std::time::Instant::now();
-    let go = wait(
-        &mut RealOps,
-        &mut || t0.elapsed().as_millis() as u64,
-        &mut std::thread::sleep,
-        &usb_log,
-    );
-    // exec keeps the pid: a pidfile left behind would name the launcher's shell.
-    let _ = std::fs::remove_file(PIDFILE);
-    if !go {
-        return 0;
-    }
-    exec_launcher(&|m| usb_log(&format!("relaunch: {m}")))
+    waiter::run(
+        PIDFILE,
+        "relaunch-wait",
+        "relaunch",
+        &|m| line_to(USB_LOG, m),
+        &|m| line_to(USB_LOG, &format!("relaunch: {m}")),
+        wait,
+    )
 }
 
 #[cfg(test)]

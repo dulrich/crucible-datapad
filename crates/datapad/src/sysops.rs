@@ -272,23 +272,11 @@ pub struct RealOps;
 
 impl SystemOps for RealOps {
     fn lipc_set(&mut self, publisher: &str, prop: &str, value: &str) -> Result<(), String> {
-        run("lipc-set-prop", &[publisher, prop, value])
+        feeds::wifi::lipc_set(publisher, prop, value)
     }
 
     fn lipc_get(&mut self, publisher: &str, prop: &str) -> Result<String, String> {
-        let o = Command::new("lipc-get-prop")
-            .args([publisher, prop])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|e| format!("lipc-get-prop: {e}"))?;
-        if !o.status.success() {
-            return Err(format!(
-                "lipc-get-prop {publisher} {prop} exited {}",
-                o.status
-            ));
-        }
-        Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+        feeds::wifi::lipc_get(publisher, prop)
     }
 
     fn killall(&mut self, sig: &str, name: &str) -> Result<(), String> {
