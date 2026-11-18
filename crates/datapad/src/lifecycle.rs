@@ -9,10 +9,11 @@ use feeds::cache::now_secs;
 use screen::{Framebuffer, Orientation, Oriented, Screen};
 
 use crate::clock;
-use crate::config::{self, Config, State};
+use crate::config::{self, Config};
 use crate::display::Display;
 use crate::event_loop::session;
 use crate::logf;
+use crate::state::{self, State};
 use crate::sysops::{self, RealOps};
 use crate::usb;
 use crate::watchdog::{clean_marker_path, signal_pid, SIGTERM};
@@ -260,16 +261,17 @@ pub fn run() -> i32 {
     }
     // State loads before the USB mode is set: the Settings override wins for the whole launch,
     // and takeover, `finish()`, the session and the event loop all read this one value.
-    let (state, state_err) = State::load(Path::new(config::STATE_PATH));
-    let (usb_mode, usb_src, usb_warn) = config::resolve_usb(cfg.usb, state.usb_mode.as_deref());
-    if let Some(w) = usb_warn {
-        logf!("{w}");
-    }
-    cfg.usb = usb_mode;
+    let (state, state_err) = State::load(Path::new(state::STATE_PATH));
+    let usb_src = if state.prefs.usb_mode.is_some() {
+        "Override"
+    } else {
+        "Config"
+    };
+    cfg.usb = state.prefs.usb_mode(&cfg);
     usb::set_mode(cfg.usb);
     usb::set_link(usb::start_link(usb::charger_present()));
     logf!(
-        "usb: mode {:?} (from {usb_src:?}), link {:?}",
+        "usb: mode {:?} (from {usb_src}), link {:?}",
         usb::mode(),
         usb::link()
     );

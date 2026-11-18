@@ -16,6 +16,7 @@ mod net;
 mod relaunch;
 mod sched;
 mod session;
+mod state;
 mod store;
 mod suspend;
 mod sysops;

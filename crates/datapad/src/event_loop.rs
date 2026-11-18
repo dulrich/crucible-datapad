@@ -13,7 +13,7 @@ use feeds::cache::{now_secs, Cache};
 use screen::{Screen, UpdateMode, Waveform};
 
 use crate::coalesce;
-use crate::config::{self, Config, State};
+use crate::config::{self, Config};
 use crate::display::{invert_outline, ms_since, target_rect, Display, Timing, HIGHLIGHT_PX};
 use crate::input::{is_power_press, Gesture, Recogniser};
 use crate::lifecycle::{self, beat, STOP};
@@ -21,6 +21,7 @@ use crate::light::Light;
 use crate::logf;
 use crate::net::{self, Job, NetDone, NetHandle, Outbox, RealWifi};
 use crate::session::{state_path, Draw, NetCmd, Req, Session, Wave};
+use crate::state::State;
 use crate::store::DeviceNet;
 use crate::suspend::Suspender;
 use crate::sysops::{self, RealOps};

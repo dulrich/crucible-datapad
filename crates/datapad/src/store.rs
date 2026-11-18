@@ -15,10 +15,11 @@ use ui::{Feed, ReadingIndex, ReadingItem};
 use crate::away::{self, K_AWAY};
 use crate::books::{self, BookStore, GetErr};
 use crate::clock;
-use crate::config::{AwayMode, Config, State, STATE_PATH};
+use crate::config::{AwayMode, Config};
 use crate::lifecycle::beat;
 use crate::logf;
 use crate::net::{self, Fetched, Net};
+use crate::state::{State, STATE_PATH};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 

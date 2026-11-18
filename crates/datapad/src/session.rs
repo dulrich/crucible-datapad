@@ -20,12 +20,13 @@ use crate::away;
 use crate::books::{self, BookStore};
 use crate::clock;
 use crate::coalesce;
-use crate::config::{self, AwayMode, BookAnchor, Config, NoteAnchor, State};
+use crate::config::{AwayMode, Config, UsbMode};
 use crate::light::Light;
 use crate::logf;
 use crate::net::{self, NetDone, Outbox};
 pub use crate::sched::Wave;
 use crate::sched::{RedrawPolicy, Scheduler, Tick};
+use crate::state::{self, BookAnchor, NoteAnchor, Prefs, State};
 use crate::store::{
     classify, evict_images, item_needs_fetch, load_images, K_ASTRO, K_DAILY, K_RATE, K_READING,
     K_WEATHER,
@@ -211,9 +212,9 @@ pub struct Session {
     pub state_path: PathBuf,
     /// The dashboard's selected queue tab (not persisted).
     pub queue_tab: QueueId,
-    /// The Settings overrides as loaded and changed (the orientation, light and away fields of
-    /// this copy are not authoritative; the session's own fields are, see `persist`).
-    pub prefs: State,
+    /// The Settings overrides and reading positions as loaded and changed (orientation, light
+    /// and the away fields are the session's own fields above; `persist` joins the two).
+    pub prefs: Prefs,
 }
 
 impl Session {
@@ -230,7 +231,7 @@ impl Session {
         let mut s = Session {
             cache,
             fonts: Fonts::embedded().with_unsupported(cfg.unsupported_glyphs),
-            sched: Scheduler::new(state.refresh_secs(&cfg)),
+            sched: Scheduler::new(state.prefs.refresh_secs(&cfg)),
             policy: RedrawPolicy::new(cfg.waveforms, cfg.full_refresh_every),
             cfg,
             view: View::Dashboard,
@@ -266,7 +267,7 @@ impl Session {
             away_mode: state.away_mode,
             state_path,
             queue_tab: QueueId::Today,
-            prefs: state.clone(),
+            prefs: state.prefs.clone(),
         };
         s.load_books();
         s
@@ -478,12 +479,7 @@ impl Session {
             .min_by_key(|&i| u64::from(REFRESH_CHOICES_MIN[i]).abs_diff(mins))
             .unwrap_or(0);
         // The USB mode shown is the one for the next launch (override, else the launch value).
-        let usb = self
-            .prefs
-            .usb_mode
-            .as_deref()
-            .and_then(config::UsbMode::parse)
-            .unwrap_or(self.cfg.usb);
+        let usb = self.prefs.usb_mode(&self.cfg);
         SettingsInput {
             away_mode: self.effective_mode().index(),
             light: self.light.selected(),
@@ -492,7 +488,7 @@ impl Session {
             density: self.prefs.density_preset(),
             refresh: refresh as u8,
             suspend: self.suspend_enabled(),
-            usb_mode: u8::from(usb == config::UsbMode::Handback),
+            usb_mode: u8::from(usb == UsbMode::Handback),
             burn_style: self.prefs.burn_style().index(),
         }
     }
@@ -838,15 +834,15 @@ impl Session {
             light: self.light.selected(),
             away_next: self.away_next,
             away_mode: self.away_mode,
-            ..self.prefs.clone()
+            prefs: self.prefs.clone(),
         };
         // State::save itself is silent once storage was handed back to USB.
         match st.save(Path::new(&self.state_path)) {
             Ok(()) => logf!(
                 "state saved: {} book anchors, {} note anchors, {} legacy page memos",
-                st.book_anchors.len(),
-                st.note_anchors.len(),
-                st.pages.len()
+                st.prefs.book_anchors.len(),
+                st.prefs.note_anchors.len(),
+                st.prefs.pages.len()
             ),
             Err(e) => logf!("state save: {e}"),
         }
@@ -1298,8 +1294,12 @@ impl Session {
             }
             Some(Target::SetUsbMode(i)) if *i <= 1 => {
                 // Persisted only: the running session keeps the mode it launched with.
-                let name = if *i == 1 { "handback" } else { "button" };
-                self.prefs.usb_mode = Some(name.to_string());
+                let mode = if *i == 1 {
+                    UsbMode::Handback
+                } else {
+                    UsbMode::Button
+                };
+                self.prefs.usb_mode = Some(mode);
                 self.persist();
                 draw = Some(Wave::Nav);
             }
@@ -1710,7 +1710,7 @@ const IMAGE_RECHECK_SECS: u64 = 5;
 
 /// The config state path (a constant on the device; tests use a temp file).
 pub fn state_path() -> PathBuf {
-    PathBuf::from(config::STATE_PATH)
+    PathBuf::from(state::STATE_PATH)
 }
 
 #[cfg(test)]
@@ -1897,7 +1897,7 @@ mod tests {
         let mut t = session("turnfull");
         let s = &mut t.s;
         s.policy = RedrawPolicy::new(
-            config::Waveforms {
+            crate::config::Waveforms {
                 page_full_every: 1,
                 ..s.cfg.waveforms
             },
@@ -1969,7 +1969,7 @@ mod tests {
             &s.fonts,
             &item,
             Orientation::Landscape,
-            config::READER_DEFAULT,
+            state::READER_DEFAULT,
             &|_| None,
         )
         .page_frame(
@@ -2364,11 +2364,16 @@ mod tests {
         let (st, err) = State::load(&s.state_path);
         assert_eq!(err, None);
         assert_eq!(
-            (st.reader_size, st.density, st.refresh_min, st.suspend),
+            (
+                st.prefs.reader_size,
+                st.prefs.density,
+                st.prefs.refresh_min,
+                st.prefs.suspend
+            ),
             (Some(2), Some(0), Some(15), Some(false))
         );
-        assert_eq!(st.usb_mode.as_deref(), Some("handback"));
-        assert_eq!(st.burn_style, Some(2), "burn style persisted");
+        assert_eq!(st.prefs.usb_mode, Some(UsbMode::Handback));
+        assert_eq!(st.prefs.burn_style, Some(2), "burn style persisted");
         // The Settings frame shows the new values.
         let i = s.settings_input();
         assert_eq!(
@@ -2646,13 +2651,13 @@ mod tests {
             // Turning pages inside the item writes nothing: the file still has page 3's anchor.
             s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(5);
             let on_disk = State::load(&t.dir.join("state.json")).0;
-            let d = on_disk.note_anchor("long").unwrap();
+            let d = on_disk.prefs.note_anchor("long").unwrap();
             assert_eq!((d.block, d.char), a3);
             // Leaving through Settings records the new anchor.
             let a5 = anchor_at(s, 5);
             s.on_tap(Some(&Target::Settings), now, wall, no_drain);
             let d = State::load(&t.dir.join("state.json")).0;
-            let d = d.note_anchor("long").unwrap();
+            let d = d.prefs.note_anchor("long").unwrap();
             assert_eq!((d.block, d.char), a5);
             // Back from Settings lands on the same page; exit with the item open records it too.
             s.on_tap(Some(&Target::Back), now, wall, no_drain);
@@ -2723,7 +2728,7 @@ mod tests {
         let mut t = session("pageclamp");
         let s = &mut t.s;
         cache_long_item(s, "short", 60);
-        s.prefs.remember_page(config::PageMemo {
+        s.prefs.remember_page(state::PageMemo {
             id: "short".into(),
             page: 500,
             orientation: Orientation::Portrait,
@@ -2745,7 +2750,7 @@ mod tests {
         let s = &mut t.s;
         let wall = now_secs();
         cache_long_item(s, "long", 60);
-        let memo = |o, preset| config::PageMemo {
+        let memo = |o, preset| state::PageMemo {
             id: "long".into(),
             page: 3,
             orientation: o,
@@ -2796,8 +2801,12 @@ mod tests {
         // An unrelated save writes the memos back unchanged.
         s2.on_tap(Some(&Target::Light(1)), now, wall, no_drain);
         let (st, _) = State::load(&path);
-        assert_eq!(st.pages.len(), 2, "memos intact after an unrelated save");
-        assert!(st.note_anchors.is_empty());
+        assert_eq!(
+            st.prefs.pages.len(),
+            2,
+            "memos intact after an unrelated save"
+        );
+        assert!(st.prefs.note_anchors.is_empty());
         // Restart: still intact until that item's first open.
         let mut s3 = relaunch(&t);
         assert_eq!(s3.prefs.pages.len(), 2);
@@ -2806,10 +2815,18 @@ mod tests {
         assert_eq!(item_page(&s3), 3);
         let (st, _) = State::load(&path);
         assert_eq!(
-            st.pages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            st.prefs
+                .pages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
             ["x"]
         );
-        assert_eq!(st.note_anchors.len(), 1, "converted and saved at once");
+        assert_eq!(
+            st.prefs.note_anchors.len(),
+            1,
+            "converted and saved at once"
+        );
     }
 
     #[test]
