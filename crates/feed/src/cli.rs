@@ -6,7 +6,7 @@ use crate::annotate::{
 use crate::bundle::{default_sources, parse_source, Source};
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL] [--gallery DIR] [--books DIR] [--source SPEC]...\n\
+pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL] [--gallery DIR] [--books DIR] [--quote-window N] [--source SPEC]...\n\
 \x20      datapad-feed probe-books [--books DIR]\n\
 \x20      datapad-feed image-trial SRC... --out DIR\n\
 \x20      datapad-feed annotate [--gallery DIR] [--bind ADDR:PORT] [--llm-url URL] [--llm-model NAME]\n\
@@ -16,7 +16,7 @@ Serves the unread reading lists from the crucible-vault daemon as bearer-authent
 the Kindle datapad: GET /reading/index.json and GET /reading/<id>.json, and\n\
 POST /reading/<id>/read {\"read\":true|false} (writes the note's `read` frontmatter through the daemon),\n\
 GET /fleet.json (a short Command Center fleet summary, cached 30 s), and the away-screen assets\n\
-GET /away/index.json (gallery entries + 3-2-1 quotes) and GET /away/<id>/<portrait|landscape>.pgm,\n\
+GET /away/index.json (gallery entries + 3-2-1 quotes from daily notes and <vault>/quotes/<collection>/<yyyy-mm-dd>.md) and GET /away/<id>/<portrait|landscape>.pgm,\n\
 and the EPUB library GET /books/index.json, /books/<id>/<rev>/book.json, /books/<id>/<rev>/<n>.json and\n\
 /books/<id>/<rev>/img/<n>.pgm (rev-pinned: a stale rev is 404).\n\
 \n\
@@ -36,6 +36,7 @@ and the EPUB library GET /books/index.json, /books/<id>/<rev>/book.json, /books/
   --fleet-url URL  Command Center fleet endpoint (default http://127.0.0.1:4730/api/fleet)\n\
   --gallery DIR    away gallery images, png/jpg/webp/gif or panel-sized P5 pgm, first 48 by name\n\
                    (default $HOME/Pictures/datapad-gallery; missing = empty gallery)\n\
+  --quote-window N  quotes served per day from the merged pool, rotating daily (default 120; 0 = all)\n\
   --books DIR      EPUB library dir (default ~/books/epub;\n\
                    missing or unreadable = empty books index)\n\
   probe-books      parse every EPUB in --books and print per book: sections, chars, images, TOC entries,\n\
@@ -84,6 +85,7 @@ pub struct ServeOpts {
     pub fleet_url: String,
     pub gallery: PathBuf,
     pub books: PathBuf,
+    pub quote_window: usize,
 }
 
 /// Process environment the defaults derive from.
@@ -222,6 +224,7 @@ const SERVE_FLAGS: &[&str] = &[
     "--fleet-url",
     "--gallery",
     "--books",
+    "--quote-window",
     "--source",
 ];
 const PROBE_VIEWS_FLAGS: &[&str] = &["--socket", "--source"];
@@ -284,9 +287,15 @@ fn parse_probe_views(rest: &[String], env: &Env) -> Result<Action, String> {
 }
 
 /// `serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL]
-/// [--gallery DIR] [--books DIR] [--source SPEC]...`.
+/// [--gallery DIR] [--books DIR] [--quote-window N] [--source SPEC]...`.
 fn parse_serve(rest: &[String], env: &Env) -> Result<Action, String> {
     let f = parse_flags(rest, SERVE_FLAGS, &|a| format!("unknown argument {a:?}"))?;
+    let quote_window = match f.get("--quote-window") {
+        None => crate::away::DEFAULT_QUOTE_WINDOW,
+        Some(n) => n
+            .parse::<usize>()
+            .map_err(|_| "--quote-window needs a non-negative integer".to_string())?,
+    };
     Ok(Action::Serve(ServeOpts {
         sources: f.sources_or_default(),
         bind: f.get("--bind").unwrap_or_else(|| DEFAULT_BIND.to_string()),
@@ -309,6 +318,7 @@ fn parse_serve(rest: &[String], env: &Env) -> Result<Action, String> {
         books: f
             .get("--books")
             .map_or_else(|| crate::books::DEFAULT_BOOKS_DIR.into(), PathBuf::from),
+        quote_window,
     }))
 }
 
@@ -402,6 +412,30 @@ mod tests {
         assert_eq!(o.vault, Some("/v".into()));
         assert_eq!(o.token_file, PathBuf::from("/t"));
         assert_eq!(o.socket, PathBuf::from("/s"));
+    }
+
+    #[test]
+    fn quote_window_flag() {
+        let get = |a: &[&str]| decide(&v(a), &env());
+        let Ok(Action::Serve(o)) = get(&["serve"]) else {
+            panic!()
+        };
+        assert_eq!(o.quote_window, 120);
+        let Ok(Action::Serve(o)) = get(&["serve", "--quote-window", "7"]) else {
+            panic!()
+        };
+        assert_eq!(o.quote_window, 7);
+        let Ok(Action::Serve(o)) = get(&["serve", "--quote-window", "0"]) else {
+            panic!()
+        };
+        assert_eq!(o.quote_window, 0);
+        for bad in ["-1", "abc", "", "1.5"] {
+            assert_eq!(
+                get(&["serve", "--quote-window", bad]),
+                Err("--quote-window needs a non-negative integer".to_string()),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

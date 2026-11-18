@@ -5,6 +5,7 @@
 use crate::bundle::{encode_pgm_with, item_id, item_rev, EncodeOpts, Fit};
 use crate::manifest::DEFAULT_CROP;
 pub use crate::manifest::{read_manifest, GALLERY_MANIFEST};
+use crate::timeutil::{local_day, local_utc_offset};
 use crate::util::{stamp, Stamp};
 use feeds::models::{AwayIndex, GalleryEntry, Orientation, Quote};
 use std::collections::{HashMap, HashSet};
@@ -19,7 +20,10 @@ pub use gallery::{
     build_gallery, encode_for, encode_landscape, gallery_files, pgm_header, rotate_pgm,
     GalleryCache, MAX_GALLERY, MAX_GALLERY_BYTES,
 };
-use quotes::vault_quotes;
+pub use quotes::{dedupe_key, quote_window, vault_quotes, QuoteScan};
+
+/// Default `--quote-window`: quotes served per day from the merged pool (0 = all).
+pub const DEFAULT_QUOTE_WINDOW: usize = 120;
 
 /// How often the away builder rebuilds (gallery stamps + quote notes; cheap when unchanged).
 pub const AWAY_POLL: Duration = Duration::from_secs(60);
@@ -66,6 +70,7 @@ pub struct AwayBuilder {
     cache: GalleryCache,
     prev: Option<Arc<Away>>,
     stale: bool,
+    quote_window: usize,
 }
 
 impl AwayBuilder {
@@ -75,11 +80,26 @@ impl AwayBuilder {
             cache: GalleryCache::default(),
             prev: None,
             stale: false,
+            quote_window: DEFAULT_QUOTE_WINDOW,
         }
     }
 
-    /// One round; returns the snapshot to publish.
+    /// Serves `n` quotes per day from the pool (0 = all).
+    pub fn with_quote_window(mut self, n: usize) -> AwayBuilder {
+        self.quote_window = n;
+        self
+    }
+
+    /// One round on the host's current local day; returns the snapshot to publish.
     pub fn step(&mut self, vault: Option<&Path>) -> Arc<Away> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.step_on(vault, local_day(now, local_utc_offset(now)))
+    }
+
+    /// One round for local day number `day` (the quote window's rotation).
+    pub fn step_on(&mut self, vault: Option<&Path>, day: i64) -> Arc<Away> {
         let (gallery, images) = build_gallery(&self.gallery_dir, &mut self.cache);
         let scan = vault.map(vault_quotes);
         let prev_quotes = self.prev.as_ref().map_or(0, |p| p.index.quotes.len());
@@ -98,7 +118,7 @@ impl AwayBuilder {
         self.stale = keep;
         let quotes = match (&scan, keep, &self.prev) {
             (_, true, Some(p)) => p.index.quotes.clone(),
-            (Some(s), ..) => s.quotes.clone(),
+            (Some(s), ..) => quote_window(&s.quotes, self.quote_window, day),
             _ => Vec::new(),
         };
         let a = assemble(gallery, quotes, images);
@@ -109,8 +129,9 @@ impl AwayBuilder {
         if changed {
             if let Some(s) = scan.as_ref().filter(|_| !keep) {
                 eprintln!(
-                    "datapad-feed: quotes: {} extracted, {} skipped from {} notes",
+                    "datapad-feed: quotes: {} in pool, {} served, {} skipped from {} notes",
                     s.quotes.len(),
+                    quote_window(&s.quotes, self.quote_window, day).len(),
                     s.skipped,
                     s.notes
                 );
@@ -137,8 +158,9 @@ pub fn run_builder(
     mut vault: impl FnMut() -> Option<PathBuf>,
     slot: AwaySlot,
     every: Duration,
+    quote_window: usize,
 ) {
-    let mut builder = AwayBuilder::new(gallery_dir);
+    let mut builder = AwayBuilder::new(gallery_dir).with_quote_window(quote_window);
     loop {
         let v = vault();
         let a = builder.step(v.as_deref());
@@ -187,6 +209,22 @@ mod tests {
         let r = b.step(Some(&v));
         assert_eq!(r.index.quotes.len(), 1);
         assert_eq!(r.index.quotes[0].who, "Z");
+        // the window rotates by day and keeps the previous windowed list when a scan is empty
+        let many: String = (0..6)
+            .map(|i| format!("I.\n\n**W{i}** on x:\n\n“q{i}”\n\n"))
+            .collect();
+        fs::write(
+            v.join("daily/day/2026-01-01/3-2-1 N.md"),
+            format!("## 2 QUOTES FROM OTHERS\n\n{many}"),
+        )
+        .unwrap();
+        let mut w = AwayBuilder::new(g.clone()).with_quote_window(2);
+        let whos =
+            |a: &Away| -> Vec<String> { a.index.quotes.iter().map(|q| q.who.clone()).collect() };
+        assert_eq!(whos(&w.step_on(Some(&v), 0)), ["W0", "W1"]);
+        assert_eq!(whos(&w.step_on(Some(&v), 0)), ["W0", "W1"]);
+        assert_eq!(whos(&w.step_on(Some(&v), 1)), ["W2", "W3"]);
+        assert_eq!(whos(&w.step_on(Some(&empty), 2)), ["W2", "W3"]);
         // never any quotes: stays empty
         assert!(AwayBuilder::new(g).step(None).index.quotes.is_empty());
     }
