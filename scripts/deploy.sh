@@ -26,12 +26,12 @@ Refuses (non-zero) when none is mounted. Never unmounts or powers off anything.
 USAGE
     exit 0 ;;
 esac
-# tool-scoped build id: last commit touching the repo root, plus -dirty if modified
+# tool-scoped build id: last commit touching the repo root outside the control-plane paths, plus -dirty if a non-excluded tracked file is modified
 build_id() {
   root=$(dirname "$0")/..
-  id=$(git -C "$root" --no-optional-locks log -1 --format=%H -- . 2>/dev/null) || id=
+  id=$(git -C "$root" --no-optional-locks log -1 --format=%H -- . ':(exclude)plans' ':(exclude)references' ':(exclude,glob)**/FEEDBACK.md' ':(exclude,glob)**/INITIATIVE.md' 2>/dev/null) || id=
   [ -n "$id" ] || id=unknown
-  if [ "$id" != unknown ] && [ -n "$(git -C "$root" --no-optional-locks status --porcelain --untracked-files=no -- . 2>/dev/null)" ]; then id=$id-dirty; fi
+  if [ "$id" != unknown ] && [ -n "$(git -C "$root" --no-optional-locks status --porcelain --untracked-files=no -- . ':(exclude)plans' ':(exclude)references' ':(exclude,glob)**/FEEDBACK.md' ':(exclude,glob)**/INITIATIVE.md' 2>/dev/null)" ]; then id=$id-dirty; fi
   echo "$id"
 }
 case "${1:-}" in
