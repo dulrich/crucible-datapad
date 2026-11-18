@@ -1,11 +1,11 @@
 mod common;
 
-use common::{busy_input, fixtures, ids, idx_feed, none, reading_item, tab_input, L, P};
+use common::{busy_input, fixtures, ids, idx_feed, reading_item, tab_input, L, P};
 use screen::Rect;
 use std::collections::BTreeMap;
 use ui::{
-    away, bookshelf_index, busy_rects, dashboard, hit_test, reading_index, CardId, Feed, Fonts,
-    Frame, ItemLayout, ItemNav, QueueId, Target, UsbControl, HEIGHT, WIDTH,
+    away, bookshelf_index, busy_rects, dashboard, hit_test, reading_index, BarNav, CardId, Feed,
+    Fonts, Frame, IndexMarks, ItemLayout, QueueId, Target, UsbControl, HEIGHT, WIDTH,
 };
 
 fn fnv1a(data: &[u8]) -> u64 {
@@ -123,16 +123,7 @@ fn dashboard_hit_testing() {
 #[test]
 fn reading_index_hit_testing() {
     let f = Fonts::embedded();
-    let fr = reading_index(
-        &f,
-        &idx_feed(12),
-        None,
-        0,
-        P,
-        &none(),
-        None,
-        &Default::default(),
-    );
+    let fr = reading_index(&f, &idx_feed(12), None, 0, P, &IndexMarks::default());
     let pages = fr.pages;
     assert_eq!(pages, 2);
     let rows: Vec<_> = fr
@@ -151,16 +142,7 @@ fn reading_index_hit_testing() {
     assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
     assert_eq!(hit_test(&fr, 1000, 80), Some(Target::Exit));
     // Page 2 lists the rest; out-of-range pages clamp.
-    let fr2 = reading_index(
-        &f,
-        &idx_feed(12),
-        None,
-        99,
-        P,
-        &none(),
-        None,
-        &Default::default(),
-    );
+    let fr2 = reading_index(&f, &idx_feed(12), None, 99, P, &IndexMarks::default());
     let ids: Vec<_> = fr2
         .targets
         .iter()
@@ -173,33 +155,15 @@ fn reading_index_hit_testing() {
         })
         .collect();
     assert_eq!(ids, ["item-7", "item-8", "item-9", "item-10", "item-11"]);
-    let empty_pages = reading_index(
-        &f,
-        &Feed::Missing(None),
-        None,
-        0,
-        P,
-        &none(),
-        None,
-        &Default::default(),
-    )
-    .pages;
+    let empty_pages =
+        reading_index(&f, &Feed::Missing(None), None, 0, P, &IndexMarks::default()).pages;
     assert_eq!(empty_pages, 1);
 }
 
 #[test]
 fn reading_index_landscape_margins_turn_pages() {
     let f = Fonts::embedded();
-    let fr = reading_index(
-        &f,
-        &idx_feed(12),
-        None,
-        0,
-        L,
-        &none(),
-        None,
-        &Default::default(),
-    );
+    let fr = reading_index(&f, &idx_feed(12), None, 0, L, &IndexMarks::default());
     let row = fr
         .targets
         .iter()
@@ -449,16 +413,7 @@ fn landscape_reader_paginates() {
     assert_eq!(fr.size(), (1448, 1072));
     assert_eq!(hit_test(&fr, 100, 600), Some(Target::PrevPage));
     assert_eq!(hit_test(&fr, 1300, 600), Some(Target::NextPage));
-    let ix = reading_index(
-        &f,
-        &idx_feed(12),
-        None,
-        0,
-        L,
-        &none(),
-        None,
-        &Default::default(),
-    );
+    let ix = reading_index(&f, &idx_feed(12), None, 0, L, &IndexMarks::default());
     let ipages = ix.pages;
     assert_eq!(ipages, 3);
     let rows = ix
@@ -543,7 +498,7 @@ fn mark_read_target_and_states() {
                     &f,
                     page,
                     marked,
-                    &ItemNav::default(),
+                    &BarNav::default(),
                 );
                 let (r, _) = fr
                     .targets
@@ -567,17 +522,7 @@ fn mark_read_target_and_states() {
 fn read_set_filters_index_and_page_count() {
     let f = Fonts::embedded();
     // Portrait fits 7 rows per page: 8 items = 2 pages, minus one read = 1 page.
-    let full = reading_index(
-        &f,
-        &idx_feed(8),
-        None,
-        0,
-        P,
-        &none(),
-        None,
-        &Default::default(),
-    )
-    .pages;
+    let full = reading_index(&f, &idx_feed(8), None, 0, P, &IndexMarks::default()).pages;
     assert_eq!(full, 2);
     let fr = reading_index(
         &f,
@@ -585,9 +530,10 @@ fn read_set_filters_index_and_page_count() {
         None,
         0,
         P,
-        &ids(&["item-3"]),
-        None,
-        &Default::default(),
+        &IndexMarks {
+            read: ids(&["item-3"]),
+            ..Default::default()
+        },
     );
     let filtered = fr.pages;
     assert_eq!(filtered, 1);
@@ -606,9 +552,10 @@ fn read_set_filters_index_and_page_count() {
         None,
         0,
         P,
-        &ids(&["nope"]),
-        None,
-        &Default::default(),
+        &IndexMarks {
+            read: ids(&["nope"]),
+            ..Default::default()
+        },
     )
     .pages;
     assert_eq!(same, 2);
@@ -617,25 +564,17 @@ fn read_set_filters_index_and_page_count() {
 #[test]
 fn pending_row_is_drawn_busy_only_for_that_row() {
     let f = Fonts::embedded();
-    let plain = reading_index(
-        &f,
-        &idx_feed(12),
-        None,
-        0,
-        P,
-        &none(),
-        None,
-        &Default::default(),
-    );
+    let plain = reading_index(&f, &idx_feed(12), None, 0, P, &IndexMarks::default());
     let pend = reading_index(
         &f,
         &idx_feed(12),
         None,
         0,
         P,
-        &none(),
-        Some("item-1"),
-        &Default::default(),
+        &IndexMarks {
+            pending: Some("item-1".to_string()),
+            ..Default::default()
+        },
     );
     let unknown = reading_index(
         &f,
@@ -643,9 +582,10 @@ fn pending_row_is_drawn_busy_only_for_that_row() {
         None,
         0,
         P,
-        &none(),
-        Some("nope"),
-        &Default::default(),
+        &IndexMarks {
+            pending: Some("nope".to_string()),
+            ..Default::default()
+        },
     );
     assert_ne!(hash(&plain), hash(&pend));
     assert_eq!(hash(&plain), hash(&unknown));
@@ -677,7 +617,7 @@ fn index_short_titles_pack_tighter_rows() {
         fetched_at: 0,
         age_secs: 5,
     });
-    let fr = reading_index(&f, &feed, None, 0, P, &none(), None, &Default::default());
+    let fr = reading_index(&f, &feed, None, 0, P, &IndexMarks::default());
     let pages = fr.pages;
     let rows: Vec<_> = fr
         .targets
@@ -699,7 +639,7 @@ fn index_short_titles_pack_tighter_rows() {
         }
     }
     // Page 2 holds the remaining four.
-    let fr2 = reading_index(&f, &feed, None, 1, P, &none(), None, &Default::default());
+    let fr2 = reading_index(&f, &feed, None, 1, P, &IndexMarks::default());
     let n = fr2
         .targets
         .iter()
@@ -884,7 +824,7 @@ fn rows_of(fr: &Frame) -> Vec<String> {
 fn queue_index_lists_one_queue_with_a_counted_header() {
     let f = Fonts::embedded();
     let feed = idx_feed(40);
-    let all = reading_index(&f, &feed, None, 0, P, &none(), None, &Default::default());
+    let all = reading_index(&f, &feed, None, 0, P, &IndexMarks::default());
     // `None` is today's list: every entry, in index order.
     assert_eq!(rows_of(&all).first().map(String::as_str), Some("item-0"));
     let today = reading_index(
@@ -893,9 +833,7 @@ fn queue_index_lists_one_queue_with_a_counted_header() {
         Some(QueueId::Today),
         0,
         P,
-        &none(),
-        None,
-        &Default::default(),
+        &IndexMarks::default(),
     );
     // i % 5 in {0, 1} are today's entries
     assert_eq!(&rows_of(&today)[..3], ["item-0", "item-1", "item-5"]);
@@ -905,9 +843,7 @@ fn queue_index_lists_one_queue_with_a_counted_header() {
         Some(QueueId::Works),
         0,
         P,
-        &none(),
-        None,
-        &Default::default(),
+        &IndexMarks::default(),
     );
     assert_eq!(&rows_of(&works)[..2], ["item-2", "item-7"]);
     // read items drop out of the list
@@ -917,9 +853,10 @@ fn queue_index_lists_one_queue_with_a_counted_header() {
         Some(QueueId::Today),
         0,
         P,
-        &ids(&["item-0"]),
-        None,
-        &Default::default(),
+        &IndexMarks {
+            read: ids(&["item-0"]),
+            ..Default::default()
+        },
     );
     assert_eq!(rows_of(&read)[0], "item-1");
     // the Bookshelf has no index entries
@@ -929,9 +866,7 @@ fn queue_index_lists_one_queue_with_a_counted_header() {
         Some(QueueId::Bookshelf),
         0,
         P,
-        &none(),
-        None,
-        &Default::default(),
+        &IndexMarks::default(),
     );
     assert!(rows_of(&shelf).is_empty());
     assert_ne!(hash(&today), hash(&works));
@@ -1030,7 +965,7 @@ fn reader_bar_targets_and_disabled_ends() {
             &f,
             1,
             false,
-            &ItemNav::default(),
+            &BarNav::default(),
         );
         assert!(!dflt
             .targets
@@ -1041,14 +976,14 @@ fn reader_bar_targets_and_disabled_ends() {
 }
 
 /// The control bar draws only in the chrome bands: with Medium text, frames that differ only in
-/// `ItemNav` (disabled vs enabled ends, with and without the position) have identical pixels
+/// `BarNav` (disabled vs enabled ends, with and without the position) have identical pixels
 /// across the body band `BODY_TOP..h - BODY_FOOT`, and the bar does change the bottom band.
 #[test]
 fn reader_bar_leaves_the_body_untouched() {
     let f = Fonts::embedded();
     let item = common::item("Three page item", 30);
     for o in [P, L] {
-        let off = ItemNav::default();
+        let off = BarNav::default();
         let on = common::nav(50);
         let layout = ItemLayout::new(&f, &item, o, 1, &|_| None);
         for page in 0..layout.page_count() {

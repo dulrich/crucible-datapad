@@ -2,6 +2,7 @@
 //! Everything here is a pure function from models to a [`Frame`] (surface + dynamic rects + hit targets).
 
 mod away;
+mod canvas;
 mod controls;
 mod dashboard;
 mod gauge;
@@ -27,8 +28,8 @@ pub use feeds::models::{
 };
 pub use gauge::BurnStyle;
 pub use reader::{
-    bookshelf_index, note_page, parse_pgm, reading_index, toc_index, BookNav, Gray, ItemLayout,
-    ItemNav,
+    bookshelf_index, note_page, parse_pgm, reading_index, toc_index, BarNav, Gray, IndexMarks,
+    ItemLayout,
 };
 pub use settings::{settings, SettingsInput};
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
@@ -206,6 +207,14 @@ impl<T> Feed<T> {
         }
     }
 
+    /// The reason a missing feed gave, if any.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Feed::Missing(Some(m)) => Some(m.as_str()),
+            _ => None,
+        }
+    }
+
     /// Short status note: `None` when fresh, "stale · 2 h" when stale, "unavailable" when missing.
     pub fn note(&self) -> Option<String> {
         match self {
@@ -282,3 +291,21 @@ pub const MONTHS: [&str; 12] = [
     "November",
     "December",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feed_reason_is_only_a_missing_feeds_message() {
+        let missing: Feed<u8> = Feed::Missing(Some("timeout".into()));
+        assert_eq!(missing.reason(), Some("timeout"));
+        assert_eq!(Feed::<u8>::Missing(None).reason(), None);
+        let fresh = Feed::Fresh(Cached {
+            value: 1u8,
+            fetched_at: 0,
+            age_secs: 0,
+        });
+        assert_eq!(fresh.reason(), None);
+    }
+}

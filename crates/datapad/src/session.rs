@@ -11,9 +11,9 @@ use feeds::cache::{now_secs, Cache};
 use feeds::models::{item_key, Book};
 use screen::{Orientation, Rect};
 use ui::{
-    Astro, AwayContent, CardId, Daily, DashboardInput, DeviceStatus, Feed, Fonts, Forecast, Frame,
-    ItemLayout, ItemNav, QueueId, RateLimits, ReadingIndex, ReadingItem, SettingsInput, Target,
-    REFRESH_CHOICES_MIN,
+    Astro, AwayContent, BarNav, CardId, Daily, DashboardInput, DeviceStatus, Feed, Fonts, Forecast,
+    Frame, IndexMarks, ItemLayout, QueueId, RateLimits, ReadingIndex, ReadingItem, SettingsInput,
+    Target, REFRESH_CHOICES_MIN,
 };
 
 use crate::away;
@@ -404,18 +404,18 @@ impl Session {
     /// The reader bar state of the open item: neighbours in its queue's filtered order. An item
     /// that is not in the queue at all (the index refreshed it away) has neither neighbour and
     /// no position.
-    fn item_nav(&self, queue: QueueId, id: &str, now: u64, progress: Option<u8>) -> ItemNav {
+    fn item_nav(&self, queue: QueueId, id: &str, now: u64, progress: Option<u8>) -> BarNav {
         let order = self.queue_order(queue, Some(id), now);
         match order.iter().position(|x| x == id) {
-            Some(i) => ItemNav {
+            Some(i) => BarNav {
                 prev: i > 0,
                 next: i + 1 < order.len(),
                 position: Some((i + 1, order.len())),
                 progress,
             },
-            None => ItemNav {
+            None => BarNav {
                 progress,
-                ..ItemNav::default()
+                ..BarNav::default()
             },
         }
     }
@@ -448,9 +448,11 @@ impl Session {
             Some(queue),
             page,
             self.orientation,
-            &self.read_set(),
-            self.pending.as_deref(),
-            &self.note_progress(),
+            &IndexMarks {
+                read: self.read_set(),
+                pending: self.pending.clone(),
+                progress: self.note_progress(),
+            },
         )
     }
 
@@ -1551,10 +1553,10 @@ impl Session {
             unreachable!("section laid out by settle_book")
         };
         let n = bk.book.sections.len();
-        let nav = ui::BookNav {
-            prev_section: *section > 0,
-            next_section: (*section as usize) + 1 < n,
-            label: format!("{}/{}", section + 1, n),
+        let nav = BarNav {
+            prev: *section > 0,
+            next: (*section as usize) + 1 < n,
+            position: Some((*section as usize + 1, n)),
             progress: Some(bk.percent(*section, &s.layout, *page)),
         };
         s.layout.book_frame(&self.fonts, *page, &nav)
@@ -1974,9 +1976,9 @@ mod tests {
             &s.fonts,
             0,
             false,
-            &ItemNav {
+            &BarNav {
                 progress: Some(0),
-                ..ItemNav::default()
+                ..BarNav::default()
             },
         );
         assert_eq!(f.surface.data(), fresh.surface.data());
@@ -3473,10 +3475,10 @@ mod tests {
         assert_eq!(at(s), (1, 0));
         // Book-wide: the whole first section over the total.
         let want = percent(chars_of(&secs[0]) as u64, total as u64);
-        let nav = ui::BookNav {
-            prev_section: true,
-            next_section: false,
-            label: "2/2".into(),
+        let nav = BarNav {
+            prev: true,
+            next: false,
+            position: Some((2, 2)),
             progress: Some(want),
         };
         let fresh = sec_layout(s).book_frame(&s.fonts, 0, &nav);
@@ -3498,9 +3500,9 @@ mod tests {
         goto_page(s, 4);
         let expect = frac_percent(s.layout.as_ref().unwrap().progress(4));
         assert!(expect > 0);
-        let nav = ItemNav {
+        let nav = BarNav {
             progress: Some(expect),
-            ..ItemNav::default()
+            ..BarNav::default()
         };
         let fresh = s
             .layout

@@ -1,48 +1,38 @@
 //! Away screen: a static frame shown while the power key has put the session away.
 
+use crate::canvas::Canvas;
 use crate::text::{Fonts, Weight};
 use crate::{size, Frame, Orientation};
 use feeds::models::{Quote, Region};
-use screen::Surface;
 
 use crate::reader::parse_pgm;
 
 /// "Away" plus the return hint and the time the session was left (e.g. "14:05"). No targets and no
 /// dynamic rects: the frame is drawn once and left on the panel.
 pub fn away(fonts: &Fonts, orientation: Orientation, left_at: &str) -> Frame {
-    let (w, h) = size(orientation);
-    let mut s = Surface::new(w, h, 255);
-    let (wi, hi) = (w as i32, h as i32);
+    let mut c = Canvas::new(fonts, orientation);
+    let (wi, hi) = (c.s.width() as i32, c.s.height() as i32);
     let mid = hi / 2;
-    let centre = |s: &mut Surface, wt: Weight, t: &str, px: f32, y: i32, g: u8| {
-        let t = fonts.ellipsize(wt, t, px, wi - 80);
-        let tw = fonts.measure(wt, &t, px);
-        fonts.draw(s, wt, &t, px, (wi - tw) / 2, y, g);
-    };
-    centre(&mut s, Weight::Bold, "Away", 120.0, mid - 40, 0);
-    centre(
-        &mut s,
+    c.fit_mid(Weight::Bold, "Away", 120.0, wi, mid - 40, wi - 80, 0);
+    c.fit_mid(
         Weight::Medium,
         "Press power to return",
         40.0,
+        wi,
         mid + 40,
+        wi - 80,
         0x30,
     );
-    centre(
-        &mut s,
+    c.fit_mid(
         Weight::Regular,
         &format!("Left at {left_at}"),
         32.0,
+        wi,
         mid + 100,
+        wi - 80,
         0x50,
     );
-    Frame {
-        orientation,
-        surface: s,
-        dynamic: Vec::new(),
-        targets: Vec::new(),
-        pages: 1,
-    }
+    c.finish(Vec::new(), 1)
 }
 
 /// What the away frame draws besides the "Left at" line. Both `None` is the plain `none` frame
@@ -224,16 +214,11 @@ pub fn away_with(
     if image.is_none() && quote.is_none() {
         return away(fonts, orientation, left_at);
     }
-    let mut s = Surface::new(w, h, 255);
+    let mut c = Canvas::new(fonts, orientation);
     let (wi, hi) = (w as i32, h as i32);
     if let Some((iw, ih, px)) = image {
-        s.blit(px, iw, ih, 0, 0);
+        c.s.blit(px, iw, ih, 0, 0);
     }
-    let centre = |s: &mut Surface, wt: Weight, t: &str, px: f32, y: i32, g: u8| {
-        let t = fonts.ellipsize(wt, t, px, wi - 80);
-        let tw = fonts.measure(wt, &t, px);
-        fonts.draw(s, wt, &t, px, (wi - tw) / 2, y, g);
-    };
     let left = format!("Left at {left_at}");
     // Only a region quote moves the chip; everything else keeps it at the bottom.
     let usable = match (&content.quote_box, &quote) {
@@ -252,7 +237,7 @@ pub fn away_with(
         };
         let cx = (wi - cw) / 2;
         let (ow, oh) = (cw + 2 * CHIP_FADE, ch + 2 * CHIP_FADE);
-        s.blend_coverage(
+        c.s.blend_coverage(
             &fade_box(ow, oh, CHIP_FADE),
             ow as u32,
             oh as u32,
@@ -260,13 +245,13 @@ pub fn away_with(
             cy - CHIP_FADE,
             255,
         );
-        fonts.draw(&mut s, Weight::Regular, &left, 32.0, cx + 24, cy + 38, 0x30);
+        c.text(Weight::Regular, &left, 32.0, cx + 24, cy + 38, 0x30);
     } else {
         let y = match side {
             ChipSide::Top => 78,
             ChipSide::Bottom => hi - 60,
         };
-        centre(&mut s, Weight::Regular, &left, 32.0, y, 0x50);
+        c.fit_mid(Weight::Regular, &left, 32.0, wi, y, wi - 80, 0x50);
     }
     if let Some((q, (tw, max_lines))) = quote {
         let mut lines = fonts.wrap(Weight::Medium, q.text.trim(), QUOTE_PX, tw);
@@ -307,41 +292,31 @@ pub fn away_with(
             let ox = ox0.min(wi - ow).max(0);
             cx2 += 2 * (ox - ox0);
             let oy = top - BOX_PAD - FADE;
-            s.blend_coverage(&fade_box(ow, oh, FADE), ow as u32, oh as u32, ox, oy, 255);
+            c.s.blend_coverage(&fade_box(ow, oh, FADE), ow as u32, oh as u32, ox, oy, 255);
         }
-        let qcentre = |s: &mut Surface, wt: Weight, t: &str, px: f32, y: i32, g: u8| {
-            let t = fonts.ellipsize(wt, t, px, wi - 80);
-            let tw = fonts.measure(wt, &t, px);
-            fonts.draw(s, wt, &t, px, (cx2 - tw) / 2, y, g);
-        };
         let mut y = top + 50;
         for l in &lines {
-            qcentre(&mut s, Weight::Medium, l, QUOTE_PX, y, 0);
+            c.fit_mid(Weight::Medium, l, QUOTE_PX, cx2, y, wi - 80, 0);
             y += QUOTE_LH;
         }
         y += 4;
         if !q.who.trim().is_empty() {
-            qcentre(
-                &mut s,
+            c.fit_mid(
                 Weight::Medium,
                 &format!("— {}", q.who.trim()),
                 WHO_PX,
+                cx2,
                 y + 20,
+                wi - 80,
                 0x30,
             );
         }
         if let Some(src) = source {
             let src = fonts.ellipsize(Weight::Regular, src, SRC_PX, tw);
-            qcentre(&mut s, Weight::Regular, &src, SRC_PX, y + 60, 0x50);
+            c.fit_mid(Weight::Regular, &src, SRC_PX, cx2, y + 60, wi - 80, 0x50);
         }
     }
-    Frame {
-        orientation,
-        surface: s,
-        dynamic: Vec::new(),
-        targets: Vec::new(),
-        pages: 1,
-    }
+    c.finish(Vec::new(), 1)
 }
 
 /// White coverage of a `w` x `h` box whose outer `band` pixels ramp linearly from almost clear at

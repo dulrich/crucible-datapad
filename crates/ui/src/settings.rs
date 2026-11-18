@@ -1,12 +1,11 @@
 //! The Settings frame: one segmented control per setting. Pure drawing + hit targets; each
 //! segment's target carries its index, and the device applies it.
 
-use crate::controls::{outline_button, seg_control};
+use crate::canvas::Canvas;
+use crate::controls::seg_control;
 use crate::text::{Fonts, Weight};
-use crate::{
-    size, BurnStyle, Frame, Orientation, Target, DENSITIES, READER_SIZES, REFRESH_CHOICES_MIN,
-};
-use screen::{Rect, Surface};
+use crate::{BurnStyle, Frame, Orientation, Target, DENSITIES, READER_SIZES, REFRESH_CHOICES_MIN};
+use screen::Rect;
 
 const M: i32 = 40;
 const TOP: i32 = 176;
@@ -61,18 +60,10 @@ pub struct SettingsInput {
 /// Draw Settings for `orientation`: portrait stacks the nine controls in one column, landscape
 /// in two. A value outside a control's range leaves every segment of it unselected.
 pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) -> Frame {
-    let (w, h) = size(orientation);
-    let (wi, _hi) = (w as i32, h as i32);
-    let mut s = Surface::new(w, h, 255);
-    let mut targets = outline_button(
-        &mut s,
-        fonts,
-        Rect::new(M, 40, 200, 80),
-        "‹ Back",
-        32.0,
-        Some(Target::Back),
-    );
-    fonts.draw(&mut s, Weight::Bold, "Settings", 46.0, M + 240, 98, 0);
+    let mut c = Canvas::new(fonts, orientation);
+    let wi = c.s.width() as i32;
+    c.button(Rect::new(M, 40, 200, 80), "‹ Back", 32.0, Target::Back);
+    c.text(Weight::Bold, "Settings", 46.0, M + 240, 98, 0);
 
     let refresh: Vec<String> = REFRESH_CHOICES_MIN
         .iter()
@@ -172,12 +163,12 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
         let (col, row) = (n / per_col, n % per_col);
         let x = M + col as i32 * (col_w + M);
         let y = TOP + row as i32 * PITCH;
-        fonts.draw(&mut s, Weight::Bold, label, 28.0, x, y + 28, 0);
+        c.text(Weight::Bold, label, 28.0, x, y + 28, 0);
         if !note.is_empty() {
-            fonts.draw_right(&mut s, Weight::Regular, note, 24.0, x + col_w, y + 28, 0x70);
+            c.right(Weight::Regular, note, 24.0, x + col_w, y + 28, 0x70);
         }
-        targets.extend(seg_control(
-            &mut s,
+        c.targets.extend(seg_control(
+            &mut c.s,
             fonts,
             Rect::new(x, y + CTL_DY, col_w as u32, CTL_H as u32),
             labels,
@@ -187,8 +178,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
         ));
     }
     let foot_y = foot_y(orientation);
-    fonts.draw(
-        &mut s,
+    c.text(
         Weight::Regular,
         "Changes save at once; USB mode applies at the next launch.",
         22.0,
@@ -196,13 +186,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
         foot_y,
         0x70,
     );
-    Frame {
-        orientation,
-        surface: s,
-        dynamic: Vec::new(),
-        targets,
-        pages: 1,
-    }
+    c.finish(Vec::new(), 1)
 }
 
 #[cfg(test)]

@@ -28,7 +28,7 @@ pub(crate) fn refresh_rect(x: i32, y: i32) -> Rect {
 }
 
 /// Horizontal span fill of a disk centred at (cx, cy); `min_x` clips spans on the left.
-fn disk(s: &mut Surface, cx: i32, cy: i32, r: i32, min_x: i32, g: u8) {
+pub(crate) fn disk(s: &mut Surface, cx: i32, cy: i32, r: i32, min_x: i32, g: u8) {
     for dy in -r..=r {
         let hw = (((r * r - dy * dy) as f64).sqrt()).round() as i32;
         let x0 = (cx - hw).max(min_x);
@@ -39,7 +39,7 @@ fn disk(s: &mut Surface, cx: i32, cy: i32, r: i32, min_x: i32, g: u8) {
     }
 }
 
-fn ring(s: &mut Surface, cx: i32, cy: i32, r: i32, t: i32, fg: u8, bg: u8) {
+pub(crate) fn ring(s: &mut Surface, cx: i32, cy: i32, r: i32, t: i32, fg: u8, bg: u8) {
     disk(s, cx, cy, r, i32::MIN, fg);
     disk(s, cx, cy, r - t, i32::MIN, bg);
 }
@@ -130,27 +130,24 @@ pub(crate) fn strip(
     active: u8,
     busy: bool,
 ) -> Vec<(Rect, Target)> {
-    let active = active.min(LIGHT_SEGMENTS - 1);
-    let mut targets = Vec::new();
     let seg_all = Rect::new(x, y, (SEG_W * LIGHT_SEGMENTS as i32) as u32, STRIP_H as u32);
-    for i in 0..LIGHT_SEGMENTS {
-        let r = Rect::new(x + i as i32 * SEG_W, y, SEG_W as u32, STRIP_H as u32);
-        let on = i == active;
-        let (fg, bg) = if on { (255, 0) } else { (0, 255) };
-        if on {
-            s.fill_rect(r, 0);
-        } else if i > 0 && i - 1 != active {
-            s.fill_rect(Rect::new(r.x - 1, y, 2, STRIP_H as u32), 0);
-        }
-        let (cx, cy) = (r.x + SEG_W / 2, y + STRIP_H / 2);
-        match i {
-            0 => moon(s, cx, cy, fg, bg),
-            1 => contrast(s, cx, cy, fg, bg),
-            _ => sun(s, cx, cy, fg, bg),
-        }
-        targets.push((r, Target::Light(i)));
-    }
-    frame_rect(s, seg_all, 3, 0);
+    let mut targets = seg_cells(
+        s,
+        seg_all,
+        LIGHT_SEGMENTS as usize,
+        usize::from(active.min(LIGHT_SEGMENTS - 1)),
+        true,
+        Target::Light,
+        |s, i, cell, on| {
+            let (fg, bg) = if on { (255, 0) } else { (0, 255) };
+            let (cx, cy) = (cell.x + SEG_W / 2, y + STRIP_H / 2);
+            match i {
+                0 => moon(s, cx, cy, fg, bg),
+                1 => contrast(s, cx, cy, fg, bg),
+                _ => sun(s, cx, cy, fg, bg),
+            }
+        },
+    );
     let rf = refresh_rect(x, y);
     let (fg, bg) = if busy { (255, 0) } else { (0, 255) };
     if busy {
@@ -233,8 +230,40 @@ pub(crate) fn outline_button(
     target.map(|t| (r, t)).into_iter().collect()
 }
 
-/// A segmented control filling `r`: one segment per label (`px[i]` its label size), the selected
-/// one inverted; a `sel` out of range selects none. `target(i)` is each segment's target.
+/// A segmented control filling `r` split into `n` equal segments, the selected one (`sel`; out of
+/// range selects none) filled black. `cell(s, i, rect, on)` draws segment `i` over its rect;
+/// `target(i)` is its hit target. `rules` draws a black rule between two unselected neighbours. The
+/// frame goes on last.
+pub(crate) fn seg_cells(
+    s: &mut Surface,
+    r: Rect,
+    n: usize,
+    sel: usize,
+    rules: bool,
+    target: impl Fn(u8) -> Target,
+    mut cell: impl FnMut(&mut Surface, usize, Rect, bool),
+) -> Vec<(Rect, Target)> {
+    let n = n as i32;
+    let mut targets = Vec::new();
+    for i in 0..n as usize {
+        let sx = r.x + r.w as i32 * i as i32 / n;
+        let ex = r.x + r.w as i32 * (i as i32 + 1) / n;
+        let seg = Rect::new(sx, r.y, (ex - sx) as u32, r.h);
+        let on = i == sel;
+        if on {
+            s.fill_rect(seg, 0);
+        } else if rules && i > 0 && i - 1 != sel {
+            s.fill_rect(Rect::new(sx - 1, r.y, 2, r.h), 0);
+        }
+        cell(s, i, seg, on);
+        targets.push((seg, target(i as u8)));
+    }
+    frame_rect(s, r, 3, 0);
+    targets
+}
+
+/// A text segmented control filling `r`: one segment per label (`px[i]` its label size), the
+/// selected one inverted and bold; a `sel` out of range selects none.
 pub(crate) fn seg_control(
     s: &mut Surface,
     fonts: &Fonts,
@@ -244,36 +273,23 @@ pub(crate) fn seg_control(
     sel: usize,
     target: impl Fn(u8) -> Target,
 ) -> Vec<(Rect, Target)> {
-    let n = labels.len() as i32;
-    let mut targets = Vec::new();
-    for (i, l) in labels.iter().enumerate() {
-        let sx = r.x + r.w as i32 * i as i32 / n;
-        let ex = r.x + r.w as i32 * (i as i32 + 1) / n;
-        let on = i == sel;
-        if on {
-            s.fill_rect(Rect::new(sx, r.y, (ex - sx) as u32, r.h), 0);
-        } else if i > 0 && i - 1 != sel {
-            s.fill_rect(Rect::new(sx - 1, r.y, 2, r.h), 0);
-        }
+    seg_cells(s, r, labels.len(), sel, true, target, |s, i, seg, on| {
         let (g, w) = if on {
             (255, Weight::Bold)
         } else {
             (0, Weight::Medium)
         };
-        let tw = fonts.measure(w, l, px[i]);
+        let tw = fonts.measure(w, labels[i], px[i]);
         fonts.draw(
             s,
             w,
-            l,
+            labels[i],
             px[i],
-            sx + (ex - sx - tw) / 2,
+            seg.x + (seg.w as i32 - tw) / 2,
             r.y + r.h as i32 / 2 + (px[i] * 0.36) as i32,
             g,
         );
-        targets.push((Rect::new(sx, r.y, (ex - sx) as u32, r.h), target(i as u8)));
-    }
-    frame_rect(s, r, 3, 0);
-    targets
+    })
 }
 
 /// Number of away-mode segments: none, gallery, quote, gallery+quote, mixed.
@@ -294,35 +310,28 @@ pub fn mode_strip(
     y: i32,
     active: u8,
 ) -> Vec<(Rect, Target)> {
-    let active = active.min(MODE_SEGMENTS - 1);
-    let mut targets = Vec::new();
-    for (i, label) in (0..MODE_SEGMENTS).zip(MODE_LABELS) {
-        let r = Rect::new(
-            x + i as i32 * MODE_SEG_W,
-            y,
-            MODE_SEG_W as u32,
-            STRIP_H as u32,
-        );
-        let on = i == active;
-        if on {
-            s.fill_rect(r, 0);
-        } else if i > 0 && i - 1 != active {
-            s.fill_rect(Rect::new(r.x - 1, y, 2, STRIP_H as u32), 0);
-        }
-        let tw = fonts.measure(Weight::Medium, label, MODE_PX);
-        fonts.draw(
-            s,
-            Weight::Medium,
-            label,
-            MODE_PX,
-            r.x + (MODE_SEG_W - tw) / 2,
-            y + STRIP_H / 2 + 8,
-            if on { 255 } else { 0 },
-        );
-        targets.push((r, Target::AwayMode(i)));
-    }
-    frame_rect(s, Rect::new(x, y, MODE_W as u32, STRIP_H as u32), 3, 0);
-    targets
+    let r = Rect::new(x, y, MODE_W as u32, STRIP_H as u32);
+    let sel = usize::from(active.min(MODE_SEGMENTS - 1));
+    seg_cells(
+        s,
+        r,
+        MODE_LABELS.len(),
+        sel,
+        true,
+        Target::AwayMode,
+        |s, i, seg, on| {
+            let tw = fonts.measure(Weight::Medium, MODE_LABELS[i], MODE_PX);
+            fonts.draw(
+                s,
+                Weight::Medium,
+                MODE_LABELS[i],
+                MODE_PX,
+                seg.x + (MODE_SEG_W - tw) / 2,
+                y + STRIP_H / 2 + 8,
+                if on { 255 } else { 0 },
+            );
+        },
+    )
 }
 
 /// Touch width of the USB control (a narrow column, so it fits beside the clock on a portrait frame).
@@ -407,6 +416,35 @@ mod tests {
                 "{l}"
             );
         }
+    }
+
+    #[test]
+    fn seg_cells_calls_back_per_segment_and_selects_one() {
+        let mut s = Surface::new(100, 20, 255);
+        let mut seen = Vec::new();
+        let t = seg_cells(
+            &mut s,
+            Rect::new(0, 0, 100, 20),
+            4,
+            2,
+            false,
+            Target::Light,
+            |_, i, seg, on| seen.push((i, seg.x, seg.w, on)),
+        );
+        assert_eq!(
+            seen,
+            [
+                (0, 0, 25, false),
+                (1, 25, 25, false),
+                (2, 50, 25, true),
+                (3, 75, 25, false)
+            ]
+        );
+        assert_eq!(t.len(), 4);
+        assert_eq!(t[3], (Rect::new(75, 0, 25, 20), Target::Light(3)));
+        // The selected segment is filled black; no rules without `rules`.
+        assert_eq!(s.pixel(60, 10), Some(0));
+        assert_eq!(s.pixel(30, 10), Some(255));
     }
 
     #[test]

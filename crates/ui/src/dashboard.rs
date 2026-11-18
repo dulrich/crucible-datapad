@@ -1,20 +1,22 @@
 //! Dashboard: header, weather, sun & moon, token burn, reading queues (tabs over one list) and a
 //! bottom control row. Layout follows the WP-1 pick (queues variant B, sun/moon variant A).
 
+use crate::canvas::Canvas;
 use crate::controls::{
-    refresh_rect, settings_button, strip, usb_control, SETTINGS_W, STRIP_H, STRIP_W, USB_W,
+    refresh_rect, seg_cells, settings_button, strip, usb_control, SETTINGS_W, STRIP_H, STRIP_W,
+    USB_W,
 };
 use crate::gauge::{draw_gauge, ARC_BAND, ARC_R, FILL_5H, FILL_WEEK, RING_BAND, RING_R};
 use crate::text::{Fonts, Weight};
 use crate::BurnStyle;
 use crate::EXIT_SIZE;
-use crate::{frame_rect, size, BookEntry, CardId, Feed, Frame, Orientation, QueueId, Target};
+use crate::{size, BookEntry, CardId, Feed, Frame, Orientation, QueueId, Target};
 use feeds::models::{
     clock_minutes, Astro, Astronomy, Daily, Forecast, MoonEvent, RateLimits, ReadingEntry,
     ReadingIndex,
 };
 use feeds::time::{days_from_civil, weekday as weekday_of};
-use screen::{Rect, Surface};
+use screen::Rect;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -307,7 +309,7 @@ struct QRow {
     title: String,
     sub: Option<String>,
     right: String,
-    target: Option<Target>,
+    target: Target,
 }
 
 /// The selected queue's rows and total, or `None` when its feed is unavailable.
@@ -321,7 +323,7 @@ fn queue_rows(input: &DashboardInput, q: QueueId) -> Option<Vec<QRow>> {
                     title: b.title.clone(),
                     sub: b.author.clone(),
                     right: b.percent.map_or(String::new(), |p| format!("{p}%")),
-                    target: Some(b.target()),
+                    target: b.target(),
                 })
                 .collect(),
         );
@@ -343,7 +345,7 @@ fn queue_rows(input: &DashboardInput, q: QueueId) -> Option<Vec<QRow>> {
                     }
                     r
                 },
-                target: Some(Target::ReadingRow(e.id.clone())),
+                target: Target::ReadingRow(e.id.clone()),
             })
             .collect(),
     )
@@ -479,60 +481,7 @@ fn burn_bar_w(cell: i32) -> i32 {
 
 // ---------- drawing context ----------
 
-struct Cx<'a> {
-    s: Surface,
-    f: &'a Fonts,
-    targets: Vec<(Rect, Target)>,
-}
-
-impl Cx<'_> {
-    fn text(&mut self, w: Weight, t: &str, px: f32, x: i32, y: i32, g: u8) -> i32 {
-        self.f.draw(&mut self.s, w, t, px, x, y, g)
-    }
-    fn right(&mut self, w: Weight, t: &str, px: f32, x: i32, y: i32, g: u8) {
-        self.f.draw_right(&mut self.s, w, t, px, x, y, g)
-    }
-    fn center(&mut self, w: Weight, t: &str, px: f32, cx: i32, y: i32, g: u8) {
-        let tw = self.f.measure(w, t, px);
-        self.text(w, t, px, cx - tw / 2, y, g);
-    }
-    /// Draw `t` ellipsized to `max_w`.
-    #[allow(clippy::too_many_arguments)]
-    fn fit(&mut self, w: Weight, t: &str, px: f32, x: i32, y: i32, max_w: i32, g: u8) {
-        let t = self.f.ellipsize(w, t, px, max_w);
-        self.text(w, &t, px, x, y, g);
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn fit_right(&mut self, w: Weight, t: &str, px: f32, x: i32, y: i32, max_w: i32, g: u8) {
-        let t = self.f.ellipsize(w, t, px, max_w);
-        self.right(w, &t, px, x, y, g);
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn fit_center(&mut self, w: Weight, t: &str, px: f32, cx: i32, y: i32, max_w: i32, g: u8) {
-        let t = self.f.ellipsize(w, t, px, max_w);
-        self.center(w, &t, px, cx, y, g);
-    }
-    fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, g: u8) {
-        if w > 0 && h > 0 {
-            self.s.fill_rect(Rect::new(x, y, w as u32, h as u32), g);
-        }
-    }
-    fn frame(&mut self, x: i32, y: i32, w: i32, h: i32, t: u32, g: u8) {
-        if w > 0 && h > 0 {
-            frame_rect(&mut self.s, Rect::new(x, y, w as u32, h as u32), t, g);
-        }
-    }
-    fn disk(&mut self, cx: i32, cy: i32, r: i32, g: u8) {
-        for dy in -r..=r {
-            let hw = ((r * r - dy * dy) as f64).sqrt().round() as i32;
-            self.fill(cx - hw, cy + dy, 2 * hw + 1, 1, g);
-        }
-    }
-    fn ring(&mut self, cx: i32, cy: i32, r: i32, t: i32, g: u8) {
-        self.disk(cx, cy, r, g);
-        self.disk(cx, cy, r - t, 255);
-    }
-
+impl Canvas<'_> {
     /// Section title with a rule under it and an optional right-aligned note.
     fn section_title(&mut self, x: i32, y: i32, w: i32, title: &str, note: Option<&str>) {
         let t = title.to_uppercase();
@@ -558,24 +507,6 @@ impl Cx<'_> {
             self.fit(Weight::Regular, r, 22.0, x, y + 68, w, MID);
         }
     }
-
-    /// Outlined button with a centred label; `target` makes it a hit target.
-    #[allow(clippy::too_many_arguments)]
-    fn button(&mut self, r: Rect, label: &str, px: f32, target: Option<Target>) {
-        self.frame(r.x, r.y, r.w as i32, r.h as i32, 3, INK);
-        let tw = self.f.measure(Weight::Bold, label, px);
-        self.text(
-            Weight::Bold,
-            label,
-            px,
-            r.x + (r.w as i32 - tw) / 2,
-            r.y + r.h as i32 / 2 + (px * 0.36) as i32,
-            INK,
-        );
-        if let Some(t) = target {
-            self.targets.push((r, t));
-        }
-    }
 }
 
 fn status_line(d: &DeviceStatus, busy: bool) -> String {
@@ -598,11 +529,7 @@ fn status_line(d: &DeviceStatus, busy: bool) -> String {
 pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation) -> Frame {
     let (fw, fh) = size(orientation);
     let (wi, hi) = (fw as i32, fh as i32);
-    let mut c = Cx {
-        s: Surface::new(fw, fh, 255),
-        f: fonts,
-        targets: Vec::new(),
-    };
+    let mut c = Canvas::new(fonts, orientation);
     let mut dynamic = Vec::new();
     let row_y = bottom_row_y(hi);
     let content_bottom = row_y - 26;
@@ -715,25 +642,16 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
         hi - 10,
         0x50,
     );
-    Frame {
-        orientation,
-        surface: c.s,
-        dynamic,
-        targets: c.targets,
-        pages: 1,
-    }
+    c.finish(dynamic, 1)
 }
 
 // ---------- weather ----------
 
-fn weather(c: &mut Cx, input: &DashboardInput, r: Rect, wide: bool) {
+fn weather(c: &mut Canvas, input: &DashboardInput, r: Rect, wide: bool) {
     c.targets.push((r, Target::Card(CardId::Weather)));
     let (x, y, w) = (r.x, r.y, r.w as i32);
     let Some(fc) = input.weather.value() else {
-        let reason = match &input.weather {
-            Feed::Missing(Some(m)) => Some(m.as_str()),
-            _ => None,
-        };
+        let reason = input.weather.reason();
         c.unavailable("weather", reason, x, y + 10, w);
         return;
     };
@@ -803,7 +721,7 @@ fn weather(c: &mut Cx, input: &DashboardInput, r: Rect, wide: bool) {
 // ---------- sun and moon ----------
 
 /// Moon disc: lit part bright, the rest dark; `waxing` lights the right side.
-fn moon_disc(c: &mut Cx, cx: i32, cy: i32, r: i32, illum: f64, waxing: bool) {
+fn moon_disc(c: &mut Canvas, cx: i32, cy: i32, r: i32, illum: f64, waxing: bool) {
     c.disk(cx, cy, r + 3, INK);
     let f = (illum / 100.0).clamp(0.0, 1.0);
     for dy in -r..=r {
@@ -817,7 +735,7 @@ fn moon_disc(c: &mut Cx, cx: i32, cy: i32, r: i32, illum: f64, waxing: bool) {
     }
 }
 
-fn sun_moon(c: &mut Cx, input: &DashboardInput, r: Rect, now_min: Option<i32>) {
+fn sun_moon(c: &mut Canvas, input: &DashboardInput, r: Rect, now_min: Option<i32>) {
     let (x, y, w) = (r.x, r.y, r.w as i32);
     let note = match &input.astro {
         Feed::Stale(_) => input.astro.note(),
@@ -827,10 +745,7 @@ fn sun_moon(c: &mut Cx, input: &DashboardInput, r: Rect, now_min: Option<i32>) {
     let body = Rect::new(x, y + SECTION_TITLE_H, r.w, r.h - SECTION_TITLE_H as u32);
     let (bx, by, bh) = (body.x, body.y, body.h as i32);
     let Some((astro, a)) = input.astro.value().and_then(|a| Some((a, a.today()?))) else {
-        let reason = match &input.astro {
-            Feed::Missing(Some(m)) => Some(m.as_str()),
-            _ => None,
-        };
+        let reason = input.astro.reason();
         c.unavailable("sun & moon", reason, bx, by, w);
         return;
     };
@@ -850,7 +765,7 @@ fn sun_moon(c: &mut Cx, input: &DashboardInput, r: Rect, now_min: Option<i32>) {
     moon_block(c, bx + wa + 24, by, wm, astro, a, now_key.as_deref());
 }
 
-fn sun_arc(c: &mut Cx, x: i32, y: i32, w: i32, h: i32, a: &Astronomy, now_min: Option<i32>) {
+fn sun_arc(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, a: &Astronomy, now_min: Option<i32>) {
     let mins = |s: &Option<String>| s.as_deref().and_then(clock_minutes).map(|m| m as i32);
     let (rise, set) = (mins(&a.sunrise), mins(&a.sunset));
     let (Some(rise), Some(set)) = (rise, set) else {
@@ -975,7 +890,7 @@ fn sun_arc(c: &mut Cx, x: i32, y: i32, w: i32, h: i32, a: &Astronomy, now_min: O
 }
 
 fn moon_block(
-    c: &mut Cx,
+    c: &mut Canvas,
     x: i32,
     y: i32,
     w: i32,
@@ -1052,20 +967,26 @@ fn moon_block(
 
 // ---------- token burn ----------
 
-/// One gauge cell at `x` (width `cell`): the tag, the gauge in `style`, and the percentage on the
-/// row's text baseline `base`. `yy` is the row's top. `light` is the 5h look.
-#[allow(clippy::too_many_arguments)]
-fn burn_cell(
-    c: &mut Cx,
+/// Where one gauge cell sits: `x` its left edge, `yy` the row's top, `base` the row's text baseline,
+/// `w` its width.
+#[derive(Clone, Copy)]
+struct GaugeCell {
     style: BurnStyle,
     x: i32,
     yy: i32,
     base: i32,
-    cell: i32,
-    tag: &str,
-    pct: f64,
-    light: bool,
-) {
+    w: i32,
+}
+
+/// One gauge cell: the tag, the gauge in its style, and the percentage. `light` is the 5h look.
+fn burn_cell(c: &mut Canvas, cell: &GaugeCell, tag: &str, pct: f64, light: bool) {
+    let GaugeCell {
+        style,
+        x,
+        yy,
+        base,
+        w: cell,
+    } = *cell;
     let fill = if light { FILL_5H } else { FILL_WEEK };
     let tag_grey = if light { SOFT } else { MID };
     c.text(Weight::Medium, tag, BURN_TAG_PX, x, base, tag_grey);
@@ -1116,7 +1037,7 @@ fn burn_cell(
     );
 }
 
-fn burn(c: &mut Cx, input: &DashboardInput, r: Rect) {
+fn burn(c: &mut Canvas, input: &DashboardInput, r: Rect) {
     c.targets.push((r, Target::Card(CardId::TokenBurn)));
     let (x, y, w) = (r.x, r.y, r.w as i32);
     let note = match &input.rate_limits {
@@ -1140,10 +1061,7 @@ fn burn(c: &mut Cx, input: &DashboardInput, r: Rect) {
     };
     c.section_title(x, y, w, &title, Some(&daily));
     let Some(rl) = input.rate_limits.value() else {
-        let reason = match &input.rate_limits {
-            Feed::Missing(Some(m)) => Some(m.as_str()),
-            _ => None,
-        };
+        let reason = input.rate_limits.reason();
         c.unavailable("token burn", reason, x, y + SECTION_TITLE_H - 6, w);
         return;
     };
@@ -1168,12 +1086,19 @@ fn burn(c: &mut Cx, input: &DashboardInput, r: Rect) {
             INK,
         );
         let sx = x + BURN_LABEL_W;
+        let at = |x| GaugeCell {
+            style: input.burn_style,
+            x,
+            yy,
+            base,
+            w: cell,
+        };
         if let Some(p) = row.week {
-            burn_cell(c, input.burn_style, sx, yy, base, cell, "wk", p, false);
+            burn_cell(c, &at(sx), "wk", p, false);
         }
         if let Some(p) = row.five {
             let x5 = sx + cell + BURN_CELL_GAP;
-            burn_cell(c, input.burn_style, x5, yy, base, cell, "5h", p, true);
+            burn_cell(c, &at(x5), "5h", p, true);
         }
         if let Some(rs) = &row.reset {
             c.fit_right(
@@ -1203,70 +1128,99 @@ fn wrap_n(f: &Fonts, text: &str, px: f32, w: i32, n: usize) -> Vec<String> {
     l
 }
 
-/// One list row at `y`; returns its height (without the separator gap). Draws only when `draw`.
-/// `compact` (density 0) is a single title line plus the right-hand value, with no sub line.
-fn queue_row(c: &mut Cx, row: &QRow, x: i32, y: i32, w: i32, draw: bool, compact: bool) -> i32 {
-    const PX: f32 = 28.0;
-    const RP: f32 = 24.0;
-    let right = c.f.ellipsize(Weight::Regular, &row.right, RP, 300);
-    let rw = c.f.measure(Weight::Regular, &right, RP);
+/// A queue row measured for a `w`-wide column: its wrapped title lines, the ellipsized right-hand
+/// value, and the height it takes (without the separator gap).
+struct RowLayout<'a> {
+    lines: Vec<String>,
+    right: String,
+    /// The sub line; `None` in compact density.
+    sub: Option<&'a str>,
+    /// Height of the title lines alone (where the sub line starts).
+    title_h: i32,
+    height: i32,
+}
+
+const ROW_PX: f32 = 28.0;
+const ROW_RIGHT_PX: f32 = 24.0;
+/// Baseline of the first title line below the row's top.
+const ROW_ASC: i32 = (ROW_PX * 0.9) as i32;
+
+/// Measure one list row. `compact` (density 0) is a single title line plus the right-hand value,
+/// with no sub line.
+fn queue_row_layout<'a>(f: &Fonts, row: &'a QRow, w: i32, compact: bool) -> RowLayout<'a> {
+    let right = f.ellipsize(Weight::Regular, &row.right, ROW_RIGHT_PX, 300);
+    let rw = f.measure(Weight::Regular, &right, ROW_RIGHT_PX);
     let lines = wrap_n(
-        c.f,
+        f,
         &row.title,
-        PX,
+        ROW_PX,
         w - rw - 20,
         if compact { 1 } else { 2 },
     );
-    let sub = row.sub.as_ref().filter(|_| !compact);
-    let pitch = (PX * 1.24) as i32;
-    let asc = (PX * 0.9) as i32;
-    let mut h = pitch * lines.len().max(1) as i32;
-    if draw {
-        for (i, l) in lines.iter().enumerate() {
-            c.text(Weight::Medium, l, PX, x, y + pitch * i as i32 + asc, INK);
-        }
-        c.right(Weight::Regular, &right, RP, x + w, y + asc, MID);
-        if let Some(s) = sub {
-            c.fit(Weight::Regular, s, 22.0, x, y + h + 20, w, MID);
-        }
+    let sub = row.sub.as_deref().filter(|_| !compact);
+    let title_h = (ROW_PX * 1.24) as i32 * lines.len().max(1) as i32;
+    let height = title_h + if sub.is_some() { 28 } else { 0 } + 8;
+    RowLayout {
+        lines,
+        right,
+        sub,
+        title_h,
+        height,
     }
-    if sub.is_some() {
-        h += 28;
-    }
-    h + 8
 }
 
-fn queues(c: &mut Cx, input: &DashboardInput, r: Rect) {
+/// Draw a measured row at `y`.
+fn draw_queue_row(c: &mut Canvas, row: &RowLayout, x: i32, y: i32, w: i32) {
+    let pitch = (ROW_PX * 1.24) as i32;
+    for (i, l) in row.lines.iter().enumerate() {
+        c.text(
+            Weight::Medium,
+            l,
+            ROW_PX,
+            x,
+            y + pitch * i as i32 + ROW_ASC,
+            INK,
+        );
+    }
+    c.right(
+        Weight::Regular,
+        &row.right,
+        ROW_RIGHT_PX,
+        x + w,
+        y + ROW_ASC,
+        MID,
+    );
+    if let Some(s) = row.sub {
+        c.fit(Weight::Regular, s, 22.0, x, y + row.title_h + 20, w, MID);
+    }
+}
+fn queues(c: &mut Canvas, input: &DashboardInput, r: Rect) {
     let (x, y, w, h) = (r.x, r.y, r.w as i32, r.h as i32);
     let sel = input.queue_tab;
     let compact = input.density == 0;
     let counts = tab_counts(input);
-    let tw = w / 4;
-    for (i, q) in QueueId::ALL.into_iter().enumerate() {
-        let tx = x + tw * i as i32;
-        let tabw = if i == 3 { x + w - tx } else { tw };
-        let on = q == sel;
-        if on {
-            c.fill(tx, y, tabw, TAB_H, INK);
-        }
-        let (g, gc) = if on { (255, 255) } else { (INK, MID) };
-        c.fit_center(
-            Weight::Bold,
-            q.label(),
-            24.0,
-            tx + tabw / 2,
-            y + 30,
-            tabw - 8,
-            g,
-        );
-        let n = counts[i].map_or("–".to_string(), |n| n.to_string());
-        c.center(Weight::Regular, &n, 24.0, tx + tabw / 2, y + 58, gc);
-        c.targets.push((
-            Rect::new(tx, y, tabw as u32, TAB_H as u32),
-            Target::Queue(q),
-        ));
-    }
-    c.frame(x, y, w, TAB_H, 3, INK);
+    let labels = QueueId::ALL.map(QueueId::label);
+    let f = c.f;
+    let tabs = seg_cells(
+        &mut c.s,
+        Rect::new(x, y, w as u32, TAB_H as u32),
+        QueueId::ALL.len(),
+        QueueId::ALL
+            .iter()
+            .position(|&q| q == sel)
+            .unwrap_or(usize::MAX),
+        false,
+        |i| Target::Queue(QueueId::ALL[usize::from(i)]),
+        |s, i, tab, on| {
+            let (g, gc) = if on { (255, 255) } else { (INK, MID) };
+            let cx = tab.x + tab.w as i32 / 2;
+            let t = f.ellipsize(Weight::Bold, labels[i], 24.0, tab.w as i32 - 8);
+            f.draw_center(s, Weight::Bold, &t, 24.0, cx, y + 30, g);
+            let n = counts[i].map_or("–".to_string(), |n| n.to_string());
+            f.draw_center(s, Weight::Regular, &n, 24.0, cx, y + 58, gc);
+        },
+    );
+    c.targets.extend(tabs);
 
     let rows = queue_rows(input, sel);
     let total = rows.as_ref().map_or(0, Vec::len);
@@ -1276,17 +1230,16 @@ fn queues(c: &mut Cx, input: &DashboardInput, r: Rect) {
     let mut shown = 0;
     if let Some(rows) = &rows {
         for row in rows {
-            let used = queue_row(c, row, x + 4, yy, w - 8, false, compact);
+            let lay = queue_row_layout(c.f, row, w - 8, compact);
+            let used = lay.height;
             if yy + used > bottom {
                 break;
             }
-            queue_row(c, row, x + 4, yy, w - 8, true, compact);
-            if let Some(t) = &row.target {
-                c.targets.push((
-                    Rect::new(x, yy - 6, w as u32, (used + 10) as u32),
-                    t.clone(),
-                ));
-            }
+            draw_queue_row(c, &lay, x + 4, yy, w - 8);
+            c.targets.push((
+                Rect::new(x, yy - 6, w as u32, (used + 10) as u32),
+                row.target.clone(),
+            ));
             yy += used;
             c.fill(x, yy + 4, w, 1, FAINT);
             yy += 14;
@@ -1295,10 +1248,7 @@ fn queues(c: &mut Cx, input: &DashboardInput, r: Rect) {
     }
     match &rows {
         None => {
-            let reason = match &input.reading {
-                Feed::Missing(Some(m)) => Some(m.as_str()),
-                _ => None,
-            };
+            let reason = input.reading.reason();
             c.unavailable("reading queue", reason, x + 4, top, w - 8);
         }
         Some(rows) if rows.is_empty() => {
@@ -1328,7 +1278,7 @@ fn queues(c: &mut Cx, input: &DashboardInput, r: Rect) {
         Rect::new(x + w - btn_w, fy - 40, btn_w as u32, 52),
         "open list ›",
         24.0,
-        Some(Target::Queue(sel)),
+        Target::Queue(sel),
     );
 }
 

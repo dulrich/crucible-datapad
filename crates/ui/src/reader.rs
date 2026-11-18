@@ -1,5 +1,6 @@
 //! Reading index (paginated list of items) and the item reader (paginated block model).
 
+use crate::canvas::Canvas;
 use crate::controls::{outline_button, settings_button_sized};
 use crate::text::{Fonts, Run, Weight};
 use crate::{
@@ -55,9 +56,6 @@ impl Geo {
     fn body_bottom(self) -> i32 {
         self.h - BODY_FOOT
     }
-    fn surface(self) -> Surface {
-        Surface::new(self.w as u32, self.h as u32, 255)
-    }
 }
 
 /// Pack rows of the given heights into pages: the start index of each page (at least one page).
@@ -111,200 +109,175 @@ fn draw_mark(f: &Fonts, s: &mut Surface, r: Rect, marked: bool) {
 enum Footer<'a> {
     /// The index footer: "n / N" and page arrows.
     Pager,
-    /// The item control bar (inside the same `BODY_FOOT` band).
-    Bar(&'a ItemNav),
-    /// The book control bar: section buttons, Contents, Settings.
-    Book(&'a BookNav),
+    /// The control bar inside the same `BODY_FOOT` band: item buttons, or with `book` the section
+    /// buttons and Contents.
+    Bar { nav: &'a BarNav, book: bool },
 }
 
-/// Item navigation state for the reader control bar: which neighbours exist, and where the open
-/// item sits in its queue.
+/// Reader control bar state, for an item or a book alike: which neighbours exist (items in the
+/// queue, or sections of the book) and where the open one sits. The page-zone taps stay
+/// `Target::PrevPage`/`NextPage`; the bar's buttons emit `Target::PrevItem`/`NextItem` (and
+/// `Target::Toc` in a book), a disabled end having no target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ItemNav {
-    /// A previous item exists (`Prev item` is enabled).
+pub struct BarNav {
+    /// A previous item or section exists.
     pub prev: bool,
-    /// A next item exists (`Next item` is enabled).
+    /// A next item or section exists.
     pub next: bool,
-    /// (1-based index, total), shown as "item 3 of 98" beside the title.
+    /// (1-based index, total), shown as "item 3 of 98" (an item) or "section 3/12" (a book)
+    /// beside the title.
     pub position: Option<(usize, usize)>,
     /// Percent read, 0..=100, drawn after the position in the chrome header; `None` draws nothing.
     pub progress: Option<u8>,
 }
 
-/// Book reader bar state. The page-zone taps stay `Target::PrevPage`/`NextPage` (the session
-/// crosses a section boundary when the page index runs off either end); the bar's section
-/// buttons emit `Target::PrevItem`/`NextItem` (previous/next section) and are disabled when the
-/// matching flag is false.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BookNav {
-    /// A previous section exists.
-    pub prev_section: bool,
-    /// A next section exists.
-    pub next_section: bool,
-    /// Section label such as `3/12`, drawn as `section 3/12` beside the title.
-    pub label: String,
-    /// Percent read of the whole book, drawn after the label; `None` draws nothing.
-    pub progress: Option<u8>,
+impl BarNav {
+    /// The header's second line: `place` (when there is one) and the percent read.
+    fn sub(&self, place: Option<String>) -> Option<String> {
+        let parts: Vec<String> = place
+            .into_iter()
+            .chain(self.progress.map(|p| format!("{p}%")))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
 }
 
 /// Bar geometry: buttons are 76 px tall, 16 px below the band's top edge.
 const BAR_BTN_H: i32 = 76;
-const BAR_NAV_W: i32 = 230;
 const BAR_SETTINGS_W: i32 = 200;
+const BAR_CONTENTS_W: i32 = 160;
 
-/// Back button, optional header text, optional mark-read button (`mark` = its marked state),
-/// the footer, and the page-zone targets. Footer-bar targets come before the page zones (first
-/// match wins).
-#[allow(clippy::too_many_arguments)]
-fn chrome(
-    g: Geo,
-    f: &Fonts,
-    s: &mut Surface,
-    header: &str,
-    page: usize,
-    count: usize,
+/// The control bar: Previous, (Contents,) Settings, the page label, Next.
+fn draw_bar(c: &mut Canvas, g: Geo, nav: &BarNav, book: bool, label: &str) -> Vec<(Rect, Target)> {
+    let by = g.h - BODY_FOOT;
+    c.s.fill_rect(Rect::new(M, by, (g.w - 2 * M) as u32, 2), 0xB0);
+    let y = by + 16;
+    let (end_w, gap, prev_l, next_l) = if book {
+        (170, 10, "‹ Section", "Section ›")
+    } else {
+        (230, 20, "‹ Prev item", "Next item ›")
+    };
+    let btn = |x: i32, w: i32| Rect::new(x, y, w as u32, BAR_BTN_H as u32);
+    let mut t = outline_button(
+        &mut c.s,
+        c.f,
+        btn(M, end_w),
+        prev_l,
+        26.0,
+        nav.prev.then_some(Target::PrevItem),
+    );
+    let mut x = M + end_w + gap;
+    if book {
+        t.extend(outline_button(
+            &mut c.s,
+            c.f,
+            btn(x, BAR_CONTENTS_W),
+            "Contents",
+            26.0,
+            Some(Target::Toc),
+        ));
+        x += BAR_CONTENTS_W + gap;
+    }
+    t.extend(settings_button_sized(
+        &mut c.s,
+        c.f,
+        x,
+        y,
+        BAR_SETTINGS_W,
+        BAR_BTN_H,
+    ));
+    let (left, right) = (x + BAR_SETTINGS_W + gap, g.w - M - end_w);
+    // The item bar's label sits right of centre; the book bar's centres between its buttons.
+    let mid = if book {
+        (left + right) / 2
+    } else {
+        g.w / 2 + 60
+    };
+    c.center(Weight::Medium, label, 30.0, mid, y + BAR_BTN_H / 2 + 10, 0);
+    t.extend(outline_button(
+        &mut c.s,
+        c.f,
+        btn(right, end_w),
+        next_l,
+        26.0,
+        nav.next.then_some(Target::NextItem),
+    ));
+    t
+}
+
+/// The header above a page: the title, an optional second line, an optional mark-read button
+/// (`mark` is its marked state).
+struct Head<'a> {
+    title: &'a str,
+    sub: Option<&'a str>,
     mark: Option<bool>,
-    footer: Footer,
-    sub: Option<&str>,
-) -> Vec<(Rect, Target)> {
+}
+
+/// What the chrome drew: its controls (Back, mark-read, the bar's buttons) and the two page-turn
+/// zones. A frame lists the controls and the page zones after its own targets (rows, note spans),
+/// the zones last (first match wins).
+struct Chrome {
+    controls: Vec<(Rect, Target)>,
+    zones: [(Rect, Target); 2],
+}
+
+impl Chrome {
+    /// Append the controls then the zones to `c`'s targets.
+    fn push_into(self, c: &mut Canvas) {
+        c.targets.extend(self.controls);
+        c.targets.extend(self.zones);
+    }
+}
+
+/// Back button, the header, the footer (`page` of `count` pages) and the page zones.
+fn chrome(c: &mut Canvas, g: Geo, page: usize, count: usize, head: Head, footer: Footer) -> Chrome {
     let back = Rect::new(M, 40, 200, 80);
-    frame_rect(s, back, 3, 0);
-    f.draw(s, Weight::Bold, "‹ Back", 32.0, M + 28, 94, 0);
-    let hdr_w = match mark {
+    frame_rect(&mut c.s, back, 3, 0);
+    c.text(Weight::Bold, "‹ Back", 32.0, M + 28, 94, 0);
+    let hdr_w = match head.mark {
         Some(_) => (mark_rect(g).x - 16 - (M + 230)).min(600),
         None => 600,
     };
-    let t = f.ellipsize(Weight::Medium, header, 26.0, hdr_w);
-    if let Some(pos) = sub {
-        f.draw(s, Weight::Medium, &t, 26.0, M + 230, 76, 0x50);
-        f.draw(s, Weight::Regular, pos, 22.0, M + 230, 108, 0x70);
+    let t = c.f.ellipsize(Weight::Medium, head.title, 26.0, hdr_w);
+    if let Some(pos) = head.sub {
+        c.text(Weight::Medium, &t, 26.0, M + 230, 76, 0x50);
+        c.text(Weight::Regular, pos, 22.0, M + 230, 108, 0x70);
     } else {
-        f.draw(s, Weight::Medium, &t, 26.0, M + 230, 90, 0x50);
+        c.text(Weight::Medium, &t, 26.0, M + 230, 90, 0x50);
     }
     let label = format!("{} / {}", page + 1, count);
     let mut bar_targets = Vec::new();
     match footer {
         Footer::Pager => {
-            let w = f.measure(Weight::Medium, &label, 30.0);
-            f.draw(
-                s,
-                Weight::Medium,
-                &label,
-                30.0,
-                (g.w - w) / 2,
-                g.h - 38,
-                0x20,
-            );
+            c.center2(Weight::Medium, &label, 30.0, g.w, g.h - 38, 0x20);
             if page > 0 {
-                f.draw(s, Weight::Bold, "‹", 64.0, M, g.h - 32, 0x40);
+                c.text(Weight::Bold, "‹", 64.0, M, g.h - 32, 0x40);
             }
             if page + 1 < count {
-                f.draw_right(s, Weight::Bold, "›", 64.0, g.w - M, g.h - 32, 0x40);
+                c.right(Weight::Bold, "›", 64.0, g.w - M, g.h - 32, 0x40);
             }
         }
-        Footer::Bar(nav) => {
-            let by = g.h - BODY_FOOT;
-            s.fill_rect(Rect::new(M, by, (g.w - 2 * M) as u32, 2), 0xB0);
-            let y = by + 16;
-            bar_targets.extend(outline_button(
-                s,
-                f,
-                Rect::new(M, y, BAR_NAV_W as u32, BAR_BTN_H as u32),
-                "‹ Prev item",
-                26.0,
-                nav.prev.then_some(Target::PrevItem),
-            ));
-            bar_targets.extend(settings_button_sized(
-                s,
-                f,
-                M + BAR_NAV_W + 20,
-                y,
-                BAR_SETTINGS_W,
-                BAR_BTN_H,
-            ));
-            let w = f.measure(Weight::Medium, &label, 30.0);
-            f.draw(
-                s,
-                Weight::Medium,
-                &label,
-                30.0,
-                g.w / 2 + 60 - w / 2,
-                y + BAR_BTN_H / 2 + 10,
-                0,
-            );
-            bar_targets.extend(outline_button(
-                s,
-                f,
-                Rect::new(g.w - M - BAR_NAV_W, y, BAR_NAV_W as u32, BAR_BTN_H as u32),
-                "Next item ›",
-                26.0,
-                nav.next.then_some(Target::NextItem),
-            ));
-        }
-        Footer::Book(nav) => {
-            let by = g.h - BODY_FOOT;
-            s.fill_rect(Rect::new(M, by, (g.w - 2 * M) as u32, 2), 0xB0);
-            let y = by + 16;
-            let (bw, cw, sw, gap) = (170, 160, BAR_SETTINGS_W, 10);
-            bar_targets.extend(outline_button(
-                s,
-                f,
-                Rect::new(M, y, bw as u32, BAR_BTN_H as u32),
-                "‹ Section",
-                26.0,
-                nav.prev_section.then_some(Target::PrevItem),
-            ));
-            bar_targets.extend(outline_button(
-                s,
-                f,
-                Rect::new(M + bw + gap, y, cw as u32, BAR_BTN_H as u32),
-                "Contents",
-                26.0,
-                Some(Target::Toc),
-            ));
-            bar_targets.extend(settings_button_sized(
-                s,
-                f,
-                M + bw + gap + cw + gap,
-                y,
-                sw,
-                BAR_BTN_H,
-            ));
-            let w = f.measure(Weight::Medium, &label, 30.0);
-            f.draw(
-                s,
-                Weight::Medium,
-                &label,
-                30.0,
-                (M + bw + cw + sw + 3 * gap + g.w - M - bw) / 2 - w / 2,
-                y + BAR_BTN_H / 2 + 10,
-                0,
-            );
-            bar_targets.extend(outline_button(
-                s,
-                f,
-                Rect::new(g.w - M - bw, y, bw as u32, BAR_BTN_H as u32),
-                "Section ›",
-                26.0,
-                nav.next_section.then_some(Target::NextItem),
-            ));
-        }
+        Footer::Bar { nav, book } => bar_targets = draw_bar(c, g, nav, book, &label),
     }
     let third = (g.w / 3) as u32;
     let body_h = (g.h - BODY_TOP) as u32;
-    let mut t = vec![(back, Target::Back)];
-    if let Some(m) = mark {
+    let mut controls = vec![(back, Target::Back)];
+    if let Some(m) = head.mark {
         let r = mark_rect(g);
-        draw_mark(f, s, r, m);
-        t.push((r, Target::MarkRead));
+        draw_mark(c.f, &mut c.s, r, m);
+        controls.push((r, Target::MarkRead));
     }
-    t.append(&mut bar_targets);
-    t.push((Rect::new(0, BODY_TOP, third, body_h), Target::PrevPage));
-    t.push((
-        Rect::new(g.w - third as i32, BODY_TOP, third, body_h),
-        Target::NextPage,
-    ));
-    t
+    controls.append(&mut bar_targets);
+    Chrome {
+        controls,
+        zones: [
+            (Rect::new(0, BODY_TOP, third, body_h), Target::PrevPage),
+            (
+                Rect::new(g.w - third as i32, BODY_TOP, third, body_h),
+                Target::NextPage,
+            ),
+        ],
+    }
 }
 
 /// One index row: a wrapped bold title, a meta line and the target a tap opens.
@@ -336,7 +309,7 @@ fn index_frame(
     blank: Blank,
 ) -> Frame {
     let g = Geo::new(orientation);
-    let mut s = g.surface();
+    let mut c = Canvas::new(fonts, orientation);
     // Titles wrap once: their line count (1 or 2 shown) sets each row's height and the paging.
     let titles: Vec<Vec<String>> = rows_in
         .iter()
@@ -350,36 +323,36 @@ fn index_frame(
     let count = starts.len();
     let page = page.min(count - 1);
     let end = starts.get(page + 1).copied().unwrap_or(rows_in.len());
-    let mut targets = chrome(
+    let chrome = chrome(
+        &mut c,
         g,
-        fonts,
-        &mut s,
-        header,
         page,
         count,
-        None,
+        Head {
+            title: header,
+            sub: None,
+            mark: None,
+        },
         Footer::Pager,
-        None,
     );
     // Row targets are checked before the page zones (first match wins).
-    let mut rows = Vec::new();
     match blank {
         Blank::Unavailable(reason) => {
             let t = "unavailable";
             let w = fonts.measure(Weight::Bold, t, 44.0);
-            fonts.draw(&mut s, Weight::Bold, t, 44.0, (g.w - w) / 2, 600, 0x50);
+            fonts.draw(&mut c.s, Weight::Bold, t, 44.0, (g.w - w) / 2, 600, 0x50);
             if let Some(reason) = reason {
                 let r = fonts.ellipsize(Weight::Regular, reason, 26.0, MEASURE);
-                fonts.draw(&mut s, Weight::Regular, &r, 26.0, g.tx, 660, 0x70);
+                fonts.draw(&mut c.s, Weight::Regular, &r, 26.0, g.tx, 660, 0x70);
             }
         }
         Blank::Left(t) if rows_in.is_empty() => {
-            fonts.draw(&mut s, Weight::Medium, t, 36.0, g.tx, 600, 0x50);
+            fonts.draw(&mut c.s, Weight::Medium, t, 36.0, g.tx, 600, 0x50);
         }
         Blank::Centre(t) if rows_in.is_empty() => {
             let t = fonts.ellipsize(Weight::Medium, t, 36.0, MEASURE);
             let w = fonts.measure(Weight::Medium, &t, 36.0);
-            fonts.draw(&mut s, Weight::Medium, &t, 36.0, (g.w - w) / 2, 600, 0x50);
+            fonts.draw(&mut c.s, Weight::Medium, &t, 36.0, (g.w - w) / 2, 600, 0x50);
         }
         _ => {}
     }
@@ -390,9 +363,9 @@ fn index_frame(
         // A busy row is filled black and its text inset 16 px, so it stays inside the measure.
         let (inset, ink, sub) = if busy { (16, 255, 0xD0) } else { (0, 0, 0x50) };
         if busy {
-            s.fill_rect(Rect::new(g.tx, y + 2, MEASURE as u32, row_h as u32 - 6), 0);
+            c.s.fill_rect(Rect::new(g.tx, y + 2, MEASURE as u32, row_h as u32 - 6), 0);
         } else {
-            s.fill_rect(Rect::new(g.tx, y, (MEASURE) as u32, 2), 0xB0);
+            c.s.fill_rect(Rect::new(g.tx, y, (MEASURE) as u32, 2), 0xB0);
         }
         let (tx, tw) = (g.tx + inset, MEASURE - 2 * inset);
         for (i, l) in lines.iter().take(2).enumerate() {
@@ -402,7 +375,7 @@ fn index_frame(
                 l.clone()
             };
             fonts.draw(
-                &mut s,
+                &mut c.s,
                 Weight::Bold,
                 &l,
                 34.0,
@@ -414,10 +387,10 @@ fn index_frame(
         let meta_y = y + 46 + 42 * (lines.len().clamp(1, 2) as i32 - 1) + 40;
         let meta_w = if busy { tw - 190 } else { tw };
         let meta = fonts.ellipsize(Weight::Regular, &e.meta, 26.0, meta_w);
-        fonts.draw(&mut s, Weight::Regular, &meta, 26.0, tx, meta_y, sub);
+        fonts.draw(&mut c.s, Weight::Regular, &meta, 26.0, tx, meta_y, sub);
         if busy {
             fonts.draw_right(
-                &mut s,
+                &mut c.s,
                 Weight::Bold,
                 "loading…",
                 26.0,
@@ -432,37 +405,39 @@ fn index_frame(
         } else {
             Rect::new(0, y, g.w as u32, row_h as u32)
         };
-        rows.push((row_rect, e.target.clone()));
+        c.targets.push((row_rect, e.target.clone()));
         y += row_h;
     }
-    rows.append(&mut targets);
-    Frame {
-        orientation: g.o,
-        surface: s,
-        dynamic: Vec::new(),
-        targets: rows,
-        pages: count,
-    }
+    chrome.push_into(&mut c);
+    c.finish(Vec::new(), count)
+}
+
+/// What the session knows about the reading items beyond the feed.
+#[derive(Clone, Debug, Default)]
+pub struct IndexMarks {
+    /// Item ids marked read locally: omitted from the list, the count and the page count.
+    pub read: HashSet<String>,
+    /// The item whose open waits on a fetch: its row is drawn busy.
+    pub pending: Option<String>,
+    /// Item id to percent read: the row's meta line ends with `NN%`.
+    pub progress: HashMap<String, u8>,
 }
 
 /// The reading index: one paginated list of items (title, publication, minutes).
 /// `queue` `None` lists every entry under "Reading queue"; `Some(q)` lists that queue's entries
 /// ([`queue_entries`]) under "<Queue> · N" (the Bookshelf has no index entries, so it renders an
-/// empty list). Items whose id is in `read` (locally marked read) are omitted from the list, the
+/// empty list). Items whose id is in `marks.read` (locally marked read) are omitted from the list, the
 /// count and the page count.
-/// The row of `pending` (an open waiting on a fetch) is drawn busy: filled black with inverted text
-/// and a `loading…` marker on its meta line. A row whose id is in `progress` (item id → percent)
+/// The row of `marks.pending` (an open waiting on a fetch) is drawn busy: filled black with inverted text
+/// and a `loading…` marker on its meta line. A row whose id is in `marks.progress` (item id → percent)
 /// ends its meta line with `NN%`.
-#[allow(clippy::too_many_arguments)]
 pub fn reading_index(
     fonts: &Fonts,
     feed: &Feed<ReadingIndex>,
     queue: Option<QueueId>,
     page: usize,
     orientation: Orientation,
-    read: &HashSet<String>,
-    pending: Option<&str>,
-    progress: &HashMap<String, u8>,
+    marks: &IndexMarks,
 ) -> Frame {
     let all: Vec<&ReadingEntry> = match (feed.value(), queue) {
         (None, _) | (Some(_), Some(QueueId::Bookshelf)) => Vec::new(),
@@ -471,10 +446,10 @@ pub fn reading_index(
     };
     let rows: Vec<IdxRow> = all
         .into_iter()
-        .filter(|e| !read.contains(&e.id))
+        .filter(|e| !marks.read.contains(&e.id))
         .map(|e| {
             let mut meta = index_meta(e.publication.as_deref(), e.minutes, e.date.as_deref());
-            if let Some(p) = progress.get(&e.id) {
+            if let Some(p) = marks.progress.get(&e.id) {
                 if !meta.is_empty() {
                     meta.push_str(" · ");
                 }
@@ -484,7 +459,7 @@ pub fn reading_index(
                 title: e.title.clone(),
                 meta,
                 target: Target::ReadingRow(e.id.clone()),
-                busy: pending == Some(e.id.as_str()),
+                busy: marks.pending.as_deref() == Some(e.id.as_str()),
             }
         })
         .collect();
@@ -496,7 +471,7 @@ pub fn reading_index(
         .note()
         .map_or(name.clone(), |n| format!("{name} · {n}"));
     let blank = match feed {
-        Feed::Missing(r) => Blank::Unavailable(r.as_deref()),
+        Feed::Missing(_) => Blank::Unavailable(feed.reason()),
         _ => Blank::Left("queue empty"),
     };
     index_frame(fonts, orientation, &header, &rows, page, blank)
@@ -1197,26 +1172,25 @@ impl ItemLayout {
     /// every page; the bottom bar draws `nav` (a disabled end has no target; `nav.progress` adds
     /// `NN%` to the header). Note-reference spans are `Target::Note(id)` targets, ahead of the
     /// page zones. The frame carries the page count.
-    pub fn page_frame(&self, fonts: &Fonts, page: usize, marked: bool, nav: &ItemNav) -> Frame {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some((n, total)) = nav.position {
-            parts.push(format!("item {n} of {total}"));
-        }
-        if let Some(p) = nav.progress {
-            parts.push(format!("{p}%"));
-        }
-        let sub = (!parts.is_empty()).then(|| parts.join(" · "));
-        self.render(fonts, page, Some(marked), Footer::Bar(nav), sub.as_deref())
+    pub fn page_frame(&self, fonts: &Fonts, page: usize, marked: bool, nav: &BarNav) -> Frame {
+        let place = nav
+            .position
+            .map(|(n, total)| format!("item {n} of {total}"));
+        let sub = nav.sub(place);
+        let footer = Footer::Bar { nav, book: false };
+        self.render(fonts, page, Some(marked), footer, sub.as_deref())
     }
 
-    /// A book page: like [`ItemLayout::page_frame`] with no read mark and the book bar
-    /// (`nav`: section flags, label, progress; the Contents button is `Target::Toc`).
-    pub fn book_frame(&self, fonts: &Fonts, page: usize, nav: &BookNav) -> Frame {
-        let mut sub = format!("section {}", nav.label);
-        if let Some(p) = nav.progress {
-            sub.push_str(&format!(" · {p}%"));
-        }
-        self.render(fonts, page, None, Footer::Book(nav), Some(&sub))
+    /// A book page: like [`ItemLayout::page_frame`] with no read mark and the book bar (`nav`:
+    /// section flags, `position` the section "n/N", progress; the Contents button is `Target::Toc`).
+    pub fn book_frame(&self, fonts: &Fonts, page: usize, nav: &BarNav) -> Frame {
+        let place = match nav.position {
+            Some((n, total)) => format!("section {n}/{total}"),
+            None => "section".to_string(),
+        };
+        let sub = nav.sub(Some(place));
+        let footer = Footer::Bar { nav, book: true };
+        self.render(fonts, page, None, footer, sub.as_deref())
     }
 
     /// A footnote page: the pager footer (`n / N`, arrows) and Back; note spans inside it are
@@ -1236,42 +1210,43 @@ impl ItemLayout {
         let g = self.g;
         let count = self.pages.len();
         let page = page.min(count - 1);
-        let mut s = g.surface();
-        let mut targets = chrome(
+        let mut c = Canvas::new(fonts, g.o);
+        let chrome = chrome(
+            &mut c,
             g,
-            fonts,
-            &mut s,
-            &self.title,
             page,
             count,
-            mark,
+            Head {
+                title: &self.title,
+                sub,
+                mark,
+            },
             footer,
-            sub,
         );
         let mut notes: Vec<(Rect, Target)> = Vec::new();
         for &(i, y) in &self.pages[page] {
             let l = &self.lines[i];
             if let Some(img) = &l.img {
-                draw_image(g, fonts, &mut s, img, y, l.h);
+                draw_image(g, fonts, &mut c.s, img, y, l.h);
                 continue;
             }
             let x = g.tx + l.indent;
             let baseline = y + ((l.h as f32 - l.px) / 2.0 + l.px * 0.8).round() as i32;
             if let Some(lvl) = l.bullet {
-                draw_bullet(&mut s, fonts, lvl, g.tx + l.indent - 32, y, l, baseline);
+                draw_bullet(&mut c.s, fonts, lvl, g.tx + l.indent - 32, y, l, baseline);
             }
             if l.bar {
-                s.fill_rect(Rect::new(g.tx + 6, y, 5, l.h as u32), 0x70);
+                c.s.fill_rect(Rect::new(g.tx + 6, y, 5, l.h as u32), 0x70);
             }
             let mut pen = x;
             for (t, w, tag) in &l.pieces {
-                let dw = fonts.draw(&mut s, *w, t, l.px, pen, baseline, l.gray);
+                let dw = fonts.draw(&mut c.s, *w, t, l.px, pen, baseline, l.gray);
                 if let Some(id) = (*tag as usize)
                     .checked_sub(1)
                     .and_then(|n| self.note_ids.get(n))
                 {
                     // Underline the reference and widen its hit rect to a fingertip.
-                    s.fill_rect(Rect::new(pen, baseline + 4, dw.max(1) as u32, 2), l.gray);
+                    c.s.fill_rect(Rect::new(pen, baseline + 4, dw.max(1) as u32, 2), l.gray);
                     let pad = ((NOTE_MIN_W - dw) / 2).max(8);
                     let x0 = (pen - pad).max(0);
                     let x1 = (pen + dw + pad).min(g.w);
@@ -1283,16 +1258,11 @@ impl ItemLayout {
                 pen += dw;
             }
         }
-        // Note targets come before the page zones (the last two entries; first match wins).
-        let at = targets.len() - 2;
-        targets.splice(at..at, notes);
-        Frame {
-            orientation: g.o,
-            surface: s,
-            dynamic: Vec::new(),
-            targets,
-            pages: count,
-        }
+        // Controls first, then note targets, then the page zones (first match wins).
+        c.targets.extend(chrome.controls);
+        c.targets.extend(notes);
+        c.targets.extend(chrome.zones);
+        c.finish(Vec::new(), count)
     }
 }
 
@@ -1304,57 +1274,51 @@ const NOTE_MIN_W: i32 = 64;
 pub fn toc_index(fonts: &Fonts, toc: &[TocEntry], page: usize, orientation: Orientation) -> Frame {
     const TOC_ROW_H: i32 = 76;
     let g = Geo::new(orientation);
-    let mut s = g.surface();
+    let mut c = Canvas::new(fonts, orientation);
     let heights = vec![TOC_ROW_H; toc.len()];
     let starts = row_pages(g, &heights);
     let count = starts.len();
     let page = page.min(count - 1);
     let end = starts.get(page + 1).copied().unwrap_or(toc.len());
     let header = format!("Contents · {}", toc.len());
-    let mut targets = chrome(
+    let chrome = chrome(
+        &mut c,
         g,
-        fonts,
-        &mut s,
-        &header,
         page,
         count,
-        None,
+        Head {
+            title: &header,
+            sub: None,
+            mark: None,
+        },
         Footer::Pager,
-        None,
     );
     if toc.is_empty() {
         let t = "No contents";
         let w = fonts.measure(Weight::Medium, t, 36.0);
-        fonts.draw(&mut s, Weight::Medium, t, 36.0, (g.w - w) / 2, 600, 0x50);
+        fonts.draw(&mut c.s, Weight::Medium, t, 36.0, (g.w - w) / 2, 600, 0x50);
     }
-    let mut rows = Vec::new();
     let mut y = BODY_TOP;
     for (k, e) in toc.iter().enumerate().take(end).skip(starts[page]) {
         let indent = 36 * e.level.min(4) as i32;
-        s.fill_rect(Rect::new(g.tx, y, MEASURE as u32, 2), 0xB0);
+        c.s.fill_rect(Rect::new(g.tx, y, MEASURE as u32, 2), 0xB0);
         let w = if e.level == 0 {
             Weight::Bold
         } else {
             Weight::Medium
         };
         let t = fonts.ellipsize(w, &e.title, 30.0, MEASURE - indent);
-        fonts.draw(&mut s, w, &t, 30.0, g.tx + indent, y + 48, 0);
+        fonts.draw(&mut c.s, w, &t, 30.0, g.tx + indent, y + 48, 0);
         let row = if orientation == Orientation::Landscape {
             Rect::new(g.tx, y, MEASURE as u32, TOC_ROW_H as u32)
         } else {
             Rect::new(0, y, g.w as u32, TOC_ROW_H as u32)
         };
-        rows.push((row, Target::TocEntry(k as u32)));
+        c.targets.push((row, Target::TocEntry(k as u32)));
         y += TOC_ROW_H;
     }
-    rows.append(&mut targets);
-    Frame {
-        orientation: g.o,
-        surface: s,
-        dynamic: Vec::new(),
-        targets: rows,
-        pages: count,
-    }
+    chrome.push_into(&mut c);
+    c.finish(Vec::new(), count)
 }
 
 /// A footnote page: `note`'s blocks laid out like an item page, paged when long, with Back.

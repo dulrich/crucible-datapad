@@ -1,10 +1,10 @@
 mod common;
 
-use common::{book_blocks, book_layout, book_nav, converted_shelf, idx_feed, none, L, P};
+use common::{book_blocks, book_layout, book_nav, converted_shelf, idx_feed, L, P};
 use feeds::models::{Block, BlockKind};
 use ui::{
-    bookshelf_index, dashboard, hit_test, note_page, reading_index, toc_index, Fonts, Gray,
-    ItemLayout, ItemNav, Orientation, QueueId, Target,
+    bookshelf_index, dashboard, hit_test, note_page, reading_index, toc_index, BarNav, Fonts, Gray,
+    IndexMarks, ItemLayout, Orientation, QueueId, Target,
 };
 
 fn para(t: &str) -> Block {
@@ -173,14 +173,14 @@ fn progress_in_the_chrome_changes_only_when_given() {
     let f = Fonts::embedded();
     let item = common::item("T", 4);
     let l = ItemLayout::new(&f, &item, P, 1, &|_| None);
-    let a = l.page_frame(&f, 0, false, &ItemNav::default());
+    let a = l.page_frame(&f, 0, false, &BarNav::default());
     let b = l.page_frame(
         &f,
         0,
         false,
-        &ItemNav {
+        &BarNav {
             progress: Some(5),
-            ..ItemNav::default()
+            ..BarNav::default()
         },
     );
     assert_ne!(a.surface.data(), b.surface.data());
@@ -274,19 +274,31 @@ fn converted_books_open_in_the_reader_others_hand_off() {
 fn index_progress_only_when_mapped() {
     let f = Fonts::embedded();
     let feed = idx_feed(12);
-    let plain = reading_index(&f, &feed, None, 0, P, &none(), None, &Default::default());
+    let plain = reading_index(&f, &feed, None, 0, P, &IndexMarks::default());
     let with = reading_index(
         &f,
         &feed,
         None,
         0,
         P,
-        &none(),
-        None,
-        &common::progress_map(),
+        &IndexMarks {
+            progress: common::progress_map(),
+            ..Default::default()
+        },
     );
     assert_ne!(plain.surface.data(), with.surface.data());
-    let unmatched = [("nope".to_string(), 9u8)].into_iter().collect();
-    let same = reading_index(&f, &feed, None, 0, P, &none(), None, &unmatched);
+    let unmatched: std::collections::HashMap<String, u8> =
+        [("nope".to_string(), 9u8)].into_iter().collect();
+    let same = reading_index(
+        &f,
+        &feed,
+        None,
+        0,
+        P,
+        &IndexMarks {
+            progress: unmatched.clone(),
+            ..Default::default()
+        },
+    );
     assert_eq!(plain.surface.data(), same.surface.data());
 }

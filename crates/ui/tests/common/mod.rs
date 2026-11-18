@@ -6,8 +6,8 @@ use feeds::models::*;
 use std::collections::HashSet;
 use ui::{
     away, away_with, bookshelf_index, dashboard, note_page, reading_index, settings, toc_index,
-    AwayContent, BookEntry, BookNav, BurnStyle, DashboardInput, DeviceStatus, Feed, Fonts, Frame,
-    Gray, ItemLayout, ItemNav, Orientation, QueueId, QuoteBox, ReadingEntry, ReadingIndex,
+    AwayContent, BarNav, BookEntry, BurnStyle, DashboardInput, DeviceStatus, Feed, Fonts, Frame,
+    Gray, IndexMarks, ItemLayout, Orientation, QueueId, QuoteBox, ReadingEntry, ReadingIndex,
     SettingsInput, UsbControl,
 };
 
@@ -23,7 +23,7 @@ pub fn reading_item(
         fonts,
         page,
         false,
-        &ItemNav::default(),
+        &BarNav::default(),
     )
 }
 
@@ -408,10 +408,6 @@ pub fn gradient(w: u32, h: u32) -> Vec<u8> {
 pub const P: Orientation = Orientation::Portrait;
 pub const L: Orientation = Orientation::Landscape;
 
-pub fn none() -> HashSet<String> {
-    HashSet::new()
-}
-
 pub fn ids(v: &[&str]) -> HashSet<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
@@ -425,8 +421,8 @@ pub fn idx_feed(n: usize) -> Feed<ReadingIndex> {
 }
 
 /// The control bar state for the `n`-th of 98 queued items (1 first, 98 last).
-pub fn nav(n: usize) -> ItemNav {
-    ItemNav {
+pub fn nav(n: usize) -> BarNav {
+    BarNav {
         prev: n > 1,
         next: n < 98,
         position: Some((n, 98)),
@@ -441,7 +437,7 @@ pub fn bar_frame(
     o: Orientation,
     preset: u8,
     page: usize,
-    nav: ItemNav,
+    nav: BarNav,
 ) -> Frame {
     ItemLayout::new(f, item, o, preset, &|_| None).page_frame(f, page, false, &nav)
 }
@@ -573,11 +569,11 @@ pub fn book_layout(f: &Fonts, o: Orientation) -> ItemLayout {
     )
 }
 
-pub fn book_nav() -> BookNav {
-    BookNav {
-        prev_section: true,
-        next_section: false,
-        label: "3/12".into(),
+pub fn book_nav() -> BarNav {
+    BarNav {
+        prev: true,
+        next: false,
+        position: Some((3, 12)),
         progress: Some(27),
     }
 }
@@ -666,29 +662,11 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ("reading-item-last", reading_item(f, &item, pages - 1, P)),
         (
             "reading-index",
-            reading_index(
-                f,
-                &idx_feed(12),
-                None,
-                0,
-                P,
-                &none(),
-                None,
-                &Default::default(),
-            ),
+            reading_index(f, &idx_feed(12), None, 0, P, &IndexMarks::default()),
         ),
         (
             "reading-index-missing",
-            reading_index(
-                f,
-                &Feed::Missing(None),
-                None,
-                0,
-                P,
-                &none(),
-                None,
-                &Default::default(),
-            ),
+            reading_index(f, &Feed::Missing(None), None, 0, P, &IndexMarks::default()),
         ),
         (
             "dashboard-fresh-landscape",
@@ -700,16 +678,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ),
         (
             "reading-index-landscape",
-            reading_index(
-                f,
-                &idx_feed(12),
-                None,
-                0,
-                L,
-                &none(),
-                None,
-                &Default::default(),
-            ),
+            reading_index(f, &idx_feed(12), None, 0, L, &IndexMarks::default()),
         ),
         ("reading-item-p1-landscape", reading_item(f, &item, 0, L)),
         ("dashboard-busy", dashboard(f, &busy_input(), P)),
@@ -732,11 +701,11 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ),
         (
             "reading-item-marked",
-            ItemLayout::new(f, &item, P, 1, &|_| None).page_frame(f, 0, true, &ItemNav::default()),
+            ItemLayout::new(f, &item, P, 1, &|_| None).page_frame(f, 0, true, &BarNav::default()),
         ),
         (
             "reading-item-marked-landscape",
-            ItemLayout::new(f, &item, L, 1, &|_| None).page_frame(f, 0, true, &ItemNav::default()),
+            ItemLayout::new(f, &item, L, 1, &|_| None).page_frame(f, 0, true, &BarNav::default()),
         ),
         (
             "reading-index-pending",
@@ -746,9 +715,10 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 None,
                 0,
                 P,
-                &none(),
-                Some("item-1"),
-                &Default::default(),
+                &IndexMarks {
+                    pending: Some("item-1".to_string()),
+                    ..Default::default()
+                },
             ),
         ),
         (
@@ -759,9 +729,10 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 None,
                 0,
                 P,
-                &ids(&["item-0", "item-2", "item-5"]),
-                None,
-                &Default::default(),
+                &IndexMarks {
+                    read: ids(&["item-0", "item-2", "item-5"]),
+                    ..Default::default()
+                },
             ),
         ),
         (
@@ -872,7 +843,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                     data: &buf[..],
                 })
             };
-            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, false, &ItemNav::default())
+            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, false, &BarNav::default())
         }),
         ("reading-item-image-placeholder", {
             let buf = gradient(100, 50);
@@ -895,7 +866,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                     data: &buf[..],
                 })
             };
-            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, false, &ItemNav::default())
+            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, false, &BarNav::default())
         }),
         (
             "reading-index-today",
@@ -905,9 +876,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 Some(QueueId::Today),
                 0,
                 P,
-                &none(),
-                None,
-                &Default::default(),
+                &IndexMarks::default(),
             ),
         ),
         (
@@ -918,9 +887,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 Some(QueueId::Works),
                 0,
                 P,
-                &none(),
-                None,
-                &Default::default(),
+                &IndexMarks::default(),
             ),
         ),
         (
@@ -931,9 +898,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 Some(QueueId::Today),
                 0,
                 L,
-                &none(),
-                None,
-                &Default::default(),
+                &IndexMarks::default(),
             ),
         ),
         (
@@ -948,7 +913,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         (
             "reading-item-italic",
             ItemLayout::from_blocks(f, "Italics", None, &book_blocks(), P, 1, &|_| None)
-                .page_frame(f, 0, false, &ItemNav::default()),
+                .page_frame(f, 0, false, &BarNav::default()),
         ),
         (
             "reading-item-progress",
@@ -956,7 +921,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 f,
                 0,
                 false,
-                &ItemNav {
+                &BarNav {
                     progress: Some(42),
                     ..nav(7)
                 },
@@ -968,7 +933,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ),
         (
             "book-page-landscape",
-            book_layout(f, L).book_frame(f, 0, &BookNav::default()),
+            book_layout(f, L).book_frame(f, 0, &BarNav::default()),
         ),
         ("toc-index", toc_index(f, &toc(), 0, P)),
         ("toc-index-page2", toc_index(f, &toc(), 1, P)),
@@ -980,7 +945,17 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ),
         (
             "reading-index-progress",
-            reading_index(f, &idx_feed(12), None, 0, P, &none(), None, &progress_map()),
+            reading_index(
+                f,
+                &idx_feed(12),
+                None,
+                0,
+                P,
+                &IndexMarks {
+                    progress: progress_map(),
+                    ..Default::default()
+                },
+            ),
         ),
         ("dashboard-bookshelf-converted", {
             let mut i = tab_input(QueueId::Bookshelf);

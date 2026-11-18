@@ -171,6 +171,22 @@ impl Fonts {
         self.draw(surf, w, s, px, right - width, baseline, gray);
     }
 
+    /// Draw `s` centred on `cx` (its left edge is `cx - width / 2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_center(
+        &self,
+        surf: &mut Surface,
+        w: Weight,
+        s: &str,
+        px: f32,
+        cx: i32,
+        baseline: i32,
+        gray: u8,
+    ) {
+        let width = self.measure(w, s, px);
+        self.draw(surf, w, s, px, cx - width / 2, baseline, gray);
+    }
+
     /// Greedy word-wrap into lines no wider than `max_w`; words wider than `max_w` are split by character.
     pub fn wrap(&self, w: Weight, text: &str, px: f32, max_w: i32) -> Vec<String> {
         self.wrap_runs(&[(text, w)], px, max_w)
