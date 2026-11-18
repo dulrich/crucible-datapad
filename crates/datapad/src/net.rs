@@ -42,16 +42,30 @@ pub enum Job {
     Prefetch(Vec<String>),
     /// A user open of an uncached item; jumps the queue.
     Fetch(String),
+    /// A user open of an exporter book (staging + swap of its current rev); jumps the queue like
+    /// `Fetch`.
+    #[allow(dead_code)] // WP-5 enqueues it
+    BookOpen(String),
+    /// Fetch the images of `section` and the next one of the book's complete rev `rev`
+    /// (prefetch class: FIFO, dropped with the prefetch).
+    BookImages {
+        id: String,
+        rev: String,
+        section: u32,
+    },
 }
 
-/// Pending jobs. Pop order: Fetch (latest first), Flush, Refresh, Prefetch batches (FIFO).
+/// Pending jobs. Pop order: user opens (`Fetch`/`BookOpen`, latest first), Flush, Refresh, book
+/// image jobs (FIFO), Prefetch batches (FIFO).
 #[derive(Debug, Default)]
 pub struct Queue {
-    fetch: VecDeque<String>,
+    /// `Job::Fetch` / `Job::BookOpen`, newest at the front.
+    user: VecDeque<Job>,
     flush: bool,
     refresh: bool,
     refresh_running: bool,
     prefetch: VecDeque<Vec<String>>,
+    book_images: VecDeque<(String, String, u32)>,
 }
 
 impl Queue {
@@ -67,17 +81,25 @@ impl Queue {
                 true
             }
             Job::Flush => !std::mem::replace(&mut self.flush, true),
-            Job::Fetch(id) => {
-                if self.fetch.contains(&id) {
+            j @ (Job::Fetch(_) | Job::BookOpen(_)) => {
+                if self.user.contains(&j) {
                     return false;
                 }
-                self.fetch.push_front(id);
+                self.user.push_front(j);
+                true
+            }
+            Job::BookImages { id, rev, section } => {
+                let k = (id, rev, section);
+                if self.book_images.contains(&k) {
+                    return false;
+                }
+                self.book_images.push_back(k);
                 true
             }
             Job::Prefetch(ids) => {
                 let mut fresh: Vec<String> = Vec::new();
                 for id in ids {
-                    let queued = self.fetch.contains(&id)
+                    let queued = self.user.contains(&Job::Fetch(id.clone()))
                         || fresh.contains(&id)
                         || self.prefetch.iter().any(|b| b.contains(&id));
                     if !queued {
@@ -94,8 +116,8 @@ impl Queue {
     }
 
     pub fn pop(&mut self) -> Option<Job> {
-        if let Some(id) = self.fetch.pop_front() {
-            return Some(Job::Fetch(id));
+        if let Some(j) = self.user.pop_front() {
+            return Some(j);
         }
         if std::mem::take(&mut self.flush) {
             return Some(Job::Flush);
@@ -103,6 +125,9 @@ impl Queue {
         if std::mem::take(&mut self.refresh) {
             self.refresh_running = true;
             return Some(Job::Refresh);
+        }
+        if let Some((id, rev, section)) = self.book_images.pop_front() {
+            return Some(Job::BookImages { id, rev, section });
         }
         self.prefetch.pop_front().map(Job::Prefetch)
     }
@@ -113,11 +138,16 @@ impl Queue {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.fetch.is_empty() && !self.flush && !self.refresh && self.prefetch.is_empty()
+        self.user.is_empty()
+            && !self.flush
+            && !self.refresh
+            && self.prefetch.is_empty()
+            && self.book_images.is_empty()
     }
 
     pub fn drop_prefetch(&mut self) {
         self.prefetch.clear();
+        self.book_images.clear();
     }
 
     /// Everything queued, in pop order (used when a window could not be opened).
@@ -395,6 +425,17 @@ pub trait Net {
     fn fetch_item(&mut self, id: &str, stop: &AtomicBool) -> Fetched;
     /// `POST /reading/<id>/read`; `Ok(status)` for any HTTP answer, `Err` for transport failures.
     fn post_read(&mut self, id: &str, read: bool) -> Result<u16, String>;
+    /// Fetch `/books/index.json` into the book store (an error or 404 keeps the previous index);
+    /// `true` = a new index was stored.
+    fn refresh_books(&mut self, _stop: &AtomicBool) -> bool {
+        false
+    }
+    /// Open transaction of one book (`books::BookStore::open`); `true` = a complete rev is readable.
+    fn open_book(&mut self, _id: &str, _stop: &AtomicBool) -> bool {
+        false
+    }
+    /// Images of `section` and the next one into the complete rev `rev`.
+    fn book_images(&mut self, _id: &str, _rev: &str, _section: u32, _stop: &AtomicBool) {}
 }
 
 /// One Wi-Fi window around `f`, restoring the prior state afterwards.
@@ -534,6 +575,10 @@ pub enum NetDone {
     Refreshed(Result<(), String>),
     /// A user-requested Fetch finished; `ok` = the item JSON is cached.
     Fetched { id: String, ok: bool },
+    /// A `Job::BookOpen` finished; `ok` = a complete rev is readable (possibly the old one).
+    BookOpened { id: String, ok: bool },
+    /// A Refresh stored a new books index.
+    BookIndex,
 }
 
 // ---- worker ----
@@ -707,7 +752,8 @@ fn worker_loop<N: Net, W: Wifi>(
                         done(NetDone::Refreshed(Err(e.clone())));
                     }
                     Job::Fetch(id) => done(NetDone::Fetched { id, ok: false }),
-                    Job::Flush | Job::Prefetch(_) => {}
+                    Job::BookOpen(id) => done(NetDone::BookOpened { id, ok: false }),
+                    Job::Flush | Job::Prefetch(_) | Job::BookImages { .. } => {}
                 }
             }
         }
@@ -752,11 +798,19 @@ fn run_job<N: Net>(
             let f = net.fetch_item(&id, stop);
             done(NetDone::Fetched { id, ok: f.json });
         }
+        Job::BookOpen(id) => {
+            let ok = net.open_book(&id, stop);
+            done(NetDone::BookOpened { id, ok });
+        }
+        Job::BookImages { id, rev, section } => net.book_images(&id, &rev, section, stop),
         Job::Flush => {
             flush(outbox, &mut |id, v| net.post_read(id, v), stop);
         }
         Job::Refresh => {
             net.refresh(stop);
+            if net.refresh_books(stop) {
+                done(NetDone::BookIndex);
+            }
             lock(&sh.inner).queue.refresh_done();
             done(NetDone::Refreshed(Ok(())));
         }
@@ -987,6 +1041,127 @@ mod tests {
         q.push(Job::Refresh);
         q.drop_prefetch();
         assert_eq!(q.drain(), vec![Job::Refresh], "going away drops prefetch");
+    }
+
+    fn bi(id: &str, rev: &str, section: u32) -> Job {
+        Job::BookImages {
+            id: id.into(),
+            rev: rev.into(),
+            section,
+        }
+    }
+
+    #[test]
+    fn book_jobs_order_and_dedup() {
+        let mut q = Queue::default();
+        assert!(q.push(Job::Prefetch(ids(&["p"]))));
+        assert!(q.push(bi("b", "r", 0)));
+        assert!(q.push(bi("b", "r", 1)));
+        assert!(!q.push(bi("b", "r", 0)), "duplicate image job");
+        assert!(q.push(bi("b", "r2", 0)), "another rev is another job");
+        assert!(q.push(Job::Fetch("f".into())));
+        assert!(q.push(Job::BookOpen("x".into())));
+        assert!(q.push(Job::BookOpen("y".into())));
+        assert!(!q.push(Job::BookOpen("y".into())));
+        assert!(q.push(Job::Refresh));
+        assert_eq!(
+            q.drain(),
+            vec![
+                Job::BookOpen("y".into()),
+                Job::BookOpen("x".into()),
+                Job::Fetch("f".into()),
+                Job::Refresh,
+                bi("b", "r", 0),
+                bi("b", "r", 1),
+                bi("b", "r2", 0),
+                Job::Prefetch(ids(&["p"])),
+            ]
+        );
+        q.push(bi("b", "r", 0));
+        q.push(Job::BookOpen("z".into()));
+        q.drop_prefetch();
+        assert_eq!(q.drain(), vec![Job::BookOpen("z".into())], "images dropped");
+    }
+
+    #[derive(Clone, Default)]
+    struct BookNet {
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Net for BookNet {
+        fn refresh(&mut self, _: &AtomicBool) {}
+        fn needs_fetch(&mut self, _: &str) -> bool {
+            false
+        }
+        fn fetch_item(&mut self, _: &str, _: &AtomicBool) -> Fetched {
+            Fetched {
+                json: false,
+                complete: false,
+            }
+        }
+        fn post_read(&mut self, _: &str, _: bool) -> Result<u16, String> {
+            Ok(200)
+        }
+        fn refresh_books(&mut self, _: &AtomicBool) -> bool {
+            lock(&self.log).push("index".into());
+            true
+        }
+        fn open_book(&mut self, id: &str, _: &AtomicBool) -> bool {
+            lock(&self.log).push(format!("open {id}"));
+            id != "bad"
+        }
+        fn book_images(&mut self, id: &str, rev: &str, section: u32, _: &AtomicBool) {
+            lock(&self.log).push(format!("img {id} {rev} {section}"));
+        }
+    }
+
+    #[test]
+    fn worker_runs_book_jobs_and_reports() {
+        let d = tmp("bookworker");
+        let outbox = Arc::new(Mutex::new(Outbox::empty(&d.join("o.json"))));
+        let net = BookNet::default();
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let mut h = NetHandle::spawn(
+            net.clone(),
+            FakeWifi::default(),
+            outbox,
+            Duration::from_secs(60),
+            move |d| {
+                let _ = lock(&tx).send(d);
+            },
+        );
+        let t = Duration::from_secs(5);
+        h.enqueue(Job::Refresh);
+        assert_eq!(rx.recv_timeout(t), Ok(NetDone::BookIndex));
+        assert_eq!(rx.recv_timeout(t), Ok(NetDone::Refreshed(Ok(()))));
+        h.enqueue(Job::BookOpen("good".into()));
+        assert_eq!(
+            rx.recv_timeout(t),
+            Ok(NetDone::BookOpened {
+                id: "good".into(),
+                ok: true
+            })
+        );
+        h.enqueue(Job::BookOpen("bad".into()));
+        assert_eq!(
+            rx.recv_timeout(t),
+            Ok(NetDone::BookOpened {
+                id: "bad".into(),
+                ok: false
+            })
+        );
+        h.enqueue(bi("good", "r", 3));
+        let deadline = Instant::now() + t;
+        while lock(&net.log).len() < 4 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            *lock(&net.log),
+            ["index", "open good", "open bad", "img good r 3"]
+        );
+        h.shutdown();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[derive(Clone, Default)]

@@ -13,6 +13,7 @@ use feeds::models::{parse_image_src, valid_item_id, AwayIndex, BlockKind};
 use ui::{Feed, ReadingIndex, ReadingItem};
 
 use crate::away::{self, K_AWAY};
+use crate::books::{self, BookStore, GetErr};
 use crate::clock;
 use crate::config::{AwayMode, Config, State, STATE_PATH};
 use crate::lifecycle::beat;
@@ -170,6 +171,24 @@ impl DeviceNet {
     }
 }
 
+impl DeviceNet {
+    /// The exporter fetcher for the book store (bearer, timeout, heartbeat per request); `None`
+    /// when reading is not configured. Runs inside the worker's OTA-checked Wi-Fi window.
+    fn book_get(&self) -> Option<impl FnMut(&str) -> Result<Vec<u8>, GetErr>> {
+        let base = self.cfg.reading_base()?.to_string();
+        let token = self.cfg.reading.token.clone();
+        Some(move |path: &str| {
+            let r = get_with(&format!("{base}/{path}"), FETCH_TIMEOUT, token.as_deref());
+            beat();
+            match r {
+                Ok(resp) => Ok(resp.body),
+                Err(HttpError::Status(404)) => Err(GetErr::NotFound),
+                Err(e) => Err(GetErr::Other(e.to_string())),
+            }
+        })
+    }
+}
+
 impl Net for DeviceNet {
     fn refresh(&mut self, stop: &AtomicBool) {
         // The mode is re-read from `state.json` (saved on every mode tap) on each refresh, so a
@@ -189,6 +208,27 @@ impl Net for DeviceNet {
             }
         }
         self.refresh_away(mode, stop);
+    }
+
+    fn refresh_books(&mut self, stop: &AtomicBool) -> bool {
+        let Some(mut get) = self.book_get() else {
+            return false;
+        };
+        BookStore::new(books::BOOKS_DIR).refresh_index(&mut get, stop)
+    }
+
+    fn open_book(&mut self, id: &str, stop: &AtomicBool) -> bool {
+        let Some(mut get) = self.book_get() else {
+            return false;
+        };
+        BookStore::new(books::BOOKS_DIR).open(id, &mut get, stop)
+    }
+
+    fn book_images(&mut self, id: &str, rev: &str, section: u32, stop: &AtomicBool) {
+        let Some(mut get) = self.book_get() else {
+            return;
+        };
+        BookStore::new(books::BOOKS_DIR).fetch_images(id, rev, section, &mut get, stop);
     }
 
     fn needs_fetch(&mut self, id: &str) -> bool {

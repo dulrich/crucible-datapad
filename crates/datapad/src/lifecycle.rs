@@ -56,8 +56,11 @@ pub fn writes_allowed() -> bool {
     !handed_back()
 }
 
-/// Create the hand-back marker (before anything else on the USB exit).
+/// Create the hand-back marker (before anything else on the USB exit). Waits up to 2 s for the book
+/// store gate so a store step in flight finishes first (`books` module doc); on expiry the marker
+/// is written anyway and the store's next per-step check abandons.
 pub fn mark_handback() -> std::io::Result<()> {
+    let _gate = crate::books::gate_wait(std::time::Duration::from_secs(2));
     std::fs::write(marker_path(), b"usb\n")
 }
 

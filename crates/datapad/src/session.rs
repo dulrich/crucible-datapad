@@ -728,6 +728,12 @@ impl Session {
                     logf!("item {id}: fetch failed");
                 }
             }
+            // WP-5: open on completion (the store itself is already current on disk).
+            NetDone::BookOpened { id, ok } => {
+                logf!("book {id}: open job done ok={ok}");
+            }
+            // WP-5: open on completion (re-join the Bookshelf from the refreshed index).
+            NetDone::BookIndex => {}
         }
         req
     }
