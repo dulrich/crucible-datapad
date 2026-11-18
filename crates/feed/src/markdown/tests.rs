@@ -160,6 +160,26 @@ fn bold_ranges_survive_later_cleaning() {
 }
 
 #[test]
+fn italic_ranges_beside_bold() {
+    let s = clean_inline_spans;
+    assert_eq!(
+        s("*a* _b_ c"),
+        ("a b c".into(), vec![], vec![(0, 1), (2, 3)])
+    );
+    assert_eq!(s("***a*** b"), ("a b".into(), vec![(0, 1)], vec![(0, 1)]));
+    assert_eq!(
+        s("**a *b* c**"),
+        ("a b c".into(), vec![(0, 5)], vec![(2, 3)])
+    );
+    assert_eq!(s("2*3*4 x"), ("2*3*4 x".into(), vec![], vec![]));
+    let b = to_blocks("é *é😀* **x**\n");
+    assert_eq!(
+        (b[0].bold.clone(), b[0].italic.clone()),
+        (vec![(5, 6)], vec![(2, 4)])
+    );
+}
+
+#[test]
 fn emphasis_stripped_without_mangling() {
     assert_eq!(
         clean_inline("**bold** __bold2__ *it* _it2_ ***both***"),

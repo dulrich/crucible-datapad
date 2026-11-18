@@ -18,8 +18,10 @@ serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.154"
 feeds = { path = "../feeds" }
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 ui = { path = "../ui" }
 
 [lints]

@@ -430,6 +430,18 @@ pub fn probe_dims(path: &Path) -> Option<(u32, u32)> {
     (w > 0 && h > 0 && dec.total_bytes() <= MAX_DECODE_ALLOC).then_some((w, h))
 }
 
+/// [`probe_dims`] over in-memory bytes (an EPUB member).
+pub fn probe_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    use image::{ImageDecoder, ImageReader};
+    let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(decode_limits());
+    let dec = reader.into_decoder().ok()?;
+    let (w, h) = dec.dimensions();
+    (w > 0 && h > 0 && dec.total_bytes() <= MAX_DECODE_ALLOC).then_some((w, h))
+}
+
 /// Images whose header probed fine but whose encode failed, by (path, stamp): the next build
 /// renders them `src: null`. Each is logged once.
 fn failed() -> &'static Mutex<HashSet<(PathBuf, Stamp)>> {

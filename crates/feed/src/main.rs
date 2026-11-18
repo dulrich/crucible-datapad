@@ -3,7 +3,7 @@
 use datapad_feed::bundle::NoteCache;
 use datapad_feed::cli::{decide, Action, Env, ServeOpts, USAGE};
 use datapad_feed::cv::{self, watch_forever, Changes};
-use datapad_feed::{auth, away, fetch_bundle, http, probe_views};
+use datapad_feed::{auth, away, books, fetch_bundle, http, probe_views};
 use feeds::cache::now_secs;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -52,6 +52,13 @@ fn serve(o: ServeOpts) -> Result<(), String> {
             away::run_builder(gallery, resolve, away_out, away::AWAY_POLL)
         })
         .map_err(|e| format!("spawn away builder: {e}"))?;
+    eprintln!("datapad-feed: books dir {}", o.books.display());
+    let library = Arc::new(books::Library::new(o.books));
+    let poll = library.clone();
+    std::thread::Builder::new()
+        .name("books-scan".into())
+        .spawn(move || poll.run(http::POLL))
+        .map_err(|e| format!("spawn books scanner: {e}"))?;
     let images = http::Images::default()
         .spawn_warmer()
         .map_err(|e| format!("spawn image warmer: {e}"))?;
@@ -79,6 +86,7 @@ fn serve(o: ServeOpts) -> Result<(), String> {
         .with_fleet(fleet_slot)
         .with_away(away_slot)
         .with_images(images)
+        .with_books(library)
         .serve(&listener);
     Ok(())
 }
@@ -115,6 +123,7 @@ fn main() -> ExitCode {
             datapad_feed::bundle::run_trial(&sources, &out).map(|s| print!("{s}"))
         }
         Ok(Action::Annotate(o)) => datapad_feed::annotate::run(o),
+        Ok(Action::ProbeBooks { books }) => books::probe_books(&books).map(|s| print!("{s}")),
         Err(e) => Err(e),
     };
     match result {

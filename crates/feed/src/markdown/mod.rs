@@ -46,12 +46,13 @@ fn block(kind: BlockKind, text: String, level: Option<u8>) -> Block {
 
 /// A text block from raw inline markdown: cleaned text plus its bold ranges.
 fn text_block(kind: BlockKind, raw: &str, level: Option<u8>) -> Option<Block> {
-    let (text, bold) = clean_inline_bold(raw);
+    let (text, bold, italic) = clean_inline_spans(raw);
     if text.is_empty() {
         return None;
     }
     let mut b = block(kind, text, level);
     b.bold = bold;
+    b.italic = italic;
     Some(b)
 }
 
@@ -102,20 +103,25 @@ fn is_word(c: Option<&char>) -> bool {
 /// Strips `**x**`, `__x__`, `*x*`, `_x_` markers, keeping the text. A pair counts only when
 /// the opener is followed by non-space and the closer preceded by non-space; `_` pairs also
 /// need word boundaries outside, and `*` pairs may not sit inside a word (`2*3*4`).
-fn strip_emphasis(s: &str) -> Vec<(char, bool)> {
+fn strip_emphasis(s: &str) -> Vec<(char, u8)> {
     let c: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
-    emphasis(&c, false, &mut out);
+    emphasis(&c, 0, &mut out);
     out
 }
 
-/// Emits the cleaned chars of `c`, each flagged when it sits inside a bold pair (`n >= 2`).
-fn emphasis(c: &[char], bold: bool, out: &mut Vec<(char, bool)>) {
+/// Span flag bits of [`strip_emphasis`]: inside a bold pair (`n >= 2`) / an italic pair
+/// (`n` odd: `*x*` italic, `***x***` both).
+const BOLD: u8 = 1;
+const ITALIC: u8 = 2;
+
+/// Emits the cleaned chars of `c`, each flagged with the [`BOLD`]/[`ITALIC`] pairs it sits in.
+fn emphasis(c: &[char], flags: u8, out: &mut Vec<(char, u8)>) {
     let mut i = 0;
     while i < c.len() {
         let m = c[i];
         if m != '*' && m != '_' {
-            out.push((m, bold));
+            out.push((m, flags));
             i += 1;
             continue;
         }
@@ -132,13 +138,14 @@ fn emphasis(c: &[char], bold: bool, out: &mut Vec<(char, bool)>) {
                 n,
                 is_word(i.checked_sub(1).and_then(|p| c.get(p))),
             ) {
-                emphasis(&c[after..j], bold || n >= 2, out);
+                let add = if n >= 2 { BOLD } else { 0 } | if n % 2 == 1 { ITALIC } else { 0 };
+                emphasis(&c[after..j], flags | add, out);
                 i = j + n;
                 continue;
             }
         }
         for _ in 0..n {
-            out.push((m, bold));
+            out.push((m, flags));
         }
         i = after;
     }
@@ -221,9 +228,18 @@ pub fn clean_inline(s: &str) -> String {
 /// sorted, merged). Emphasis is stripped after link removal; whitespace is collapsed last
 /// with the bold flag carried per char, so offsets are valid against the final text.
 fn clean_inline_bold(s: &str) -> (String, Vec<(u32, u32)>) {
+    let (text, bold, _) = clean_inline_spans(s);
+    (text, bold)
+}
+
+/// Half-open char ranges into a block's text.
+type Spans = Vec<(u32, u32)>;
+
+/// [`clean_inline`] plus the bold and italic char ranges of the cleaned text.
+fn clean_inline_spans(s: &str) -> (String, Spans, Spans) {
     let flagged = strip_emphasis(&inline_links(s));
-    let mut chars: Vec<(char, bool)> = Vec::with_capacity(flagged.len());
-    let mut pending: Option<bool> = None; // flag of the first whitespace in a pending run
+    let mut chars: Vec<(char, u8)> = Vec::with_capacity(flagged.len());
+    let mut pending: Option<u8> = None; // flags of the first whitespace in a pending run
     for (ch, b) in flagged {
         if ch.is_whitespace() {
             pending.get_or_insert(b);
@@ -236,11 +252,18 @@ fn clean_inline_bold(s: &str) -> (String, Vec<(u32, u32)>) {
         }
         chars.push((ch, b));
     }
+    let bold = flag_ranges(&chars, BOLD);
+    let italic = flag_ranges(&chars, ITALIC);
+    (chars.iter().map(|&(c, _)| c).collect(), bold, italic)
+}
+
+/// Maximal runs of chars carrying `bit`; a joining space extends a run but never starts or
+/// ends one.
+fn flag_ranges(chars: &[(char, u8)], bit: u8) -> Vec<(u32, u32)> {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     for (k, &(ch, b)) in chars.iter().enumerate() {
         let k = u32::try_from(k).unwrap_or(u32::MAX);
-        // A joining space extends a run but never starts one.
-        if !b || (ch == ' ' && ranges.last().is_none_or(|r| r.1 != k)) {
+        if b & bit == 0 || (ch == ' ' && ranges.last().is_none_or(|r| r.1 != k)) {
             continue;
         }
         match ranges.last_mut() {
@@ -248,14 +271,13 @@ fn clean_inline_bold(s: &str) -> (String, Vec<(u32, u32)>) {
             _ => ranges.push((k, k + 1)),
         }
     }
-    // ...and never ends one.
     for r in &mut ranges {
         while r.1 > r.0 && chars[r.1 as usize - 1].0 == ' ' {
             r.1 -= 1;
         }
     }
     ranges.retain(|r| r.0 < r.1);
-    (chars.iter().map(|&(c, _)| c).collect(), ranges)
+    ranges
 }
 
 /// Link/wikilink/image pass of [`clean_inline`]; emphasis is left in place.

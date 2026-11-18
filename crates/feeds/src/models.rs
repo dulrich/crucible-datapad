@@ -474,12 +474,20 @@ pub struct Block {
     /// Bold spans: half-open char offsets into `text` (`[[s,e],…]`), sorted, non-overlapping.
     #[serde(default)]
     pub bold: Vec<(u32, u32)>,
+    /// JSON `italic`: italic spans, same convention as `bold` (half-open Unicode scalar
+    /// offsets into `text`, sorted, non-overlapping); absent when empty.
+    #[serde(default)]
+    pub italic: Vec<(u32, u32)>,
+    /// JSON `notes`: note-reference spans `[[s,e,"note id"],…]` (char offsets as `bold`); the
+    /// id names a [`Note`] in the book manifest's `notes`. Absent when empty.
+    #[serde(default)]
+    pub notes: Vec<(u32, u32, String)>,
 }
 
 impl Serialize for Block {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut st = s.serialize_struct("Block", 10)?;
+        let mut st = s.serialize_struct("Block", 12)?;
         st.serialize_field("kind", &self.kind)?;
         if self.text.is_empty() {
             st.skip_field("text")?;
@@ -505,6 +513,16 @@ impl Serialize for Block {
             st.skip_field("bold")?;
         } else {
             st.serialize_field("bold", &self.bold)?;
+        }
+        if self.italic.is_empty() {
+            st.skip_field("italic")?;
+        } else {
+            st.serialize_field("italic", &self.italic)?;
+        }
+        if self.notes.is_empty() {
+            st.skip_field("notes")?;
+        } else {
+            st.serialize_field("notes", &self.notes)?;
         }
         st.end()
     }
@@ -539,6 +557,94 @@ pub enum BlockKind {
     #[serde(other)]
     #[default]
     Other,
+}
+
+// ---- books (exporter `/books/*`) ----
+//
+// Every char offset below (spans, anchors, counts) is a Unicode scalar (`char`) offset into
+// a block's source `text`, never a display or wrapped-line unit.
+
+/// `GET /books/index.json`: OPF metadata only (counts live in the [`Book`] manifest).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookIndex {
+    #[serde(default)]
+    pub books: Vec<BookIndexEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookIndexEntry {
+    /// Stable short id (hash of the file stem); route segment.
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// EPUB file stem (Kindle `title_ASIN`), the join key to the device's `cc.db`.
+    pub stem: String,
+    /// Revision of the file; every `/books/<id>/<rev>/…` route is pinned to it.
+    pub rev: String,
+}
+
+/// A text position: block `block` of section `section`, `char` chars into its `text`.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct Anchor {
+    pub section: u32,
+    pub block: u32,
+    pub char: u32,
+}
+
+/// `GET /books/<id>/<rev>/book.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Book {
+    pub id: String,
+    pub rev: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// One entry per `/books/<id>/<rev>/<n>.json`, in reading order.
+    #[serde(default)]
+    pub sections: Vec<SectionInfo>,
+    #[serde(default)]
+    pub toc: Vec<TocEntry>,
+    /// Footnote/endnote bodies, out of the flow; targets of [`Block::notes`] spans.
+    #[serde(default)]
+    pub notes: Vec<Note>,
+    /// Sum of `text.chars().count()` over every flow block (progress denominator).
+    #[serde(default)]
+    pub chars: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionInfo {
+    /// Flow text chars in the section.
+    pub chars: u32,
+    /// Image blocks in the section.
+    pub images: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TocEntry {
+    pub title: String,
+    /// Nesting depth, 0 = top.
+    #[serde(default)]
+    pub level: u8,
+    pub anchor: Anchor,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: String,
+    #[serde(default)]
+    pub blocks: Vec<Block>,
+}
+
+/// `GET /books/<id>/<rev>/<n>.json`. Image `src` is `<id>/<rev>/img/<k>.pgm`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BookSection {
+    pub index: u32,
+    #[serde(default)]
+    pub blocks: Vec<Block>,
 }
 
 // ---- away assets (exporter `/away/*`) ----
@@ -718,6 +824,49 @@ pub struct AwayIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_span_fields_are_optional_on_the_wire() {
+        let old = r#"{"kind":"paragraph","text":"ab","level":null,"bold":[[0,1]]}"#;
+        let b: Block = serde_json::from_str(old).unwrap();
+        assert!(b.italic.is_empty() && b.notes.is_empty());
+        assert_eq!(serde_json::to_string(&b).unwrap(), old);
+        let mut n = b.clone();
+        n.italic = vec![(1, 2)];
+        n.notes = vec![(0, 2, "fn1".into())];
+        let j = serde_json::to_string(&n).unwrap();
+        assert!(j.ends_with(r#""bold":[[0,1]],"italic":[[1,2]],"notes":[[0,2,"fn1"]]}"#));
+        assert_eq!(serde_json::from_str::<Block>(&j).unwrap(), n);
+    }
+
+    #[test]
+    fn book_contract_round_trips() {
+        let book = Book {
+            id: "a1".into(),
+            rev: "r".into(),
+            title: "T".into(),
+            author: None,
+            sections: vec![SectionInfo {
+                chars: 3,
+                images: 0,
+            }],
+            toc: vec![TocEntry {
+                title: "C".into(),
+                level: 0,
+                anchor: Anchor::default(),
+            }],
+            notes: vec![Note {
+                id: "n".into(),
+                blocks: vec![],
+            }],
+            chars: 3,
+        };
+        let j = serde_json::to_string(&book).unwrap();
+        assert!(!j.contains("author"));
+        assert_eq!(serde_json::from_str::<Book>(&j).unwrap(), book);
+        let idx: BookIndex = serde_json::from_str("{}").unwrap();
+        assert!(idx.books.is_empty());
+    }
 
     #[test]
     fn away_src_round_trip_and_rejection() {

@@ -5,6 +5,7 @@
 
 use crate::auth::{bearer, ct_eq};
 use crate::away::AwaySlot;
+use crate::books::{valid_hex, Library};
 use crate::bundle::{encode_source, Bundle, ImageSource, Stamp};
 use crate::cv;
 use feeds::models::{parse_away_src, parse_image_src, valid_item_id, FleetSummary, Orientation};
@@ -68,6 +69,10 @@ enum Route<'a> {
     Fleet,
     AwayIndex,
     AwayImage(&'a str, Orientation),
+    BookIndex,
+    BookManifest(&'a str, &'a str),
+    BookSection(&'a str, &'a str, u32),
+    BookImage(&'a str, &'a str, u32),
     NotFound,
     MethodNotAllowed,
 }
@@ -94,6 +99,9 @@ impl<'a> Route<'a> {
             }
             return parse_away_src(rest).map_or(Route::NotFound, |(id, o)| Route::AwayImage(id, o));
         }
+        if let Some(rest) = path.strip_prefix("/books/") {
+            return parse_book_route(rest);
+        }
         let Some(name) = path.strip_prefix("/reading/") else {
             return Route::NotFound;
         };
@@ -105,6 +113,36 @@ impl<'a> Route<'a> {
             Some(stem) if valid_item_id(stem) => Route::Doc(stem),
             _ => Route::NotFound,
         }
+    }
+}
+
+/// `<n>` + `ext`: ASCII digits only (no sign, no leading zero but `0`), as a `u32`.
+fn route_num(s: &str, ext: &str) -> Option<u32> {
+    let d = s.strip_suffix(ext)?;
+    let ok =
+        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) && (d == "0" || !d.starts_with('0'));
+    ok.then(|| d.parse().ok()).flatten()
+}
+
+/// `/books/` routes: `index.json`, `<id>/<rev>/book.json`, `<id>/<rev>/<n>.json`,
+/// `<id>/<rev>/img/<n>.pgm`; ids and revs are lowercase hex, anything else (traversal,
+/// encodings, extra segments) is [`Route::NotFound`].
+fn parse_book_route(rest: &str) -> Route<'_> {
+    if rest == "index.json" {
+        return Route::BookIndex;
+    }
+    let seg: Vec<&str> = rest.split('/').collect();
+    let (id, rev) = match seg.as_slice() {
+        [id, rev, ..] if valid_hex(id) && valid_hex(rev) => (*id, *rev),
+        _ => return Route::NotFound,
+    };
+    match seg[2..] {
+        ["book.json"] => Route::BookManifest(id, rev),
+        [n] => route_num(n, ".json").map_or(Route::NotFound, |n| Route::BookSection(id, rev, n)),
+        ["img", n] => {
+            route_num(n, ".pgm").map_or(Route::NotFound, |n| Route::BookImage(id, rev, n))
+        }
+        _ => Route::NotFound,
     }
 }
 
@@ -137,10 +175,17 @@ pub const WARM_TOP: usize = 10;
 /// At most one image latency line per this interval.
 const LATENCY_LOG_EVERY: Duration = Duration::from_secs(60);
 
-type ImageKey = (PathBuf, Stamp);
+/// What an encoded PGM was made from (the encode options are the fixed default).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ImageKey {
+    /// A note image file at its build-time stamp.
+    File(PathBuf, Stamp),
+    /// An EPUB member: archive path, member name, book rev.
+    Member(PathBuf, String, String),
+}
 
-/// Byte-capped LRU of encoded PGMs keyed by source path + stamp (the encode options are the
-/// fixed default). Values are owned here only: eviction frees them.
+/// Byte-capped LRU of encoded PGMs keyed by [`ImageKey`] (note files and EPUB members share
+/// the one budget). Values are owned here only: eviction frees them.
 #[derive(Debug)]
 pub struct ImageCache {
     cap: usize,
@@ -172,12 +217,12 @@ impl ImageCache {
         self.map.is_empty()
     }
 
-    pub fn contains(&self, k: &(PathBuf, Stamp)) -> bool {
+    pub fn contains(&self, k: &ImageKey) -> bool {
         self.map.contains_key(k)
     }
 
     /// A copy of the cached bytes, marking the entry most recently used.
-    pub fn get(&mut self, k: &(PathBuf, Stamp)) -> Option<Vec<u8>> {
+    pub fn get(&mut self, k: &ImageKey) -> Option<Vec<u8>> {
         self.tick += 1;
         let t = self.tick;
         self.map.get_mut(k).map(|(v, used)| {
@@ -188,7 +233,7 @@ impl ImageCache {
 
     /// Inserts, evicting least recently used entries until the total fits the cap. A value
     /// larger than the cap is not kept.
-    pub fn insert(&mut self, k: (PathBuf, Stamp), v: Vec<u8>) {
+    pub fn insert(&mut self, k: ImageKey, v: Vec<u8>) {
         if v.len() > self.cap {
             return;
         }
@@ -294,13 +339,23 @@ impl Images {
     /// The PGM for `src`: from the cache, else encoded now on the calling thread (never
     /// waiting on the warm thread, which encodes outside the lock). `None` if the encode fails.
     pub fn get(&self, src: &ImageSource) -> Option<Vec<u8>> {
-        let key = (src.path.clone(), src.stamp);
+        self.get_or_encode(ImageKey::File(src.path.clone(), src.stamp), || {
+            encode_source(src)
+        })
+    }
+
+    /// The PGM cached under `key`, else `encode()` now (recorded as a cold encode) and cached.
+    pub fn get_or_encode(
+        &self,
+        key: ImageKey,
+        encode: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
         if let Some(v) = self.cache.lock().ok().and_then(|mut c| c.get(&key)) {
             self.record(None);
             return Some(v);
         }
         let start = Instant::now();
-        let pgm = encode_source(src)?;
+        let pgm = encode()?;
         self.record(Some(start.elapsed().as_millis() as u64));
         if let Ok(mut c) = self.cache.lock() {
             c.insert(key, pgm.clone());
@@ -335,7 +390,7 @@ impl Images {
 
 fn warm_loop(rx: &Receiver<ImageSource>, cache: &Mutex<ImageCache>) {
     while let Ok(src) = rx.recv() {
-        let key = (src.path.clone(), src.stamp);
+        let key = ImageKey::File(src.path.clone(), src.stamp);
         if cache.lock().map_or(true, |c| c.contains(&key)) {
             continue;
         }
@@ -551,6 +606,7 @@ pub struct Server {
     fleet: Option<FleetSlot>,
     away: Option<AwaySlot>,
     images: Images,
+    books: Option<Arc<Library>>,
 }
 
 impl Server {
@@ -563,6 +619,7 @@ impl Server {
             fleet: None,
             away: None,
             images: Images::default(),
+            books: None,
         }
     }
 
@@ -576,6 +633,49 @@ impl Server {
     pub fn with_fleet(mut self, slot: FleetSlot) -> Server {
         self.fleet = Some(slot);
         self
+    }
+
+    /// Serves `/books/*` from `lib` (without one the index is empty and every book 404s).
+    pub fn with_books(mut self, lib: Arc<Library>) -> Server {
+        self.books = Some(lib);
+        self
+    }
+
+    fn respond_books(&self, route: &Route<'_>) -> Response {
+        let Some(lib) = self.books.as_ref() else {
+            return match route {
+                Route::BookIndex => resp(200, "{\"books\":[]}"),
+                _ => error(404, "not found"),
+            };
+        };
+        let found = match *route {
+            Route::BookIndex => return resp(200, &lib.index_json()),
+            Route::BookManifest(id, rev) => lib.served(id, rev).map(|s| resp(200, &s.book_json)),
+            Route::BookSection(id, rev, n) => lib
+                .served(id, rev)
+                .and_then(|s| s.sections.get(n as usize).map(|b| resp(200, b))),
+            Route::BookImage(id, rev, n) => self.book_image(lib, id, rev, n),
+            _ => None,
+        };
+        found.unwrap_or_else(|| error(404, "not found"))
+    }
+
+    fn book_image(&self, lib: &Library, id: &str, rev: &str, n: u32) -> Option<Response> {
+        let (path, stamp) = lib.locate(id, rev)?;
+        // never another revision's bytes: the file must still be at this rev's stamp
+        if crate::books::file_stamp(&path) != Some(stamp) {
+            return None;
+        }
+        let member = lib.served(id, rev)?.images.get(n as usize)?.clone();
+        let key = ImageKey::Member(path.clone(), member.clone(), rev.to_string());
+        let body = self
+            .images
+            .get_or_encode(key, || Library::encode_image(&path, &member))?;
+        Some(Response {
+            status: 200,
+            content_type: PGM,
+            body,
+        })
     }
 
     /// Serves `/away/*` from `slot` (503 until its first build lands, or without a slot).
@@ -643,6 +743,15 @@ impl Server {
         }
         if matches!(route, Route::AwayIndex | Route::AwayImage(..)) {
             return self.respond_away(&route);
+        }
+        if matches!(
+            route,
+            Route::BookIndex
+                | Route::BookManifest(..)
+                | Route::BookSection(..)
+                | Route::BookImage(..)
+        ) {
+            return self.respond_books(&route);
         }
         let bundle = match self.current() {
             Ok(b) => b,
@@ -1331,8 +1440,8 @@ mod tests {
         assert!(v[split + 4..].iter().any(|&b| b >= 0x80));
     }
 
-    fn key(n: u64) -> (PathBuf, Stamp) {
-        (PathBuf::from(format!("/k{n}")), (n, std::time::UNIX_EPOCH))
+    fn key(n: u64) -> ImageKey {
+        ImageKey::File(PathBuf::from(format!("/k{n}")), (n, std::time::UNIX_EPOCH))
     }
 
     #[test]

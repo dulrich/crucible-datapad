@@ -9,9 +9,9 @@ mod trial;
 
 pub use build::{build_with, item_id, item_rev, note_rev, NoteCache, NOTE_CACHE_MAX_AGE};
 pub use image::{
-    dither, dither16, encode_pgm, encode_pgm_with, encode_source, output_dims, probe_dims,
-    render_gray, Dither, EncodeOpts, Fit, ImageSource, Tone, ENCODER_VERSION, MAX_IMAGES_PER_ITEM,
-    MAX_IMG_H, MAX_IMG_W,
+    dither, dither16, encode_pgm, encode_pgm_with, encode_source, output_dims, probe_bytes,
+    probe_dims, render_gray, Dither, EncodeOpts, Fit, ImageSource, Tone, ENCODER_VERSION,
+    MAX_IMAGES_PER_ITEM, MAX_IMG_H, MAX_IMG_W,
 };
 pub use select::{
     candidates, day_note_path, default_sources, merge, parse_source, row_counts, row_is_open,

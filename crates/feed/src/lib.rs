@@ -3,6 +3,7 @@
 pub mod annotate;
 pub mod auth;
 pub mod away;
+pub mod books;
 pub mod bundle;
 pub mod cli;
 pub mod cv;

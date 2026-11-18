@@ -6,7 +6,8 @@ use crate::annotate::{
 use crate::bundle::{default_sources, parse_source, Source};
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL] [--gallery DIR] [--source SPEC]...\n\
+pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL] [--gallery DIR] [--books DIR] [--source SPEC]...\n\
+\x20      datapad-feed probe-books [--books DIR]\n\
 \x20      datapad-feed image-trial SRC... --out DIR\n\
 \x20      datapad-feed annotate [--gallery DIR] [--bind ADDR:PORT] [--llm-url URL] [--llm-model NAME]\n\
 \x20      datapad-feed [--help | --build | --version]\n\
@@ -15,7 +16,9 @@ Serves the unread reading lists from the crucible-vault daemon as bearer-authent
 the Kindle datapad: GET /reading/index.json and GET /reading/<id>.json, and\n\
 POST /reading/<id>/read {\"read\":true|false} (writes the note's `read` frontmatter through the daemon),\n\
 GET /fleet.json (a short Command Center fleet summary, cached 30 s), and the away-screen assets\n\
-GET /away/index.json (gallery entries + 3-2-1 quotes) and GET /away/<id>/<portrait|landscape>.pgm.\n\
+GET /away/index.json (gallery entries + 3-2-1 quotes) and GET /away/<id>/<portrait|landscape>.pgm,\n\
+and the EPUB library GET /books/index.json, /books/<id>/<rev>/book.json, /books/<id>/<rev>/<n>.json and\n\
+/books/<id>/<rev>/img/<n>.pgm (rev-pinned: a stale rev is 404).\n\
 \n\
   --source SPEC    a reading source, repeatable: '<view file>#<view name>[|day][|created-desc][|queue=NAME]'\n\
                    (day: run per day note for the last 30 days; created-desc: newest first;\n\
@@ -33,6 +36,10 @@ GET /away/index.json (gallery entries + 3-2-1 quotes) and GET /away/<id>/<portra
   --fleet-url URL  Command Center fleet endpoint (default http://127.0.0.1:4730/api/fleet)\n\
   --gallery DIR    away gallery images, png/jpg/webp/gif or panel-sized P5 pgm, first 48 by name\n\
                    (default $HOME/Pictures/datapad-gallery; missing = empty gallery)\n\
+  --books DIR      EPUB library dir (default ~/books/epub;\n\
+                   missing or unreadable = empty books index)\n\
+  probe-books      parse every EPUB in --books and print per book: sections, chars, images, TOC entries,\n\
+                   note refs, notes, unresolved TOC/note refs and parse errors, then totals\n\
   probe-views      print per-view row counts from the cv daemon (aggregate counts only)\n\
   image-trial      write DIR/<name>-trial.pgm per SRC: a 1072x1448 sheet tiling 6 e-ink encoder variants\n\
                    (r1c1 = current default) and print a legend of tile position -> options\n\
@@ -62,6 +69,9 @@ pub enum Action {
         out: PathBuf,
     },
     Annotate(AnnotateOpts),
+    ProbeBooks {
+        books: PathBuf,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,6 +83,7 @@ pub struct ServeOpts {
     pub socket: PathBuf,
     pub fleet_url: String,
     pub gallery: PathBuf,
+    pub books: PathBuf,
 }
 
 /// Process environment the defaults derive from.
@@ -205,12 +216,22 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
     if cmd == "annotate" {
         return parse_annotate(rest, env);
     }
+    if cmd == "probe-books" {
+        return match rest {
+            [] => Ok(Action::ProbeBooks {
+                books: crate::books::DEFAULT_BOOKS_DIR.into(),
+            }),
+            [f, d] if f == "--books" => Ok(Action::ProbeBooks { books: d.into() }),
+            _ => Err("probe-books accepts only --books DIR".into()),
+        };
+    }
     let mut bind = None;
     let mut vault = None;
     let mut token_file = None;
     let mut socket = None;
     let mut fleet_url = None;
     let mut gallery = None;
+    let mut books = None;
     let mut sources: Vec<Source> = Vec::new();
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
@@ -226,6 +247,7 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
             "--socket" => &mut socket,
             "--fleet-url" => &mut fleet_url,
             "--gallery" => &mut gallery,
+            "--books" => &mut books,
             other => return Err(format!("unknown argument {other:?}")),
         };
         let val = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -252,6 +274,7 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
                 Some(g) => PathBuf::from(g),
                 None => env.gallery()?,
             },
+            books: books.map_or_else(|| crate::books::DEFAULT_BOOKS_DIR.into(), PathBuf::from),
         })),
         "probe-views" => {
             if bind.is_some()
@@ -259,6 +282,7 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
                 || token_file.is_some()
                 || fleet_url.is_some()
                 || gallery.is_some()
+                || books.is_some()
             {
                 return Err("probe-views accepts only --socket and --source".into());
             }
@@ -339,6 +363,32 @@ mod tests {
         assert_eq!(o.vault, Some("/v".into()));
         assert_eq!(o.token_file, PathBuf::from("/t"));
         assert_eq!(o.socket, PathBuf::from("/s"));
+    }
+
+    #[test]
+    fn books_args() {
+        let Ok(Action::Serve(o)) = decide(&v(&["serve"]), &env()) else {
+            panic!()
+        };
+        assert_eq!(o.books, PathBuf::from(crate::books::DEFAULT_BOOKS_DIR));
+        let Ok(Action::Serve(o)) = decide(&v(&["serve", "--books", "/b"]), &env()) else {
+            panic!()
+        };
+        assert_eq!(o.books, PathBuf::from("/b"));
+        assert_eq!(
+            decide(&v(&["probe-books"]), &env()),
+            Ok(Action::ProbeBooks {
+                books: crate::books::DEFAULT_BOOKS_DIR.into()
+            })
+        );
+        assert_eq!(
+            decide(&v(&["probe-books", "--books", "/b"]), &env()),
+            Ok(Action::ProbeBooks { books: "/b".into() })
+        );
+        assert!(decide(&v(&["probe-books", "--books"]), &env()).is_err());
+        assert!(decide(&v(&["probe-books", "--bind", "x"]), &env()).is_err());
+        assert!(decide(&v(&["probe-views", "--books", "/b"]), &env()).is_err());
+        assert!(decide(&v(&["serve", "--books"]), &env()).is_err());
     }
 
     #[test]
