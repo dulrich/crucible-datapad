@@ -9,9 +9,10 @@ use crate::away::AwaySlot;
 use crate::books::{valid_hex, Library};
 use crate::bundle::{encode_source, Bundle, ImageSource, Stamp};
 use crate::cv;
+use crate::wire::{self, Limits};
 use feeds::models::{parse_away_src, parse_image_src, valid_item_id, FleetSummary, Orientation};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
@@ -22,9 +23,13 @@ use std::time::{Duration, Instant};
 pub const TTL_SECS: u64 = 300;
 /// How often the builder checks the change counter.
 pub const POLL: Duration = Duration::from_secs(10);
-const MAX_HEADER_BYTES: usize = 16 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+const LIMITS: Limits = Limits {
+    max_head: 16 * 1024,
+    deadline: Duration::from_secs(10),
+    head_chunk: 1024,
+    body_chunk: 256,
+};
 /// Largest accepted `POST` body (`{"read":true}` is 13 bytes).
 pub const MAX_BODY_BYTES: usize = 256;
 
@@ -63,19 +68,37 @@ fn post_id(path: &str) -> Option<&str> {
 /// What a request addresses, parsed once from method + path (query stripped).
 #[derive(Debug, PartialEq, Eq)]
 enum Route<'a> {
+    Reading(ReadingRoute<'a>),
+    Books(BookRoute<'a>),
+    Away(AwayRoute<'a>),
+    MarkRead(&'a str),
+    Fleet,
+    NotFound,
+    MethodNotAllowed,
+}
+
+/// `/reading/*` GET routes.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadingRoute<'a> {
     Index,
     Doc(&'a str),
     Image(&'a str, u32),
-    MarkRead(&'a str),
-    Fleet,
-    AwayIndex,
-    AwayImage(&'a str, Orientation),
-    BookIndex,
-    BookManifest(&'a str, &'a str),
-    BookSection(&'a str, &'a str, u32),
-    BookImage(&'a str, &'a str, u32),
-    NotFound,
-    MethodNotAllowed,
+}
+
+/// `/books/*` routes.
+#[derive(Debug, PartialEq, Eq)]
+enum BookRoute<'a> {
+    Index,
+    Manifest(&'a str, &'a str),
+    Section(&'a str, &'a str, u32),
+    Image(&'a str, &'a str, u32),
+}
+
+/// `/away/*` routes.
+#[derive(Debug, PartialEq, Eq)]
+enum AwayRoute<'a> {
+    Index,
+    Image(&'a str, Orientation),
 }
 
 impl<'a> Route<'a> {
@@ -96,22 +119,26 @@ impl<'a> Route<'a> {
         }
         if let Some(rest) = path.strip_prefix("/away/") {
             if rest == "index.json" {
-                return Route::AwayIndex;
+                return Route::Away(AwayRoute::Index);
             }
-            return parse_away_src(rest).map_or(Route::NotFound, |(id, o)| Route::AwayImage(id, o));
+            return parse_away_src(rest).map_or(Route::NotFound, |(id, o)| {
+                Route::Away(AwayRoute::Image(id, o))
+            });
         }
         if let Some(rest) = path.strip_prefix("/books/") {
-            return parse_book_route(rest);
+            return parse_book_route(rest).map_or(Route::NotFound, Route::Books);
         }
         let Some(name) = path.strip_prefix("/reading/") else {
             return Route::NotFound;
         };
         if name.contains('/') {
-            return parse_image_src(name).map_or(Route::NotFound, |(id, n)| Route::Image(id, n));
+            return parse_image_src(name).map_or(Route::NotFound, |(id, n)| {
+                Route::Reading(ReadingRoute::Image(id, n))
+            });
         }
         match name.strip_suffix(".json") {
-            Some("index") => Route::Index,
-            Some(stem) if valid_item_id(stem) => Route::Doc(stem),
+            Some("index") => Route::Reading(ReadingRoute::Index),
+            Some(stem) if valid_item_id(stem) => Route::Reading(ReadingRoute::Doc(stem)),
             _ => Route::NotFound,
         }
     }
@@ -127,43 +154,26 @@ fn route_num(s: &str, ext: &str) -> Option<u32> {
 
 /// `/books/` routes: `index.json`, `<id>/<rev>/book.json`, `<id>/<rev>/<n>.json`,
 /// `<id>/<rev>/img/<n>.pgm`; ids and revs are lowercase hex, anything else (traversal,
-/// encodings, extra segments) is [`Route::NotFound`].
-fn parse_book_route(rest: &str) -> Route<'_> {
+/// encodings, extra segments) is `None`.
+fn parse_book_route(rest: &str) -> Option<BookRoute<'_>> {
     if rest == "index.json" {
-        return Route::BookIndex;
+        return Some(BookRoute::Index);
     }
     let seg: Vec<&str> = rest.split('/').collect();
     let (id, rev) = match seg.as_slice() {
         [id, rev, ..] if valid_hex(id) && valid_hex(rev) => (*id, *rev),
-        _ => return Route::NotFound,
+        _ => return None,
     };
     match seg[2..] {
-        ["book.json"] => Route::BookManifest(id, rev),
-        [n] => route_num(n, ".json").map_or(Route::NotFound, |n| Route::BookSection(id, rev, n)),
-        ["img", n] => {
-            route_num(n, ".pgm").map_or(Route::NotFound, |n| Route::BookImage(id, rev, n))
-        }
-        _ => Route::NotFound,
+        ["book.json"] => Some(BookRoute::Manifest(id, rev)),
+        [n] => route_num(n, ".json").map(|n| BookRoute::Section(id, rev, n)),
+        ["img", n] => route_num(n, ".pgm").map(|n| BookRoute::Image(id, rev, n)),
+        _ => None,
     }
 }
 
 fn error(status: u16, msg: &str) -> Response {
     resp(status, &serde_json::json!({ "error": msg }).to_string())
-}
-
-fn reason(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        413 => "Payload Too Large",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        _ => "Error",
-    }
 }
 
 /// Byte cap of the encoded-image LRU: one item at the cap (24 x 992x800 PGMs, ~19 MiB) fits
@@ -642,21 +652,22 @@ impl Server {
         self
     }
 
-    fn respond_books(&self, route: &Route<'_>) -> Response {
+    fn respond_books(&self, route: &BookRoute<'_>) -> Response {
         let Some(lib) = self.books.as_ref() else {
             return match route {
-                Route::BookIndex => resp(200, "{\"books\":[]}"),
-                _ => error(404, "not found"),
+                BookRoute::Index => resp(200, "{\"books\":[]}"),
+                BookRoute::Manifest(..) | BookRoute::Section(..) | BookRoute::Image(..) => {
+                    error(404, "not found")
+                }
             };
         };
         let found = match *route {
-            Route::BookIndex => return resp(200, &lib.index_json()),
-            Route::BookManifest(id, rev) => lib.served(id, rev).map(|s| resp(200, &s.book_json)),
-            Route::BookSection(id, rev, n) => lib
+            BookRoute::Index => return resp(200, &lib.index_json()),
+            BookRoute::Manifest(id, rev) => lib.served(id, rev).map(|s| resp(200, &s.book_json)),
+            BookRoute::Section(id, rev, n) => lib
                 .served(id, rev)
                 .and_then(|s| s.sections.get(n as usize).map(|b| resp(200, b))),
-            Route::BookImage(id, rev, n) => self.book_image(lib, id, rev, n),
-            _ => None,
+            BookRoute::Image(id, rev, n) => self.book_image(lib, id, rev, n),
         };
         found.unwrap_or_else(|| error(404, "not found"))
     }
@@ -685,7 +696,7 @@ impl Server {
         self
     }
 
-    fn respond_away(&self, route: &Route<'_>) -> Response {
+    fn respond_away(&self, route: &AwayRoute<'_>) -> Response {
         let Some(away) = self
             .away
             .as_ref()
@@ -694,8 +705,8 @@ impl Server {
             return error(503, "source unavailable");
         };
         match *route {
-            Route::AwayIndex => resp(200, &away.index_json),
-            Route::AwayImage(id, o) => match away.image(id, o) {
+            AwayRoute::Index => resp(200, &away.index_json),
+            AwayRoute::Image(id, o) => match away.image(id, o) {
                 Some(bytes) => Response {
                     status: 200,
                     content_type: PGM,
@@ -703,7 +714,6 @@ impl Server {
                 },
                 None => error(404, "not found"),
             },
-            _ => error(404, "not found"),
         }
     }
 
@@ -723,51 +733,41 @@ impl Server {
     }
 
     fn respond(&mut self, route: Route<'_>, auth: Option<&str>) -> Response {
-        if matches!(route, Route::MethodNotAllowed | Route::MarkRead(_)) {
-            return error(405, "method not allowed");
+        match route {
+            Route::MethodNotAllowed | Route::MarkRead(_) => error(405, "method not allowed"),
+            _unauthorized if !self.authorized(auth) => error(401, "unauthorized"),
+            Route::NotFound => error(404, "not found"),
+            Route::Fleet => {
+                let body = self
+                    .fleet
+                    .as_ref()
+                    .and_then(|s| s.lock().ok().and_then(|b| b.clone()));
+                match body {
+                    Some(body) => resp(200, &body),
+                    None => error(503, "source unavailable"),
+                }
+            }
+            Route::Away(r) => self.respond_away(&r),
+            Route::Books(r) => self.respond_books(&r),
+            Route::Reading(r) => self.respond_reading(r),
         }
-        if !self.authorized(auth) {
-            return error(401, "unauthorized");
-        }
-        if route == Route::NotFound {
-            return error(404, "not found");
-        }
-        if route == Route::Fleet {
-            let body = self
-                .fleet
-                .as_ref()
-                .and_then(|s| s.lock().ok().and_then(|b| b.clone()));
-            return match body {
-                Some(body) => resp(200, &body),
-                None => error(503, "source unavailable"),
-            };
-        }
-        if matches!(route, Route::AwayIndex | Route::AwayImage(..)) {
-            return self.respond_away(&route);
-        }
-        if matches!(
-            route,
-            Route::BookIndex
-                | Route::BookManifest(..)
-                | Route::BookSection(..)
-                | Route::BookImage(..)
-        ) {
-            return self.respond_books(&route);
-        }
+    }
+
+    fn respond_reading(&mut self, route: ReadingRoute<'_>) -> Response {
         let bundle = match self.current() {
             Ok(b) => b,
             Err(r) => return r,
         };
         match route {
-            Route::Index => resp(200, &bundle.index_json),
-            Route::Doc(id) => match bundle.items.get(id) {
+            ReadingRoute::Index => resp(200, &bundle.index_json),
+            ReadingRoute::Doc(id) => match bundle.items.get(id) {
                 Some(item) => {
                     self.images.warm(&item.images);
                     resp(200, &item.doc)
                 }
                 None => error(404, "not found"),
             },
-            Route::Image(id, n) => match bundle
+            ReadingRoute::Image(id, n) => match bundle
                 .items
                 .get(id)
                 .and_then(|item| item.images.get(n as usize))
@@ -780,7 +780,6 @@ impl Server {
                 },
                 None => error(404, "not found"),
             },
-            _ => error(404, "not found"),
         }
     }
 
@@ -866,14 +865,13 @@ impl Server {
     fn serve_post(
         &self,
         stream: &mut TcpStream,
-        head: &[u8],
-        extra: &[u8],
+        extra: Vec<u8>,
         route: &Route<'_>,
         auth: Option<&str>,
+        cl: Option<&str>,
         start: Instant,
     ) -> Response {
-        let cl = header(head, "content-length");
-        let (id, len) = match self.precheck_post(route, auth, cl.as_deref()) {
+        let (id, len) = match self.precheck_post(route, auth, cl) {
             Ok(x) => x,
             Err(r) => {
                 // Take the (bounded) body the client is still sending so closing the socket
@@ -885,7 +883,7 @@ impl Server {
                 return r;
             }
         };
-        match read_body(stream, extra, len, start) {
+        match wire::read_body(stream, extra, len, &LIMITS, start) {
             Some(body) => self.finish_post(id, &body),
             None => error(400, "bad request body"),
         }
@@ -897,40 +895,35 @@ impl Server {
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
         let start = Instant::now();
-        let r = match read_head(&mut stream, start) {
-            Some(buf) => {
-                let split = buf
-                    .windows(4)
-                    .position(|w| w == b"\r\n\r\n")
-                    .map_or(buf.len(), |i| i + 4);
-                let (head, extra) = buf.split_at(split);
-                match parse_head(head) {
-                    Some((m, p, a)) => match Route::parse(&m, &p) {
-                        route @ Route::MarkRead(_) => {
-                            self.serve_post(&mut stream, head, extra, &route, a.as_deref(), start)
-                        }
-                        route => self.respond(route, a.as_deref()),
-                    },
-                    None => error(400, "bad request"),
+        let Some((head, extra)) = wire::read_head(&mut stream, &LIMITS, start) else {
+            return;
+        };
+        let r = match wire::parse_head(&head) {
+            Some(h) => {
+                let auth = wire::header(&h.headers, "authorization");
+                match Route::parse(&h.method, &h.target) {
+                    route @ Route::MarkRead(_) => {
+                        let cl = wire::header(&h.headers, "content-length");
+                        self.serve_post(&mut stream, extra, &route, auth, cl, start)
+                    }
+                    route => self.respond(route, auth),
                 }
             }
-            None => return,
+            None => error(400, "bad request"),
         };
-        let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
+        let (before, after) = match r.status {
+            401 => ("", "WWW-Authenticate: Bearer\r\n"),
+            405 => ("", "Allow: GET\r\n"),
+            _ => ("", ""),
+        };
+        wire::write_response(
+            &mut stream,
             r.status,
-            reason(r.status),
             r.content_type,
-            r.body.len(),
-            match r.status {
-                401 => "WWW-Authenticate: Bearer\r\n",
-                405 => "Allow: GET\r\n",
-                _ => "",
-            }
+            &r.body,
+            before,
+            after,
         );
-        let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(&r.body);
-        let _ = stream.flush();
     }
 
     /// Accept loop; never returns.
@@ -944,43 +937,6 @@ impl Server {
     }
 }
 
-/// Reads up to the blank line ending the request head; `None` on timeout, overflow or EOF.
-fn read_head(stream: &mut TcpStream, start: Instant) -> Option<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 1024];
-    loop {
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            return Some(buf);
-        }
-        if buf.len() > MAX_HEADER_BYTES || start.elapsed() > REQUEST_DEADLINE {
-            return None;
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-        }
-    }
-}
-
-/// Reads exactly `len` body bytes (`extra` = bytes already received after the head); `None` on
-/// timeout, EOF or when the deadline since `start` passes.
-fn read_body(stream: &mut TcpStream, extra: &[u8], len: usize, start: Instant) -> Option<Vec<u8>> {
-    let mut body = extra.to_vec();
-    body.truncate(len);
-    let mut chunk = [0u8; 256];
-    while body.len() < len {
-        if start.elapsed() > REQUEST_DEADLINE {
-            return None;
-        }
-        let want = (len - body.len()).min(chunk.len());
-        match stream.read(&mut chunk[..want]) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
-        }
-    }
-    Some(body)
-}
-
 /// Best-effort discard of up to `n` more bytes (short timeout; never an error).
 fn drain(stream: &mut TcpStream, mut n: usize) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
@@ -991,33 +947,6 @@ fn drain(stream: &mut TcpStream, mut n: usize) {
             Ok(k) => n -= k,
         }
     }
-}
-
-/// First header named `name` (case-insensitive) in a request head.
-fn header(head: &[u8], name: &str) -> Option<String> {
-    let text = std::str::from_utf8(head).ok()?;
-    text.split("\r\n")
-        .skip(1)
-        .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.trim().to_string())
-}
-
-/// `(method, path, authorization)` from a request head.
-fn parse_head(head: &[u8]) -> Option<(String, String, Option<String>)> {
-    let text = std::str::from_utf8(head).ok()?;
-    let mut lines = text.split("\r\n");
-    let mut first = lines.next()?.split(' ');
-    let method = first.next()?.to_string();
-    let path = first.next()?.to_string();
-    if !first.next()?.starts_with("HTTP/1.") {
-        return None;
-    }
-    let auth = lines
-        .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-        .map(|(_, v)| v.trim().to_string());
-    Some((method, path, auth))
 }
 
 #[cfg(test)]
@@ -1344,20 +1273,6 @@ mod tests {
             .handle("GET", "/reading/index.json", AUTH)
             .text()
             .contains("\"tag\":\"1\""));
-    }
-
-    #[test]
-    fn head_parsing() {
-        let h = b"GET /reading/index.json HTTP/1.1\r\nHost: x\r\nauthorization: Bearer t\r\n\r\n";
-        assert_eq!(
-            parse_head(h),
-            Some((
-                "GET".into(),
-                "/reading/index.json".into(),
-                Some("Bearer t".into())
-            ))
-        );
-        assert_eq!(parse_head(b"garbage\r\n\r\n"), None);
     }
 
     #[test]

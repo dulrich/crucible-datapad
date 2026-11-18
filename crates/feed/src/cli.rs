@@ -162,36 +162,153 @@ fn parse_trial(rest: &[String]) -> Result<Action, String> {
     Ok(Action::ImageTrial { sources, out })
 }
 
-/// `annotate [--gallery DIR] [--bind ADDR:PORT] [--llm-url URL] [--llm-model NAME]`.
-fn parse_annotate(rest: &[String], env: &Env) -> Result<Action, String> {
-    let (mut gallery, mut bind, mut llm_url, mut llm_model) = (None, None, None, None);
+/// One subcommand's parsed `--flag value` pairs (a repeat: last wins); `--source` repeats.
+struct Flags {
+    vals: Vec<(String, String)>,
+    sources: Vec<Source>,
+}
+
+impl Flags {
+    /// The `--source` specs, else the defaults.
+    fn sources_or_default(&self) -> Vec<Source> {
+        if self.sources.is_empty() {
+            default_sources()
+        } else {
+            self.sources.clone()
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<String> {
+        self.vals
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    }
+}
+
+/// Parses `rest` against one subcommand's flag `table`: every flag takes a value; anything
+/// else (an unknown flag, another subcommand's flag, a stray word) is `unknown(arg)`.
+fn parse_flags(
+    rest: &[String],
+    table: &[&str],
+    unknown: &dyn Fn(&str) -> String,
+) -> Result<Flags, String> {
+    let mut flags = Flags {
+        vals: Vec::new(),
+        sources: Vec::new(),
+    };
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
-        let slot = match flag.as_str() {
-            "--gallery" => &mut gallery,
-            "--bind" => &mut bind,
-            "--llm-url" => &mut llm_url,
-            "--llm-model" => &mut llm_model,
-            other => return Err(format!("annotate: unknown argument {other:?}")),
-        };
-        *slot = Some(
-            it.next()
-                .ok_or_else(|| format!("{flag} needs a value"))?
-                .clone(),
-        );
+        if !table.contains(&flag.as_str()) {
+            return Err(unknown(flag));
+        }
+        let val = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        if flag == "--source" {
+            flags.sources.push(parse_source(val)?);
+        } else {
+            flags.vals.push((flag.clone(), val.clone()));
+        }
     }
-    let bind = bind.unwrap_or_else(|| ANNOTATE_BIND.to_string());
+    Ok(flags)
+}
+
+const ANNOTATE_FLAGS: &[&str] = &["--gallery", "--bind", "--llm-url", "--llm-model"];
+const SERVE_FLAGS: &[&str] = &[
+    "--bind",
+    "--vault",
+    "--token-file",
+    "--socket",
+    "--fleet-url",
+    "--gallery",
+    "--books",
+    "--source",
+];
+const PROBE_VIEWS_FLAGS: &[&str] = &["--socket", "--source"];
+const PROBE_BOOKS_FLAGS: &[&str] = &["--books"];
+
+/// `annotate [--gallery DIR] [--bind ADDR:PORT] [--llm-url URL] [--llm-model NAME]`.
+fn parse_annotate(rest: &[String], env: &Env) -> Result<Action, String> {
+    let f = parse_flags(rest, ANNOTATE_FLAGS, &|a| {
+        format!("annotate: unknown argument {a:?}")
+    })?;
+    let bind = f.get("--bind").unwrap_or_else(|| ANNOTATE_BIND.to_string());
     check_loopback(&bind)?;
-    let llm_url = llm_url.unwrap_or_else(|| DEFAULT_LLM_URL.to_string());
-    crate::annotate::parse_http_url(&llm_url)?;
+    let llm_url = f
+        .get("--llm-url")
+        .unwrap_or_else(|| DEFAULT_LLM_URL.to_string());
+    crate::annotate::check_llm_url(&llm_url)?;
     Ok(Action::Annotate(AnnotateOpts {
-        gallery: match gallery {
+        gallery: match f.get("--gallery") {
             Some(g) => PathBuf::from(g),
             None => env.gallery()?,
         },
         bind,
         llm_url,
-        llm_model: llm_model.unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string()),
+        llm_model: f
+            .get("--llm-model")
+            .unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string()),
+    }))
+}
+
+/// `probe-books [--books DIR]`; nothing else, `--books` at most once.
+fn parse_probe_books(rest: &[String]) -> Result<Action, String> {
+    let bad = || "probe-books accepts only --books DIR".to_string();
+    let f = parse_flags(rest, PROBE_BOOKS_FLAGS, &|_| bad()).map_err(|_| bad())?;
+    if f.vals.len() > 1 {
+        return Err(bad());
+    }
+    Ok(Action::ProbeBooks {
+        books: f
+            .get("--books")
+            .map_or_else(|| crate::books::DEFAULT_BOOKS_DIR.into(), PathBuf::from),
+    })
+}
+
+/// `probe-views [--socket PATH] [--source SPEC]...`; a `serve` flag is named as unsupported.
+fn parse_probe_views(rest: &[String], env: &Env) -> Result<Action, String> {
+    let f = parse_flags(rest, PROBE_VIEWS_FLAGS, &|a| {
+        if SERVE_FLAGS.contains(&a) {
+            "probe-views accepts only --socket and --source".to_string()
+        } else {
+            format!("unknown argument {a:?}")
+        }
+    })?;
+    Ok(Action::Probe {
+        sources: f.sources_or_default(),
+        socket: match f.get("--socket") {
+            Some(s) => PathBuf::from(s),
+            None => env.socket()?,
+        },
+    })
+}
+
+/// `serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL]
+/// [--gallery DIR] [--books DIR] [--source SPEC]...`.
+fn parse_serve(rest: &[String], env: &Env) -> Result<Action, String> {
+    let f = parse_flags(rest, SERVE_FLAGS, &|a| format!("unknown argument {a:?}"))?;
+    Ok(Action::Serve(ServeOpts {
+        sources: f.sources_or_default(),
+        bind: f.get("--bind").unwrap_or_else(|| DEFAULT_BIND.to_string()),
+        vault: f.get("--vault").map(PathBuf::from),
+        token_file: match f.get("--token-file") {
+            Some(t) => PathBuf::from(t),
+            None => env.token_file()?,
+        },
+        socket: match f.get("--socket") {
+            Some(s) => PathBuf::from(s),
+            None => env.socket()?,
+        },
+        fleet_url: f
+            .get("--fleet-url")
+            .unwrap_or_else(|| crate::http::DEFAULT_FLEET_URL.to_string()),
+        gallery: match f.get("--gallery") {
+            Some(g) => PathBuf::from(g),
+            None => env.gallery()?,
+        },
+        books: f
+            .get("--books")
+            .map_or_else(|| crate::books::DEFAULT_BOOKS_DIR.into(), PathBuf::from),
     }))
 }
 
@@ -210,90 +327,12 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
     let (cmd, rest) = args
         .split_first()
         .ok_or_else(|| "missing subcommand (try --help)".to_string())?;
-    if cmd == "image-trial" {
-        return parse_trial(rest);
-    }
-    if cmd == "annotate" {
-        return parse_annotate(rest, env);
-    }
-    if cmd == "probe-books" {
-        return match rest {
-            [] => Ok(Action::ProbeBooks {
-                books: crate::books::DEFAULT_BOOKS_DIR.into(),
-            }),
-            [f, d] if f == "--books" => Ok(Action::ProbeBooks { books: d.into() }),
-            _ => Err("probe-books accepts only --books DIR".into()),
-        };
-    }
-    let mut bind = None;
-    let mut vault = None;
-    let mut token_file = None;
-    let mut socket = None;
-    let mut fleet_url = None;
-    let mut gallery = None;
-    let mut books = None;
-    let mut sources: Vec<Source> = Vec::new();
-    let mut it = rest.iter();
-    while let Some(flag) = it.next() {
-        if flag == "--source" {
-            let val = it.next().ok_or("--source needs a value")?;
-            sources.push(parse_source(val)?);
-            continue;
-        }
-        let slot = match flag.as_str() {
-            "--bind" => &mut bind,
-            "--vault" => &mut vault,
-            "--token-file" => &mut token_file,
-            "--socket" => &mut socket,
-            "--fleet-url" => &mut fleet_url,
-            "--gallery" => &mut gallery,
-            "--books" => &mut books,
-            other => return Err(format!("unknown argument {other:?}")),
-        };
-        let val = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
-        *slot = Some(val.clone());
-    }
-    if sources.is_empty() {
-        sources = default_sources();
-    }
     match cmd.as_str() {
-        "serve" => Ok(Action::Serve(ServeOpts {
-            sources,
-            bind: bind.unwrap_or_else(|| DEFAULT_BIND.to_string()),
-            vault: vault.map(PathBuf::from),
-            token_file: match token_file {
-                Some(t) => PathBuf::from(t),
-                None => env.token_file()?,
-            },
-            socket: match socket {
-                Some(s) => PathBuf::from(s),
-                None => env.socket()?,
-            },
-            fleet_url: fleet_url.unwrap_or_else(|| crate::http::DEFAULT_FLEET_URL.to_string()),
-            gallery: match gallery {
-                Some(g) => PathBuf::from(g),
-                None => env.gallery()?,
-            },
-            books: books.map_or_else(|| crate::books::DEFAULT_BOOKS_DIR.into(), PathBuf::from),
-        })),
-        "probe-views" => {
-            if bind.is_some()
-                || vault.is_some()
-                || token_file.is_some()
-                || fleet_url.is_some()
-                || gallery.is_some()
-                || books.is_some()
-            {
-                return Err("probe-views accepts only --socket and --source".into());
-            }
-            Ok(Action::Probe {
-                sources,
-                socket: match socket {
-                    Some(s) => PathBuf::from(s),
-                    None => env.socket()?,
-                },
-            })
-        }
+        "image-trial" => parse_trial(rest),
+        "annotate" => parse_annotate(rest, env),
+        "probe-books" => parse_probe_books(rest),
+        "probe-views" => parse_probe_views(rest, env),
+        "serve" => parse_serve(rest, env),
         other => Err(format!("unknown subcommand {other:?} (try --help)")),
     }
 }

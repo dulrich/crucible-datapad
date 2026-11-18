@@ -53,7 +53,7 @@ fn io_err(e: std::io::Error) -> HttpError {
 }
 
 /// Split `http://host[:port]/path?query` into (host, port, path-and-query).
-fn parse_url(url: &str) -> Result<(String, u16, String), HttpError> {
+pub fn parse_url(url: &str) -> Result<(String, u16, String), HttpError> {
     if url.starts_with("https://") {
         return Err(HttpError::Url(
             "https:// is not supported (plain http only)".into(),
@@ -148,7 +148,7 @@ fn find(h: &[u8], n: &[u8]) -> Option<usize> {
 }
 
 /// Parse a complete raw response (the connection was read to EOF).
-fn parse_response(raw: &[u8]) -> Result<Response, HttpError> {
+pub fn parse_response(raw: &[u8]) -> Result<Response, HttpError> {
     let mal = |s: &str| HttpError::Malformed(s.to_string());
     let hend = find(raw, b"\r\n\r\n").ok_or_else(|| mal("no header terminator"))?;
     let head = std::str::from_utf8(&raw[..hend]).map_err(|_| mal("non-UTF-8 headers"))?;

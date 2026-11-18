@@ -11,6 +11,8 @@ use crate::away::{encode_for, encode_landscape, gallery_files, pgm_header};
 use crate::manifest::{
     parse_manifest, read_manifest, to_json, DEFAULT_CROP, GALLERY_MANIFEST, MAX_MANIFEST_BYTES,
 };
+use crate::wire::{self, Limits};
+use feeds::http::HttpError;
 use feeds::models::{Orientation, Quotiness, Region};
 use serde_json::{json, Value};
 use std::io::{Cursor, Read, Write};
@@ -19,10 +21,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const PAGE: &str = include_str!("annotate.html");
-const MAX_HEAD: usize = 16 * 1024;
 /// Largest POST body (a downscaled grid PNG, base64 in JSON).
 pub const MAX_POST_BYTES: usize = 4 * 1024 * 1024;
-const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+const LIMITS: Limits = Limits {
+    max_head: 16 * 1024,
+    deadline: Duration::from_secs(15),
+    head_chunk: 2048,
+    body_chunk: 16 * 1024,
+};
 const LLM_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_LLM_RESPONSE: usize = 4 * 1024 * 1024;
 const COLS: &[u8] = b"ABCDEFGH";
@@ -242,90 +248,34 @@ pub fn interpret_reply(content: &str, o: Orientation) -> Result<Value, String> {
 
 // ---------------------------------------------------------------- LLM client
 
-/// `(host:port, base path)` of an `http://` URL; https and other schemes are errors.
-pub fn parse_http_url(url: &str) -> Result<(String, String), String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("llm url must be http:// (https is not supported): {url:?}"))?;
-    let (auth, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], rest[i..].trim_end_matches('/')),
-        None => (rest, ""),
-    };
-    if auth.is_empty() {
-        return Err(format!("llm url has no host: {url:?}"));
-    }
-    let hp = if auth
-        .rsplit_once(':')
-        .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
-    {
-        auth.to_string()
-    } else {
-        format!("{auth}:80")
-    };
-    Ok((hp, path.to_string()))
+/// `(host:port, base path without a trailing slash)` of an `http://` URL (shared parser).
+fn llm_target(url: &str) -> Result<(String, String), String> {
+    let (host, port, path) = feeds::http::parse_url(url).map_err(|e| format!("llm url: {e}"))?;
+    Ok((
+        format!("{host}:{port}"),
+        path.trim_end_matches('/').to_string(),
+    ))
 }
 
-/// Decodes a chunked transfer-encoded body; `None` when malformed or truncated.
-pub fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let eol = b.windows(2).position(|w| w == b"\r\n")?;
-        let size_line = std::str::from_utf8(&b[..eol]).ok()?;
-        let size = usize::from_str_radix(size_line.split(';').next()?.trim(), 16).ok()?;
-        b = &b[eol + 2..];
-        if size == 0 {
-            return Some(out);
-        }
-        if b.len() < size + 2 {
-            return None;
-        }
-        out.extend_from_slice(&b[..size]);
-        b = &b[size + 2..];
+/// Validates an `--llm-url` (plain `http://` only).
+pub fn check_llm_url(url: &str) -> Result<(), String> {
+    llm_target(url).map(|_| ())
+}
+
+/// The body of a model response that is HTTP 200; any other status or a malformed response is
+/// an error (shared response parser).
+fn llm_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    match feeds::http::parse_response(raw) {
+        Ok(r) if r.status == 200 => Ok(r.body),
+        Ok(r) => Err(format!("model returned HTTP {}", r.status)),
+        Err(HttpError::Status(c)) => Err(format!("model returned HTTP {c}")),
+        Err(e) => Err(e.to_string()),
     }
 }
 
-/// `(status, body)` of a whole HTTP/1.1 response (Content-Length, chunked, or to EOF).
-pub fn parse_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("malformed HTTP response")?;
-    let head = std::str::from_utf8(&raw[..split]).map_err(|_| "malformed HTTP head")?;
-    let body = &raw[split + 4..];
-    let mut lines = head.split("\r\n");
-    let status: u16 = lines
-        .next()
-        .and_then(|l| l.split(' ').nth(1))
-        .and_then(|s| s.parse().ok())
-        .ok_or("malformed HTTP status line")?;
-    let hdr = |n: &str| {
-        lines
-            .clone()
-            .filter_map(|l| l.split_once(':'))
-            .find(|(k, _)| k.eq_ignore_ascii_case(n))
-            .map(|(_, v)| v.trim().to_ascii_lowercase())
-    };
-    if hdr("transfer-encoding").is_some_and(|v| v.contains("chunked")) {
-        let b = dechunk(body).ok_or("malformed chunked body")?;
-        return Ok((status, b));
-    }
-    if let Some(n) = hdr("content-length").and_then(|v| v.parse::<usize>().ok()) {
-        if body.len() < n {
-            return Err("truncated HTTP body".into());
-        }
-        return Ok((status, body[..n].to_vec()));
-    }
-    Ok((status, body.to_vec()))
-}
-
-/// POSTs `body` (JSON) to `<url><path>` and returns `(status, body)`.
-fn http_post(
-    url: &str,
-    path: &str,
-    body: &[u8],
-    timeout: Duration,
-) -> Result<(u16, Vec<u8>), String> {
-    let (hp, base) = parse_http_url(url)?;
+/// POSTs `body` (JSON) to `<url><path>` and returns the body of a 200 response.
+fn http_post(url: &str, path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+    let (hp, base) = llm_target(url)?;
     let addr = hp
         .to_socket_addrs()
         .map_err(|e| format!("resolve {hp}: {e}"))?
@@ -360,7 +310,7 @@ fn http_post(
             Err(e) => return Err(format!("read from {hp}: {e}")),
         }
     }
-    parse_response(&raw)
+    llm_body(&raw)
 }
 
 fn ask_model(ctx: &Ctx, png: &[u8], o: Orientation) -> Result<Value, String> {
@@ -375,15 +325,12 @@ fn ask_model(ctx: &Ctx, png: &[u8], o: Orientation) -> Result<Value, String> {
             {"type": "text", "text": prompt(nc, nr)},
         ]}],
     });
-    let (status, body) = http_post(
+    let body = http_post(
         &ctx.llm_url,
         "/v1/chat/completions",
         req.to_string().as_bytes(),
         LLM_TIMEOUT,
     )?;
-    if status != 200 {
-        return Err(format!("model returned HTTP {status}"));
-    }
     let v: Value = serde_json::from_slice(&body).map_err(|_| "model response was not JSON")?;
     let content = v["choices"][0]["message"]["content"]
         .as_str()
@@ -449,20 +396,6 @@ fn jresp(status: u16, v: &Value) -> Resp {
 
 fn err(status: u16, msg: &str) -> Resp {
     jresp(status, &json!({ "error": msg }))
-}
-
-fn reason(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        400 => "Bad Request",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        411 => "Length Required",
-        413 => "Payload Too Large",
-        502 => "Bad Gateway",
-        _ => "Error",
-    }
 }
 
 fn body_limit(path: &str) -> usize {
@@ -705,47 +638,21 @@ pub fn handle(ctx: &Ctx, r: &Req) -> Resp {
     }
 }
 
-fn read_head(s: &mut TcpStream, start: Instant) -> Option<(Vec<u8>, Vec<u8>)> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 2048];
-    loop {
-        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let extra = buf.split_off(i + 4);
-            buf.truncate(i);
-            return Some((buf, extra));
-        }
-        if buf.len() > MAX_HEAD || start.elapsed() > REQUEST_DEADLINE {
-            return None;
-        }
-        match s.read(&mut chunk) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-        }
-    }
-}
-
-fn parse_head(head: &[u8]) -> Option<Req> {
-    let text = std::str::from_utf8(head).ok()?;
-    let mut lines = text.split("\r\n");
-    let mut first = lines.next()?.split(' ');
-    let method = first.next()?.to_string();
-    let target = first.next()?;
-    if !first.next()?.starts_with("HTTP/1.") {
-        return None;
-    }
-    let (path, query) = match target.split_once('?') {
+fn parse_req(head: &[u8]) -> Option<Req> {
+    let h = wire::parse_head(head)?;
+    let (path, query) = match h.target.split_once('?') {
         Some((p, q)) => (p.to_string(), Some(q.to_string())),
-        None => (target.to_string(), None),
+        None => (h.target, None),
     };
-    let headers = lines
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        .collect();
     Some(Req {
-        method,
+        method: h.method,
         path,
         query,
-        headers,
+        headers: h
+            .headers
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_string(), v))
+            .collect(),
         body: Vec::new(),
     })
 }
@@ -756,26 +663,18 @@ fn respond(s: &mut TcpStream, r: &Resp) {
     } else {
         ""
     };
-    let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{csp}Connection: close\r\n\r\n",
-        r.status,
-        reason(r.status),
-        r.ctype,
-        r.body.len()
-    );
-    let _ = s
-        .write_all(head.as_bytes())
-        .and_then(|()| s.write_all(&r.body));
+    let before = format!("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{csp}");
+    wire::write_response(s, r.status, r.ctype, &r.body, &before, "");
 }
 
 fn serve_conn(ctx: &Ctx, mut s: TcpStream) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
     let start = Instant::now();
-    let Some((head, extra)) = read_head(&mut s, start) else {
+    let Some((head, extra)) = wire::read_head(&mut s, &LIMITS, start) else {
         return;
     };
-    let Some(mut req) = parse_head(&head) else {
+    let Some(mut req) = parse_req(&head) else {
         return respond(&mut s, &err(400, "bad request"));
     };
     if let Some(e) = boundary(ctx, &req) {
@@ -791,19 +690,9 @@ fn serve_conn(ctx: &Ctx, mut s: TcpStream) {
         if len > body_limit(&req.path) {
             return respond(&mut s, &err(413, "body too large"));
         }
-        let mut body = extra;
-        body.truncate(len);
-        let mut chunk = [0u8; 16 * 1024];
-        while body.len() < len {
-            if start.elapsed() > REQUEST_DEADLINE {
-                return;
-            }
-            let want = (len - body.len()).min(chunk.len());
-            match s.read(&mut chunk[..want]) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => body.extend_from_slice(&chunk[..n]),
-            }
-        }
+        let Some(body) = wire::read_body(&mut s, extra, len, &LIMITS, start) else {
+            return;
+        };
         req.body = body;
     }
     respond(&mut s, &handle(ctx, &req));
@@ -1342,13 +1231,13 @@ mod tests {
         let notpng = json!({"png_b64": b64_encode(b"hello")}).to_string();
         let r = handle(&c, &post("/api/prelabel/a.png/portrait", notpng.as_bytes()));
         assert_eq!(r.status, 400);
-        assert!(parse_http_url("https://x/y").is_err());
+        assert!(llm_target("https://x/y").is_err());
         assert_eq!(
-            parse_http_url("http://h:9/v/").unwrap(),
+            llm_target("http://h:9/v/").unwrap(),
             ("h:9".into(), "/v".into())
         );
         assert_eq!(
-            parse_http_url("http://h").unwrap(),
+            llm_target("http://h").unwrap(),
             ("h:80".into(), String::new())
         );
     }
@@ -1356,14 +1245,15 @@ mod tests {
     #[test]
     fn chunked_and_length_responses_parse() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n";
-        assert_eq!(parse_response(raw).unwrap(), (200, b"Wikipedia".to_vec()));
-        let raw = b"HTTP/1.1 503 X\r\nContent-Length: 2\r\n\r\nokEXTRA";
-        assert_eq!(parse_response(raw).unwrap(), (503, b"ok".to_vec()));
-        assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort").is_err());
-        assert!(
-            parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab")
-                .is_err()
-        );
-        assert!(parse_response(b"garbage").is_err());
+        assert_eq!(llm_body(raw).unwrap(), b"Wikipedia".to_vec());
+        let raw = b"HTTP/1.1 200 X\r\nContent-Length: 2\r\n\r\nokEXTRA";
+        assert_eq!(llm_body(raw).unwrap(), b"ok".to_vec());
+        let raw = b"HTTP/1.1 503 X\r\nContent-Length: 2\r\n\r\nok";
+        assert_eq!(llm_body(raw).unwrap_err(), "model returned HTTP 503");
+        let raw = b"HTTP/1.1 204 X\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(llm_body(raw).unwrap_err(), "model returned HTTP 204");
+        assert!(llm_body(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort").is_err());
+        assert!(llm_body(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab").is_err());
+        assert!(llm_body(b"garbage").is_err());
     }
 }

@@ -11,6 +11,7 @@ pub mod http;
 pub mod manifest;
 pub mod markdown;
 pub mod timeutil;
+mod wire;
 
 use bundle::{Candidate, Source};
 use feeds::models::Queue;
