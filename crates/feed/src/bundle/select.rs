@@ -216,10 +216,16 @@ pub fn sort_created_desc(c: &mut [Candidate]) {
 }
 
 /// Concatenates source lists in order, deduplicated by path (first wins, so the order is the
-/// source order), capped at [`MAX_ITEMS`]. The kept entry's `queues` is the union of every queue
+/// source order), then capped by [`cap`]. The kept entry's `queues` is the union of every queue
 /// any source listed the path under, ordered today, works, backlog (its first member, the highest
 /// priority, is the wire `queue`); empty when no source tagged it.
 pub fn merge(lists: Vec<Vec<Candidate>>) -> Vec<Candidate> {
+    cap(dedupe(lists))
+}
+
+/// [`merge`] without the cap: one source's rows must be complete before `created-desc` sorts
+/// them, or the cap drops the newest rows of a view that lists oldest first.
+pub fn dedupe(lists: Vec<Vec<Candidate>>) -> Vec<Candidate> {
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut out: Vec<Candidate> = Vec::new();
     for c in lists.into_iter().flatten() {
@@ -239,6 +245,28 @@ pub fn merge(lists: Vec<Vec<Candidate>>) -> Vec<Candidate> {
     }
     for c in &mut out {
         c.queues.sort();
+    }
+    out
+}
+
+/// Caps a merged list at [`MAX_ITEMS`], keeping its order. Every Today or Works member is kept;
+/// the remaining slots go to the other entries in order, so a large backlog that merges first
+/// never crowds out the short queues.
+pub fn cap(list: Vec<Candidate>) -> Vec<Candidate> {
+    let short = |c: &Candidate| {
+        c.queues
+            .iter()
+            .any(|q| matches!(q, Queue::Today | Queue::Works))
+    };
+    let mut rest = MAX_ITEMS.saturating_sub(list.iter().filter(|c| short(c)).count());
+    let mut out = Vec::with_capacity(list.len().min(MAX_ITEMS));
+    for c in list {
+        if short(&c) {
+            out.push(c);
+        } else if rest > 0 {
+            rest -= 1;
+            out.push(c);
+        }
     }
     out.truncate(MAX_ITEMS);
     out
@@ -468,6 +496,55 @@ mod tests {
     fn day_path_is_today_only() {
         let p = day_note_path(days_from_civil(2026, 11, 12));
         assert_eq!(p, "daily/day/2026-11-12.md");
+    }
+
+    fn qc(p: &str, q: Option<Queue>, day: Option<i64>) -> Candidate {
+        Candidate {
+            path: p.into(),
+            title: p.into(),
+            publication: None,
+            minutes: None,
+            created_day: day,
+            queues: q.into_iter().collect(),
+        }
+    }
+
+    /// Live 2026-11-18: a backlog view of MAX_ITEMS + 1 rows listed oldest first lost its
+    /// newest row (cut before `created-desc` sorted it to the top).
+    #[test]
+    fn dedupe_does_not_cap_one_source() {
+        let rows: Vec<_> = (0..=MAX_ITEMS as i64)
+            .map(|d| qc(&format!("b{d}"), None, Some(d)))
+            .collect();
+        let mut got = dedupe(vec![rows]);
+        assert_eq!(got.len(), MAX_ITEMS + 1);
+        sort_created_desc(&mut got);
+        assert_eq!(got[0].path, format!("b{MAX_ITEMS}"));
+    }
+
+    /// Live 2026-11-18: a full backlog merged first crowded a Today + Works clip out of the cap.
+    #[test]
+    fn cap_keeps_short_queues_over_a_full_backlog() {
+        let backlog: Vec<_> = (0..MAX_ITEMS + 5)
+            .map(|i| qc(&format!("b{i}"), Some(Queue::Backlog), None))
+            .collect();
+        let today = vec![
+            qc("b0", Some(Queue::Today), None),
+            qc("t", Some(Queue::Today), None),
+        ];
+        let works = vec![
+            qc("t", Some(Queue::Works), None),
+            qc("w", Some(Queue::Works), None),
+        ];
+        let m = merge(vec![backlog, today, works]);
+        assert_eq!(m.len(), MAX_ITEMS);
+        let has = |p: &str| m.iter().any(|c| c.path == p);
+        assert!(has("b0") && has("t") && has("w"));
+        // The backlog-only tail is what gives way, and order is kept.
+        assert_eq!(m[MAX_ITEMS - 3].path, format!("b{}", MAX_ITEMS - 3));
+        assert_eq!([&m[MAX_ITEMS - 2].path, &m[MAX_ITEMS - 1].path], ["t", "w"]);
+        let t = m.iter().find(|c| c.path == "t").unwrap();
+        assert_eq!(t.queues, [Queue::Today, Queue::Works]);
     }
 
     #[test]

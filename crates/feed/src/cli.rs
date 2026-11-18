@@ -21,7 +21,7 @@ and the EPUB library GET /books/index.json, /books/<id>/<rev>/book.json, /books/
 /books/<id>/<rev>/img/<n>.pgm (rev-pinned: a stale rev is 404).\n\
 \n\
   --source SPEC    a reading source, repeatable: '<view file>#<view name>[|day][|created-desc][|queue=NAME]'\n\
-                   (day: run per day note for the last 30 days; created-desc: newest first;\n\
+                   (day: run on today's day note only; created-desc: newest first;\n\
                    queue=today|works|backlog tags the entries, a path in several sources keeps the\n\
                    highest of today > works > backlog; no queue= leaves them untagged).\n\
                    Default: 'monthly-reading#Unread|created-desc|queue=backlog',\n\

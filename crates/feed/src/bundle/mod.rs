@@ -14,8 +14,8 @@ pub use image::{
     MAX_IMAGES_PER_ITEM, MAX_IMG_H, MAX_IMG_W,
 };
 pub use select::{
-    candidates, day_note_path, default_sources, merge, parse_source, row_counts, row_is_open,
-    sort_created_desc, Source,
+    candidates, day_note_path, dedupe, default_sources, merge, parse_source, row_counts,
+    row_is_open, sort_created_desc, Source,
 };
 pub use trial::{run_trial, trial_layout, trial_sheet, variants, SHEET_H, SHEET_W};
 

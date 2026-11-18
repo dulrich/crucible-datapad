@@ -61,7 +61,7 @@ pub fn run_source(
         stat.open += open;
         lists.push(bundle::candidates(r));
     }
-    let mut cands = bundle::merge(lists);
+    let mut cands = bundle::dedupe(lists);
     if source.created_desc {
         bundle::sort_created_desc(&mut cands);
     }

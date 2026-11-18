@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+- datapad-feed: a newly clipped note reaches Today, Works and Backlog again once Backlog holds over 1000 unread notes. Backlog was cut to 1000 before it was sorted newest-first (so the newest clip was the one dropped), and the merged list was then cut with Backlog first, crowding out Today- and Works-only notes. The cap now applies once, after sorting, and always keeps every Today and Works item.
+
 ## 0.9.0 — 2026-11-18
 
 - datapad: the four feed URLs in `config.json` (`weather_url`, `rate_limits_url`, `daily_url`, `astro_url`) now default to empty, and a feed with no URL is not fetched. Set the ones you use; `device/config.example.json` shows the shape (documentation addresses).
