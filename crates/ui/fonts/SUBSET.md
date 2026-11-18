@@ -4,6 +4,6 @@ The three OTFs here are Inter (OFL 1.1, see `OFL.txt`) subset from the unmodifie
 
 Command, per weight `<W>` of Regular, Medium, Bold: `uvx --from fonttools==4.68.0 pyftsubset Inter-<W>.otf --unicodes=<list above> --layout-features='' --output-file=Inter-<W>.sub.otf`, then renamed over `Inter-<W>.otf`.
 
-Characters outside the list render as the `.notdef` glyph. Measurements and the bench that chose this are in `references/spikes/2026-11-12-font-bench/`.
+Characters outside the list render as the `.notdef` glyph. The subset was chosen by a font bench measurement.
 
 `Inter-Italic.otf` is the unmodified upstream `extras/otf/Inter-Italic.otf` of rsms/inter v4.1 (release asset `Inter-4.1.zip`, sha256 `9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e`; the OTF itself is sha256 `3bdf49f72ad2f2959a2619ceef700784504f6d17f502e2e2bc6edce5d43ca631`), subset with the same unicode list and command as above.

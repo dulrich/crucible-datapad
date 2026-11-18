@@ -37,7 +37,8 @@ and the EPUB library GET /books/index.json, /books/<id>/<rev>/book.json, /books/
   --gallery DIR    away gallery images, png/jpg/webp/gif or panel-sized P5 pgm, first 48 by name\n\
                    (default $HOME/Pictures/datapad-gallery; missing = empty gallery)\n\
   --quote-window N  quotes served per day from the merged pool, rotating daily (default 120; 0 = all)\n\
-  --books DIR      EPUB library dir (default ~/books/epub;\n\
+  --books DIR      EPUB library dir (default $DATAPAD_FEED_BOOKS, else\n\
+                   $XDG_DATA_HOME/datapad-feed/books, else $HOME/.local/share/datapad-feed/books;\n\
                    missing or unreadable = empty books index)\n\
   probe-books      parse every EPUB in --books and print per book: sections, chars, images, TOC entries,\n\
                    note refs, notes, unresolved TOC/note refs and parse errors, then totals\n\
@@ -95,6 +96,8 @@ pub struct Env {
     pub xdg_config_home: Option<PathBuf>,
     pub xdg_runtime_dir: Option<PathBuf>,
     pub cv_socket: Option<PathBuf>,
+    pub xdg_data_home: Option<PathBuf>,
+    pub books_dir: Option<PathBuf>,
 }
 
 impl Env {
@@ -109,6 +112,8 @@ impl Env {
             xdg_config_home: get("XDG_CONFIG_HOME"),
             xdg_runtime_dir: get("XDG_RUNTIME_DIR"),
             cv_socket: get("CV_SOCKET"),
+            xdg_data_home: get("XDG_DATA_HOME"),
+            books_dir: get("DATAPAD_FEED_BOOKS"),
         }
     }
 
@@ -130,6 +135,21 @@ impl Env {
             .as_ref()
             .map(|h| h.join(".config/datapad-feed/token"))
             .ok_or_else(|| "no token file: set XDG_CONFIG_HOME, HOME or --token-file".into())
+    }
+
+    fn books(&self) -> Result<PathBuf, String> {
+        if let Some(b) = &self.books_dir {
+            return Ok(b.clone());
+        }
+        if let Some(x) = &self.xdg_data_home {
+            return Ok(x.join("datapad-feed/books"));
+        }
+        self.home
+            .as_ref()
+            .map(|h| h.join(".local/share/datapad-feed/books"))
+            .ok_or_else(|| {
+                "no books dir: set DATAPAD_FEED_BOOKS, XDG_DATA_HOME, HOME or --books".into()
+            })
     }
 
     fn gallery(&self) -> Result<PathBuf, String> {
@@ -255,16 +275,17 @@ fn parse_annotate(rest: &[String], env: &Env) -> Result<Action, String> {
 }
 
 /// `probe-books [--books DIR]`; nothing else, `--books` at most once.
-fn parse_probe_books(rest: &[String]) -> Result<Action, String> {
+fn parse_probe_books(rest: &[String], env: &Env) -> Result<Action, String> {
     let bad = || "probe-books accepts only --books DIR".to_string();
     let f = parse_flags(rest, PROBE_BOOKS_FLAGS, &|_| bad()).map_err(|_| bad())?;
     if f.vals.len() > 1 {
         return Err(bad());
     }
     Ok(Action::ProbeBooks {
-        books: f
-            .get("--books")
-            .map_or_else(|| crate::books::DEFAULT_BOOKS_DIR.into(), PathBuf::from),
+        books: match f.get("--books") {
+            Some(b) => PathBuf::from(b),
+            None => env.books()?,
+        },
     })
 }
 
@@ -315,9 +336,10 @@ fn parse_serve(rest: &[String], env: &Env) -> Result<Action, String> {
             Some(g) => PathBuf::from(g),
             None => env.gallery()?,
         },
-        books: f
-            .get("--books")
-            .map_or_else(|| crate::books::DEFAULT_BOOKS_DIR.into(), PathBuf::from),
+        books: match f.get("--books") {
+            Some(b) => PathBuf::from(b),
+            None => env.books()?,
+        },
         quote_window,
     }))
 }
@@ -340,7 +362,7 @@ pub fn decide(args: &[String], env: &Env) -> Result<Action, String> {
     match cmd.as_str() {
         "image-trial" => parse_trial(rest),
         "annotate" => parse_annotate(rest, env),
-        "probe-books" => parse_probe_books(rest),
+        "probe-books" => parse_probe_books(rest, env),
         "probe-views" => parse_probe_views(rest, env),
         "serve" => parse_serve(rest, env),
         other => Err(format!("unknown subcommand {other:?} (try --help)")),
@@ -361,6 +383,8 @@ mod tests {
             xdg_config_home: None,
             xdg_runtime_dir: Some("/run/u".into()),
             cv_socket: None,
+            xdg_data_home: None,
+            books_dir: None,
         }
     }
 
@@ -443,7 +467,7 @@ mod tests {
         let Ok(Action::Serve(o)) = decide(&v(&["serve"]), &env()) else {
             panic!()
         };
-        assert_eq!(o.books, PathBuf::from(crate::books::DEFAULT_BOOKS_DIR));
+        assert_eq!(o.books, PathBuf::from("/h/.local/share/datapad-feed/books"));
         let Ok(Action::Serve(o)) = decide(&v(&["serve", "--books", "/b"]), &env()) else {
             panic!()
         };
@@ -451,7 +475,7 @@ mod tests {
         assert_eq!(
             decide(&v(&["probe-books"]), &env()),
             Ok(Action::ProbeBooks {
-                books: crate::books::DEFAULT_BOOKS_DIR.into()
+                books: "/h/.local/share/datapad-feed/books".into()
             })
         );
         assert_eq!(
@@ -462,6 +486,54 @@ mod tests {
         assert!(decide(&v(&["probe-books", "--bind", "x"]), &env()).is_err());
         assert!(decide(&v(&["probe-views", "--books", "/b"]), &env()).is_err());
         assert!(decide(&v(&["serve", "--books"]), &env()).is_err());
+    }
+
+    #[test]
+    fn books_dir_resolution() {
+        let books = |args: &[&str], e: &Env| match decide(&v(args), e) {
+            Ok(Action::Serve(o)) => Ok(o.books),
+            Ok(Action::ProbeBooks { books }) => Ok(books),
+            other => Err(format!("{other:?}")),
+        };
+        let full = Env {
+            xdg_data_home: Some("/x".into()),
+            books_dir: Some("/e".into()),
+            ..env()
+        };
+        // flag beats env, for both subcommands
+        assert_eq!(books(&["serve", "--books", "/f"], &full), Ok("/f".into()));
+        assert_eq!(
+            books(&["probe-books", "--books", "/f"], &full),
+            Ok("/f".into())
+        );
+        // DATAPAD_FEED_BOOKS beats XDG_DATA_HOME
+        assert_eq!(books(&["serve"], &full), Ok("/e".into()));
+        assert_eq!(books(&["probe-books"], &full), Ok("/e".into()));
+        // XDG_DATA_HOME beats HOME
+        let xdg = Env {
+            books_dir: None,
+            ..full.clone()
+        };
+        assert_eq!(books(&["serve"], &xdg), Ok("/x/datapad-feed/books".into()));
+        // HOME fallback
+        assert_eq!(
+            books(&["serve"], &env()),
+            Ok("/h/.local/share/datapad-feed/books".into())
+        );
+        // nothing set: an error naming the knobs (a flag still works)
+        let none = Env {
+            home: None,
+            ..env()
+        };
+        let err = books(&["probe-books"], &none).unwrap_err();
+        assert!(
+            err.contains("DATAPAD_FEED_BOOKS") && err.contains("--books"),
+            "{err}"
+        );
+        assert_eq!(
+            books(&["probe-books", "--books", "/f"], &none),
+            Ok("/f".into())
+        );
     }
 
     #[test]

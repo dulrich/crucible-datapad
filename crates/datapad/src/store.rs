@@ -40,16 +40,24 @@ pub fn classify<T>(r: Result<Option<Cached<T>>, CacheError>, stale_after: u64) -
 
 /// Fetch jobs `(cache key, url, bearer)` for one refresh.
 pub fn jobs(cfg: &Config, mode: AwayMode, today: &str) -> Vec<(String, String, Option<String>)> {
-    let mut v = vec![
-        (K_WEATHER.into(), cfg.weather_url.clone(), None),
-        (K_RATE.into(), cfg.rate_limits_url.clone(), None),
-        (
+    let mut v = Vec::new();
+    // An unconfigured (empty) URL is not fetched.
+    if !cfg.weather_url.is_empty() {
+        v.push((K_WEATHER.into(), cfg.weather_url.clone(), None));
+    }
+    if !cfg.rate_limits_url.is_empty() {
+        v.push((K_RATE.into(), cfg.rate_limits_url.clone(), None));
+    }
+    if !cfg.daily_url.is_empty() {
+        v.push((
             K_DAILY.into(),
             format!("{}?from={today}&to={today}", cfg.daily_url),
             None,
-        ),
-        (K_ASTRO.into(), cfg.astro_url.clone(), None),
-    ];
+        ));
+    }
+    if !cfg.astro_url.is_empty() {
+        v.push((K_ASTRO.into(), cfg.astro_url.clone(), None));
+    }
     if let Some(base) = cfg.reading_base() {
         v.push((
             K_READING.into(),
@@ -521,18 +529,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    fn with_urls(c: &mut Config) {
+        c.weather_url = "http://192.0.2.2:4770/api/forecast/summary".into();
+        c.rate_limits_url = "http://192.0.2.2:4710/api/rate-limits/current".into();
+        c.daily_url = "http://192.0.2.2:4710/api/daily".into();
+        c.astro_url = "http://192.0.2.2:4770/api/forecast".into();
+    }
+
+    #[test]
+    fn jobs_default_config_has_no_url_jobs() {
+        let mut c = Config::default();
+        assert!(jobs(&c, AwayMode::None, "2026-11-12").is_empty());
+        c.reading.url = Some("http://h:9/".into());
+        let j = jobs(&c, AwayMode::None, "2026-11-12");
+        assert_eq!(j.len(), 1);
+        assert_eq!(j[0].0, K_READING);
+    }
+
+    #[test]
+    fn jobs_mixed_config_only_configured_in_order() {
+        let mut c = Config {
+            weather_url: "http://192.0.2.2:1/w".into(),
+            astro_url: "http://192.0.2.2:2/a".into(),
+            ..Config::default()
+        };
+        let j = jobs(&c, AwayMode::None, "2026-11-12");
+        let got: Vec<_> = j.iter().map(|x| (x.0.as_str(), x.1.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                (K_WEATHER, "http://192.0.2.2:1/w"),
+                (K_ASTRO, "http://192.0.2.2:2/a")
+            ]
+        );
+        // an empty daily URL never becomes a bare "?from=" job
+        c.rate_limits_url = "http://192.0.2.2:3/r".into();
+        let j = jobs(&c, AwayMode::None, "2026-11-12");
+        let keys: Vec<_> = j.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(keys, [K_WEATHER, K_RATE, K_ASTRO]);
+    }
+
+    #[test]
+    fn cached_value_under_disabled_key_still_loads() {
+        let dir = std::env::temp_dir().join(format!("datapad-disabled-{}", std::process::id()));
+        let cache = Cache::new(&dir);
+        cache.write_at(K_ASTRO, r#"{"days":[]}"#, 1000).unwrap();
+        let c = Config::default();
+        assert!(jobs(&c, AwayMode::None, "2026-11-12")
+            .iter()
+            .all(|j| j.0 != K_ASTRO));
+        let f: Feed<ui::Astro> = classify(cache.read_at(K_ASTRO, 1000 + 10), 3600);
+        assert!(matches!(f, Feed::Fresh(_)));
+        let f: Feed<ui::Astro> = classify(cache.read_at(K_ASTRO, 1000 + 3601), 3600);
+        assert!(matches!(f, Feed::Stale(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn jobs_and_reading_config() {
         let mut c = Config::default();
+        with_urls(&mut c);
         let j = jobs(&c, AwayMode::None, "2026-11-12");
         assert_eq!(j.len(), 4);
         assert_eq!(
             (j[3].0.as_str(), j[3].1.as_str()),
-            (K_ASTRO, "http://192.0.2.10:4770/api/forecast")
+            (K_ASTRO, "http://192.0.2.2:4770/api/forecast")
         );
         assert_eq!(
             j[2].1,
-            "http://192.0.2.10:4710/api/daily?from=2026-11-12&to=2026-11-12"
+            "http://192.0.2.2:4710/api/daily?from=2026-11-12&to=2026-11-12"
         );
         c.reading.url = Some("http://h:9/".into());
         c.reading.token = Some("tok".into());

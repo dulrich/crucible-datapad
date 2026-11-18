@@ -20,7 +20,7 @@ pub enum Orientation {
 
 /// Landscape is the logical image turned 90° clockwise onto the portrait panel, so the logical top
 /// edge lies along the physical right edge (logical (0,0) is physical top-right). Confirmed on the
-/// device (`references/kindle-pw3-ui-acceptance-2026-11-12.md`).
+/// device.
 impl Orientation {
     pub const ALL: [Orientation; 2] = [Orientation::Portrait, Orientation::Landscape];
 

@@ -17,9 +17,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Default books dir (`serve --books`).
-pub const DEFAULT_BOOKS_DIR: &str = "~/books/epub";
-
 /// Section bound in flow text chars. Measured on the host (`ui::ItemLayout::new`, portrait,
 /// preset 1, release): a 40,000-char section lays out in about the time of a 60,000-char
 /// long-form reading item, the largest the queue realistically holds (see WP-2 report).

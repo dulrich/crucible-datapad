@@ -1,8 +1,8 @@
 //! Kernel uevent listener: a USB host connection (the `fsl-usb2-udc` platform device going `online`, and
 //! back `offline`) becomes `In::UsbLink(online)`: in handback mode `online` hands storage back, in
 //! button mode the edge updates the dashboard USB control. A wall charger produces no
-//! UDC `online` (measured, `references/records/device-logs/2026-11-15/usb-live*.log`), so it changes nothing.
-//! The socket code is a std-only copy of `references/spikes/2026-11-15-probe/usb.rs` (datapad does not depend on probe),
+//! UDC `online` (measured on device), so it changes nothing.
+//! The socket code is a std-only copy of the probe crate's USB listener (datapad does not depend on probe),
 //! blocking because it runs on its own thread.
 
 use std::ffi::c_void;

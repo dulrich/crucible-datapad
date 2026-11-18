@@ -13,8 +13,7 @@ use crate::logf;
 
 pub const PILLOW: &str = "com.lab126.pillow";
 pub const POWERD: &str = "com.lab126.powerd";
-/// Raw sysfs brightness; `0` is fully dark, any `flIntensity` write rewrites it (findings doc
-/// `references/kindle-pw3-backlight-off-2026-11-13.md`).
+/// Raw sysfs brightness; `0` is fully dark, any `flIntensity` write rewrites it (measured on device).
 pub const BACKLIGHT_BRIGHTNESS: &str = "/sys/class/backlight/max77696-bl/brightness";
 pub const APPMGRD: &str = "com.lab126.appmgrd";
 pub const HOME_APP: &str = "app://com.lab126.booklet.home";
@@ -22,7 +21,7 @@ pub const FB: &str = "/dev/fb0";
 pub const FB_DUMP: &str = "/tmp/datapad-fb.dump";
 pub const FBINK: &str = "/mnt/us/libkh/bin/fbink";
 pub const TOUCH: &str = "/dev/input/event1";
-/// Kernel suspend control; `mem` blocks until resume (spike `references/kindle-pw3-suspend-spike-2026-11-15.md`).
+/// Kernel suspend control; `mem` blocks until resume (measured in a suspend spike).
 pub const POWER_STATE: &str = "/sys/power/state";
 /// Loaded kernel modules; the Wi-Fi driver (`ath6kl_sdio`) is the last thing a radio-off teardown unloads.
 pub const PROC_MODULES: &str = "/proc/modules";
@@ -188,8 +187,8 @@ pub fn restore(ops: &mut dyn SystemOps, done: &AtomicBool) -> bool {
         "preventScreenSaver 0",
         ops.lipc_set(POWERD, "preventScreenSaver", "0"),
     );
-    // The lipc flIntensity write below also undoes `backlight_off` (measured, findings doc
-    // references/kindle-pw3-backlight-off-2026-11-13.md); no separate knob-undo write is needed.
+    // The lipc flIntensity write below also undoes `backlight_off` (measured on device);
+    // no separate knob-undo write is needed.
     match ops.light_snapshot_read() {
         Some(v) => {
             step(

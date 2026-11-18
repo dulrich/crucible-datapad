@@ -386,7 +386,11 @@ fn missing_or_unreadable_dir_serves_an_empty_index() {
 #[test]
 #[ignore]
 fn books_real_library() {
-    let dir = Path::new(datapad_feed::books::DEFAULT_BOOKS_DIR);
+    let Some(dir) = std::env::var_os("DATAPAD_FEED_BOOKS").filter(|v| !v.is_empty()) else {
+        eprintln!("books_real_library: DATAPAD_FEED_BOOKS unset, skipped");
+        return;
+    };
+    let dir = Path::new(&dir);
     let Ok(rd) = std::fs::read_dir(dir) else {
         eprintln!("books_real_library: {} absent, skipped", dir.display());
         return;

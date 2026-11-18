@@ -12,7 +12,7 @@ Type=simple
 ExecStart=%h/.local/bin/datapad-feed serve --bind 0.0.0.0:4791
 Restart=on-failure
 RestartSec=5
-# Measured plateau 267 MiB cgroup anon across the hourly re-render (references/records/feed-memory-2026-11-16/lazy-samples.tsv):
+# Measured plateau 267 MiB cgroup anon across the hourly re-render:
 # High = ~1.5x, Max = ~2.5x.
 MemoryHigh=400M
 MemoryMax=672M

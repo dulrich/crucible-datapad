@@ -224,7 +224,7 @@ pub struct Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Waveforms {
     /// View changes (and every `page_full_every`-th page turn). Defaults (REAGL, REAGL turns, partial nav)
-    /// were chosen on the device: `references/kindle-pw3-qol-1b-acceptance-2026-11-13.md`.
+    /// were chosen on the device: the QoL acceptance run.
     pub nav: Waveform,
     pub page_turn: Waveform,
     /// >= 1.
@@ -269,10 +269,10 @@ struct RawConfig {
 impl Default for RawConfig {
     fn default() -> Self {
         RawConfig {
-            weather_url: "http://192.0.2.10:4770/api/forecast/summary".into(),
-            rate_limits_url: "http://192.0.2.10:4710/api/rate-limits/current".into(),
-            daily_url: "http://192.0.2.10:4710/api/daily".into(),
-            astro_url: "http://192.0.2.10:4770/api/forecast".into(),
+            weather_url: String::new(),
+            rate_limits_url: String::new(),
+            daily_url: String::new(),
+            astro_url: String::new(),
             reading: Reading::default(),
             refresh_secs: 1800,
             full_refresh_every: 10,
@@ -614,10 +614,7 @@ mod tests {
         );
         assert_eq!((e, c.warnings), (None, vec![]));
         assert_eq!(c.astro_url, "http://a/api/forecast");
-        assert_eq!(
-            Config::default().astro_url,
-            "http://192.0.2.10:4770/api/forecast"
-        );
+        assert_eq!(Config::default().astro_url, "");
     }
 
     #[test]

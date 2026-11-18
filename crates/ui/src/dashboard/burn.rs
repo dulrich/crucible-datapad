@@ -13,19 +13,17 @@ pub(super) struct BurnRow {
     reset: Option<String>,
 }
 
-/// Display order of a source: Claude, Fable, codex-a, codex-b, then the rest by name.
+/// Display order of a source: Claude, Fable, then the rest by name.
 pub(super) fn burn_rank(label: &str) -> u8 {
     match label {
         "Claude" => 0,
         "Fable" => 1,
-        "codex-a" => 2,
-        "codex-b" => 3,
-        _ => 4,
+        _ => 2,
     }
 }
 
 /// Rows per source: `claude` `week_all` -> "Claude" and `week_fable` -> "Fable"; any other source
-/// is a Codex profile named by its source, with a weekly and a 5h percentage. Rows are ordered by
+/// is a Codex source named by its source, with a weekly and a 5h percentage. Rows are ordered by
 /// [`burn_rank`]. Each row shows its own weekly reset (local, shifted by `utc_offset` seconds); a
 /// Codex row without one falls back to its 5h reset and Fable to Claude's weekly reset. Unknown
 /// windows are skipped; a source with no known window yields no row.
@@ -321,8 +319,8 @@ mod tests {
                 "Claude",
                 "Fable",
                 "codex-a",
-                "codex-b",
                 "codex-adam",
+                "codex-b",
                 "codex-zed"
             ]
         );
@@ -334,12 +332,12 @@ mod tests {
         // Codex: weekly first, 5h second; own weekly reset wins over the 5h reset
         assert_eq!((rows[2].week, rows[2].five), (Some(64.0), Some(72.0)));
         assert_eq!(rows[2].reset.as_deref(), Some("Sun 03:12"));
-        // no weekly reset: the 5h reset, local
-        assert_eq!((rows[3].week, rows[3].five), (Some(22.0), Some(10.0)));
-        assert_eq!(rows[3].reset.as_deref(), Some("Tue 12:30"));
         // no reset anywhere: none; a lone 5h window still makes a row
-        assert_eq!(rows[4].reset, None);
-        assert_eq!((rows[4].week, rows[4].five), (None, Some(3.0)));
+        assert_eq!(rows[3].reset, None);
+        assert_eq!((rows[3].week, rows[3].five), (None, Some(3.0)));
+        // no weekly reset: the 5h reset, local
+        assert_eq!((rows[4].week, rows[4].five), (Some(22.0), Some(10.0)));
+        assert_eq!(rows[4].reset.as_deref(), Some("Tue 12:30"));
         assert_eq!(rows[5].reset, None);
         // without a Claude weekly window Fable has nothing to fall back on
         let only_fable = RateLimits {

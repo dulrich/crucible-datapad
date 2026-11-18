@@ -620,7 +620,11 @@ mod tests {
     #[test]
     #[ignore]
     fn live_vault_quote_count() {
-        let s = vault_quotes(Path::new("~/vault"));
+        let Some(vault) = std::env::var_os("DATAPAD_LIVE_VAULT").filter(|v| !v.is_empty()) else {
+            eprintln!("live_vault_quote_count: DATAPAD_LIVE_VAULT unset, skipped");
+            return;
+        };
+        let s = vault_quotes(Path::new(&vault));
         println!(
             "live quotes: {} in pool ({} in a 120 window), {} skipped from {} notes",
             s.quotes.len(),
