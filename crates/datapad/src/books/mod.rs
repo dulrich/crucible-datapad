@@ -39,11 +39,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, TryLockError};
-use std::time::{Duration, Instant};
 
 use feeds::cache::{now_secs, write_atomic};
-use feeds::models::{valid_item_id, BlockKind, Book, BookIndex, BookIndexEntry, BookSection};
+use feeds::models::{valid_item_id, BlockKind, Book, BookIndex, BookSection};
 
 use crate::logf;
 
@@ -53,51 +51,13 @@ pub const BOOKS_CAP: u64 = 256 * 1024 * 1024;
 /// Sanity bound on a manifest's section count.
 const MAX_SECTIONS: usize = 20_000;
 
-// ---- the store gate (USB hand-back coordination) ----
+mod gate;
+#[cfg(test)]
+pub(crate) mod test_support;
 
-/// Held for the duration of every store mutation step.
-static STORE_GATE: Mutex<()> = Mutex::new(());
-
-/// The `(id, rev)` the session is reading: never superseded-deleted or evicted.
-static IN_USE: Mutex<Option<(String, String)>> = Mutex::new(None);
-
-fn plock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Pin (or unpin) the book revision in use.
-pub fn set_in_use(p: Option<(String, String)>) {
-    *plock(&IN_USE) = p;
-}
-
-fn in_use() -> Option<(String, String)> {
-    plock(&IN_USE).clone()
-}
-
-/// Take the store gate, polling `try_lock` for at most `wait`; `None` on expiry (poison-tolerant).
-pub fn gate_wait(wait: Duration) -> Option<MutexGuard<'static, ()>> {
-    let deadline = Instant::now() + wait;
-    loop {
-        match STORE_GATE.try_lock() {
-            Ok(g) => return Some(g),
-            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
-            Err(TryLockError::WouldBlock) => {}
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// One store mutation: gate held, hand-back checked first.
-fn step<T>(f: impl FnOnce() -> std::io::Result<T>) -> Result<T, String> {
-    let _g = plock(&STORE_GATE);
-    // Refused (handed back): `Err("storage handed back to USB")`, the step not run.
-    crate::lifecycle::guarded_write(f)
-        .map_err(|r| r.to_string())?
-        .map_err(|e| e.to_string())
-}
+pub use crate::bookshelf::join;
+pub use gate::{gate_wait, set_in_use};
+use gate::{in_use, step};
 
 // ---- fetch seam ----
 
@@ -604,87 +564,9 @@ fn dir_bytes(p: &Path) -> u64 {
         .sum()
 }
 
-// ---- the Bookshelf join ----
-
-/// One Bookshelf row (WP-5 maps it into ui rows).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShelfRow {
-    pub title: String,
-    pub author: Option<String>,
-    /// The `cc.db` path (`None` = index-only, not on the device's stock library).
-    pub path: Option<String>,
-    /// The exporter book id (`None` = stock hand-off only).
-    pub book: Option<String>,
-    pub last_access: Option<i64>,
-    pub percent: Option<u8>,
-}
-
-/// File stem: basename without its last extension (a leading dot is not an extension).
-fn stem(path: &str) -> &str {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    match name.rfind('.') {
-        Some(i) if i > 0 => &name[..i],
-        _ => name,
-    }
-}
-
-/// Join the `cc.db` rows to the exporter index by exact (byte) file stem. A matched row carries the
-/// book id (the first row per book claims it); unmatched rows keep `book: None`; index entries
-/// with no row are listed with `path: None`. Order: datapad last-read desc (books with an entry
-/// first, `last_read` is book id -> epoch secs), then `p_lastAccess` desc, then title.
-pub fn join(
-    cc: &[ui::BookEntry],
-    index: &BookIndex,
-    last_read: &HashMap<String, u64>,
-) -> Vec<ShelfRow> {
-    let mut by_stem: HashMap<&str, &BookIndexEntry> = HashMap::new();
-    for e in &index.books {
-        by_stem.entry(e.stem.as_str()).or_insert(e);
-    }
-    let mut claimed: Vec<&str> = Vec::new();
-    let mut rows: Vec<ShelfRow> = Vec::new();
-    for b in cc {
-        let m = by_stem
-            .get(stem(&b.path))
-            .copied()
-            .filter(|e| !claimed.contains(&e.id.as_str()));
-        if let Some(e) = m {
-            claimed.push(e.id.as_str());
-        }
-        rows.push(ShelfRow {
-            title: b.title.clone(),
-            author: b.author.clone(),
-            path: Some(b.path.clone()),
-            book: m.map(|e| e.id.clone()),
-            last_access: b.last_access,
-            percent: b.percent,
-        });
-    }
-    for e in &index.books {
-        if !claimed.contains(&e.id.as_str()) {
-            claimed.push(e.id.as_str());
-            rows.push(ShelfRow {
-                title: e.title.clone(),
-                author: e.author.clone(),
-                path: None,
-                book: Some(e.id.clone()),
-                last_access: None,
-                percent: None,
-            });
-        }
-    }
-    let read = |r: &ShelfRow| r.book.as_ref().and_then(|id| last_read.get(id)).copied();
-    rows.sort_by(|a, b| {
-        read(b)
-            .cmp(&read(a))
-            .then(b.last_access.cmp(&a.last_access))
-            .then_with(|| a.title.cmp(&b.title))
-    });
-    rows
-}
-
 #[cfg(test)]
 mod tests {
+    use super::test_support::idx;
     use super::*;
     use std::cell::RefCell;
 
@@ -696,96 +578,6 @@ mod tests {
     }
 
     const PGM: &[u8] = b"P5\n2 1\n255\n\x11\x22";
-
-    fn hex(s: &str) -> String {
-        s.bytes().map(|b| format!("{b:02x}")).collect()
-    }
-
-    /// cc.db rows through `bookshelf::parse` (no `BookEntry` literal): (path, title, access, pct).
-    fn cc(rows: &[(&str, &str, i64, u8)]) -> Vec<ui::BookEntry> {
-        let out: String = rows
-            .iter()
-            .map(|(p, t, a, pc)| {
-                format!(
-                    "{}|{}|{}|{a}|{pc}|application/x-kfx-ebook\n",
-                    hex(p),
-                    hex(t),
-                    hex("")
-                )
-            })
-            .collect();
-        crate::bookshelf::parse(&out)
-    }
-
-    fn idx(v: &[(&str, &str, &str, &str)]) -> BookIndex {
-        BookIndex {
-            books: v
-                .iter()
-                .map(|(id, title, stem, rev)| BookIndexEntry {
-                    id: id.to_string(),
-                    title: title.to_string(),
-                    author: None,
-                    stem: stem.to_string(),
-                    rev: rev.to_string(),
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn join_by_stem_with_awkward_names() {
-        let stems = [
-            "A_B_B0123",
-            "Zen (and the Art), Vol. 2_B0999",
-            "It's a Book_B0555",
-            "plain name_B0777",
-        ];
-        let paths: Vec<String> = stems
-            .iter()
-            .map(|s| format!("/mnt/us/documents/{s}.kfx"))
-            .collect();
-        let refs: Vec<(&str, &str, i64, u8)> =
-            paths.iter().map(|p| (p.as_str(), "t", 1, 5)).collect();
-        let index = idx(&[
-            ("i1", "One", stems[0], "r"),
-            ("i2", "Two", stems[1], "r"),
-            ("i3", "Three", stems[2], "r"),
-            ("i4", "Four", stems[3], "r"),
-        ]);
-        let out = join(&cc(&refs), &index, &HashMap::new());
-        assert_eq!(out.len(), 4, "no duplicates: {out:?}");
-        for r in &out {
-            assert!(r.path.is_some() && r.book.is_some(), "{r:?}");
-        }
-        let mut ids: Vec<_> = out.iter().filter_map(|r| r.book.clone()).collect();
-        ids.sort();
-        assert_eq!(ids, ["i1", "i2", "i3", "i4"]);
-        assert_eq!(stem("/a/b/c.d.kfx"), "c.d");
-        assert_eq!(stem("/a/.hid"), ".hid");
-        assert_eq!(stem("/a/noext"), "noext");
-    }
-
-    #[test]
-    fn join_index_only_cc_only_and_order() {
-        let c = cc(&[
-            ("/mnt/us/documents/Stock_B1.kfx", "Stock", 50, 10),
-            ("/mnt/us/documents/Both_B2.kfx", "Both", 10, 20),
-            ("/mnt/us/documents/Zed_B3.kfx", "Zed", 90, 30),
-        ]);
-        let index = idx(&[("b", "Both", "Both_B2", "r"), ("o", "Only", "Only_B9", "r")]);
-        let lr = HashMap::from([("b".to_string(), 1000u64)]);
-        let out = join(&c, &index, &lr);
-        let titles: Vec<&str> = out.iter().map(|r| r.title.as_str()).collect();
-        // read first; then last_access desc (Zed 90, Stock 50); index-only (none) last.
-        assert_eq!(titles, ["Both", "Zed", "Stock", "Only"]);
-        let stock = out.iter().find(|r| r.title == "Stock").unwrap();
-        assert_eq!((stock.book.clone(), stock.path.is_some()), (None, true));
-        let only = out.iter().find(|r| r.title == "Only").unwrap();
-        assert_eq!(only.path, None);
-        assert_eq!(only.book.as_deref(), Some("o"));
-        let both = &out[0];
-        assert_eq!((both.percent, both.last_access), (Some(20), Some(10)));
-    }
 
     /// A fake exporter: path -> body, with a request log.
     struct Fake {
@@ -1060,16 +852,6 @@ mod tests {
         assert!(!d.join("b1/.staging-r1/1.json").exists());
         crate::lifecycle::clear_stale_marker();
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn gate_wait_is_bounded() {
-        let g = gate_wait(Duration::from_millis(500)).unwrap();
-        let t = Instant::now();
-        assert!(gate_wait(Duration::from_millis(60)).is_none());
-        assert!(t.elapsed() >= Duration::from_millis(55));
-        drop(g);
-        assert!(gate_wait(Duration::from_millis(500)).is_some());
     }
 
     #[test]

@@ -1,0 +1,265 @@
+//! The job queue (Refresh dedupe, Fetch priority, prefetch dedupe) and the stale-by-rev / prefetch-selection rules.
+
+use std::collections::{HashSet, VecDeque};
+
+// ---- jobs ----
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Job {
+    /// Feeds + reading index.
+    Refresh,
+    /// Send the outbox.
+    Flush,
+    /// Fetch these items if uncached or stale (JSON then images).
+    Prefetch(Vec<String>),
+    /// A user open of an uncached item; jumps the queue.
+    Fetch(String),
+    /// A user open of an exporter book (staging + swap of its current rev); jumps the queue like
+    /// `Fetch`.
+    BookOpen(String),
+    /// Fetch the images of `section` and the next one of the book's complete rev `rev`
+    /// (prefetch class: FIFO, dropped with the prefetch).
+    BookImages {
+        id: String,
+        rev: String,
+        section: u32,
+    },
+}
+
+/// Pending jobs. Pop order: user opens (`Fetch`/`BookOpen`, latest first), Flush, Refresh, book
+/// image jobs (FIFO), Prefetch batches (FIFO).
+#[derive(Debug, Default)]
+pub struct Queue {
+    /// `Job::Fetch` / `Job::BookOpen`, newest at the front.
+    user: VecDeque<Job>,
+    flush: bool,
+    refresh: bool,
+    refresh_running: bool,
+    prefetch: VecDeque<Vec<String>>,
+    book_images: VecDeque<(String, String, u32)>,
+}
+
+impl Queue {
+    /// Queue `job`; `false` when it was a duplicate (Refresh queued or running, Fetch of a queued
+    /// id, Prefetch whose ids are all already queued).
+    pub fn push(&mut self, job: Job) -> bool {
+        match job {
+            Job::Refresh => {
+                if self.refresh || self.refresh_running {
+                    return false;
+                }
+                self.refresh = true;
+                true
+            }
+            Job::Flush => !std::mem::replace(&mut self.flush, true),
+            j @ (Job::Fetch(_) | Job::BookOpen(_)) => {
+                if self.user.contains(&j) {
+                    return false;
+                }
+                self.user.push_front(j);
+                true
+            }
+            Job::BookImages { id, rev, section } => {
+                let k = (id, rev, section);
+                if self.book_images.contains(&k) {
+                    return false;
+                }
+                self.book_images.push_back(k);
+                true
+            }
+            Job::Prefetch(ids) => {
+                let mut fresh: Vec<String> = Vec::new();
+                for id in ids {
+                    let queued = self.user.contains(&Job::Fetch(id.clone()))
+                        || fresh.contains(&id)
+                        || self.prefetch.iter().any(|b| b.contains(&id));
+                    if !queued {
+                        fresh.push(id);
+                    }
+                }
+                if fresh.is_empty() {
+                    return false;
+                }
+                self.prefetch.push_back(fresh);
+                true
+            }
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<Job> {
+        if let Some(j) = self.user.pop_front() {
+            return Some(j);
+        }
+        if std::mem::take(&mut self.flush) {
+            return Some(Job::Flush);
+        }
+        if std::mem::take(&mut self.refresh) {
+            self.refresh_running = true;
+            return Some(Job::Refresh);
+        }
+        if let Some((id, rev, section)) = self.book_images.pop_front() {
+            return Some(Job::BookImages { id, rev, section });
+        }
+        self.prefetch.pop_front().map(Job::Prefetch)
+    }
+
+    /// The running Refresh finished (a new one may be queued again).
+    pub fn refresh_done(&mut self) {
+        self.refresh_running = false;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.user.is_empty()
+            && !self.flush
+            && !self.refresh
+            && self.prefetch.is_empty()
+            && self.book_images.is_empty()
+    }
+
+    pub fn drop_prefetch(&mut self) {
+        self.prefetch.clear();
+        self.book_images.clear();
+    }
+
+    /// Everything queued, in pop order (used when a window could not be opened).
+    pub fn drain(&mut self) -> Vec<Job> {
+        std::iter::from_fn(|| self.pop()).collect()
+    }
+}
+
+// ---- staleness and prefetch ----
+
+/// Whether an item must be (re)fetched: uncached, or the index carries a `rev` that differs from the
+/// rev the cached copy was fetched against. An item cached without a stored rev (before revs were
+/// recorded, or whose last re-fetch failed) is stale once the index carries one. An index entry
+/// with `rev: None` (old exporter) never invalidates a cached item.
+pub fn needs_fetch(cached: bool, index_rev: Option<&str>, stored_rev: Option<&str>) -> bool {
+    if !cached {
+        return true;
+    }
+    index_rev.is_some_and(|r| stored_rev != Some(r))
+}
+
+/// Prefetch candidates: the first `top` of `ids` not in the read set; nothing while away (no Wi-Fi
+/// is brought up for prefetch with the screen away). Uncached/stale filtering is the worker's.
+pub fn prefetch_ids(
+    ids: impl IntoIterator<Item = String>,
+    read: &HashSet<String>,
+    top: usize,
+    away: bool,
+) -> Vec<String> {
+    if away {
+        return Vec::new();
+    }
+    ids.into_iter()
+        .filter(|id| !read.contains(id))
+        .take(top)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::test_support::{bi, ids};
+
+    #[test]
+    fn refresh_is_never_duplicated() {
+        let mut q = Queue::default();
+        assert!(q.push(Job::Refresh));
+        assert!(!q.push(Job::Refresh), "queued");
+        assert_eq!(q.pop(), Some(Job::Refresh));
+        assert!(!q.push(Job::Refresh), "running");
+        q.refresh_done();
+        assert!(q.push(Job::Refresh), "after completion");
+    }
+
+    #[test]
+    fn fetch_jumps_and_prefetch_dedupes() {
+        let mut q = Queue::default();
+        assert!(q.push(Job::Prefetch(ids(&["a", "b", "a"]))));
+        assert!(!q.push(Job::Prefetch(ids(&["b"]))), "already queued");
+        assert!(q.push(Job::Prefetch(ids(&["b", "c"]))));
+        q.push(Job::Refresh);
+        q.push(Job::Flush);
+        q.push(Job::Fetch("x".into()));
+        q.push(Job::Fetch("y".into()));
+        assert!(!q.push(Job::Fetch("y".into())));
+        assert_eq!(
+            q.drain(),
+            vec![
+                Job::Fetch("y".into()),
+                Job::Fetch("x".into()),
+                Job::Flush,
+                Job::Refresh,
+                Job::Prefetch(ids(&["a", "b"])),
+                Job::Prefetch(ids(&["c"])),
+            ]
+        );
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn stale_by_rev() {
+        assert!(needs_fetch(false, None, None), "uncached");
+        assert!(
+            !needs_fetch(true, None, None),
+            "old exporter never invalidates"
+        );
+        assert!(!needs_fetch(true, None, Some("1")));
+        assert!(!needs_fetch(true, Some("1"), Some("1")));
+        assert!(needs_fetch(true, Some("2"), Some("1")), "changed rev");
+        assert!(needs_fetch(true, Some("2"), None), "cached without a rev");
+        let i: feeds::models::ReadingIndex = serde_json::from_str(
+            r#"{"items":[{"id":"a","title":"t","publication":null,"minutes":null,"fetchedAt":"x","rev":"00ff"},{"id":"b","title":"u","publication":null,"minutes":null,"fetchedAt":"x"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(i.items[0].rev.as_deref(), Some("00ff"));
+        assert_eq!(i.items[1].rev, None);
+    }
+
+    #[test]
+    fn no_prefetch_while_away() {
+        let read = HashSet::from(["b".to_string()]);
+        let all = ids(&["a", "b", "c", "d"]);
+        assert_eq!(prefetch_ids(all.clone(), &read, 2, false), ids(&["a", "c"]));
+        assert!(prefetch_ids(all.clone(), &read, 10, true).is_empty());
+        assert!(prefetch_ids(all, &read, 0, false).is_empty());
+        let mut q = Queue::default();
+        q.push(Job::Prefetch(ids(&["a"])));
+        q.push(Job::Refresh);
+        q.drop_prefetch();
+        assert_eq!(q.drain(), vec![Job::Refresh], "going away drops prefetch");
+    }
+
+    #[test]
+    fn book_jobs_order_and_dedup() {
+        let mut q = Queue::default();
+        assert!(q.push(Job::Prefetch(ids(&["p"]))));
+        assert!(q.push(bi("b", "r", 0)));
+        assert!(q.push(bi("b", "r", 1)));
+        assert!(!q.push(bi("b", "r", 0)), "duplicate image job");
+        assert!(q.push(bi("b", "r2", 0)), "another rev is another job");
+        assert!(q.push(Job::Fetch("f".into())));
+        assert!(q.push(Job::BookOpen("x".into())));
+        assert!(q.push(Job::BookOpen("y".into())));
+        assert!(!q.push(Job::BookOpen("y".into())));
+        assert!(q.push(Job::Refresh));
+        assert_eq!(
+            q.drain(),
+            vec![
+                Job::BookOpen("y".into()),
+                Job::BookOpen("x".into()),
+                Job::Fetch("f".into()),
+                Job::Refresh,
+                bi("b", "r", 0),
+                bi("b", "r", 1),
+                bi("b", "r2", 0),
+                Job::Prefetch(ids(&["p"])),
+            ]
+        );
+        q.push(bi("b", "r", 0));
+        q.push(Job::BookOpen("z".into()));
+        q.drop_prefetch();
+        assert_eq!(q.drain(), vec![Job::BookOpen("z".into())], "images dropped");
+    }
+}
