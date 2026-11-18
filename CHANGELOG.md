@@ -4,6 +4,9 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.8.1 — 2026-11-18
+
+- Internal: the second code review (`reviews/2026-11-17-tn-code-review.md`) is remediated, with no intended change in behaviour. Queue membership, exit intent and Settings targets are typed; notes and books share one reading context; the waiters, guarded `/mnt/us` writes and lipc calls each have one runner; and every Rust file over 1000 lines is split into a module directory.
 - `datapad-probe sleep` and `datapad-probe usb` removed (sources frozen under `references/spikes/2026-11-15-probe/`); captured device logs moved to `references/records/`.
 
 ## 0.8.0 — 2026-11-17
