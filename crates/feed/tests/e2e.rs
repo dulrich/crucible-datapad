@@ -806,8 +806,8 @@ fn away_index_and_image_round_trip() {
         "## 2 QUOTES FROM OTHERS\n\nI.\n\nWriter **A. Person** on it:\n\n“Do the work.”\n\n*Source: Book (2001)*---\n\n## 1 QUESTION FOR YOU\n",
     )
     .unwrap();
-    let a = away::build(&gallery, Some(&vault), &mut away::GalleryCache::default());
-    let slot: away::AwaySlot = Arc::new(Mutex::new(Some(Arc::new(a))));
+    let a = away::AwayBuilder::new(gallery.clone()).step(Some(&vault));
+    let slot: away::AwaySlot = Arc::new(Mutex::new(Some(a)));
     let mut server = http::Server::new("t".into(), Arc::new(Mutex::new(None))).with_away(slot);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();

@@ -82,13 +82,8 @@ pub fn resolve_under(vault: &Path, rel: &str) -> Option<PathBuf> {
     full.starts_with(&root).then_some(full)
 }
 
-/// File size + modification time: the change test for notes and their image files.
-pub type Stamp = (u64, std::time::SystemTime);
-
-fn stamp(p: &Path) -> Option<Stamp> {
-    let m = std::fs::metadata(p).ok()?;
-    Some((m.len(), m.modified().ok()?))
-}
+use crate::util::stamp;
+pub use crate::util::Stamp;
 
 #[cfg(test)]
 mod testkit {

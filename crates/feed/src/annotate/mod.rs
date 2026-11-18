@@ -11,6 +11,7 @@ use crate::away::{encode_for, encode_landscape, gallery_files, pgm_header};
 use crate::manifest::{
     parse_manifest, read_manifest, to_json, DEFAULT_CROP, GALLERY_MANIFEST, MAX_MANIFEST_BYTES,
 };
+use crate::util::percent_decode_strict;
 use crate::wire::{self, Limits};
 use feeds::http::HttpError;
 use feeds::models::{Orientation, Quotiness, Region};
@@ -19,6 +20,13 @@ use std::io::{Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+mod b64;
+mod regions;
+
+pub use b64::{b64_decode, b64_encode};
+use regions::prompt;
+pub use regions::{derive_regions, grid_for, interpret_reply};
 
 const PAGE: &str = include_str!("annotate.html");
 /// Largest POST body (a downscaled grid PNG, base64 in JSON).
@@ -58,192 +66,6 @@ pub fn check_loopback(bind: &str) -> Result<SocketAddr, String> {
             "annotate binds loopback only (127.0.0.0/8 or ::1); refusing {bind:?}"
         ))
     }
-}
-
-// ---------------------------------------------------------------- base64
-
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-pub fn b64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let n = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
-        out.push(B64[(n >> 18) as usize & 63] as char);
-        out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 {
-            B64[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if c.len() > 2 {
-            B64[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-/// Standard base64 (padding optional, ASCII whitespace ignored); `None` on any other byte.
-pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    let mut pad = false;
-    for b in s.bytes() {
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        if b == b'=' {
-            pad = true;
-            continue;
-        }
-        if pad {
-            return None;
-        }
-        let v = B64.iter().position(|&x| x == b)? as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
-
-// ---------------------------------------------------------------- regions
-
-/// Grid size `(columns, rows)`: portrait 6x8, landscape 8x6.
-pub fn grid_for(o: Orientation) -> (usize, usize) {
-    match o {
-        Orientation::Portrait => (6, 8),
-        Orientation::Landscape => (8, 6),
-    }
-}
-
-/// Greedy up to three non-overlapping largest free rectangles of grid cells: never the bottom
-/// row, at least half the columns wide, 50/1000 margin, weights 3, 2, 1. `busy[r][c]` marks a
-/// cell holding the subject. First found wins a tie (strictly greater area replaces).
-pub fn derive_regions(busy: &[Vec<bool>], nc: usize, nr: usize) -> Vec<Region> {
-    let last_row = nr - 1;
-    let mut used = vec![vec![false; nc]; nr];
-    let mut out = Vec::new();
-    for k in 0..3u8 {
-        let mut best: Option<(usize, usize, usize, usize, usize)> = None;
-        for r0 in 0..last_row {
-            for c0 in 0..nc {
-                for r1 in r0..last_row {
-                    for c1 in c0..nc {
-                        let free = (r0..=r1).all(|r| (c0..=c1).all(|c| !busy[r][c] && !used[r][c]));
-                        if !free {
-                            continue;
-                        }
-                        let (wc, hc) = (c1 - c0 + 1, r1 - r0 + 1);
-                        if (wc as f64) / (nc as f64) < 0.5 {
-                            continue;
-                        }
-                        let area = wc * hc;
-                        if best.is_none_or(|b| area > b.4) {
-                            best = Some((r0, c0, r1, c1, area));
-                        }
-                    }
-                }
-            }
-        }
-        let Some((r0, c0, r1, c1, _)) = best else {
-            break;
-        };
-        for row in used.iter_mut().take(r1 + 1).skip(r0) {
-            for cell in row.iter_mut().take(c1 + 1).skip(c0) {
-                *cell = true;
-            }
-        }
-        let at = |n: usize, d: usize| ((n * 1000) as f64 / d as f64).round() as u16;
-        let m = 50u16;
-        out.push(Region {
-            x0: m.max(at(c0, nc)),
-            y0: m.max(at(r0, nr)),
-            x1: (1000 - m).min(at(c1 + 1, nc)),
-            y1: (1000 - m).min(at(r1 + 1, nr)),
-            weight: 3 - k,
-        });
-    }
-    out
-}
-
-/// A busy grid from cell names like `C5`; unknown names are ignored. Also the names accepted.
-fn busy_grid(names: &[&str], nc: usize, nr: usize) -> (Vec<Vec<bool>>, Vec<String>) {
-    let mut g = vec![vec![false; nc]; nr];
-    let mut known = Vec::new();
-    for n in names {
-        let Some(c) = n
-            .bytes()
-            .next()
-            .and_then(|l| COLS[..nc].iter().position(|x| *x == l))
-        else {
-            continue;
-        };
-        let Some(r) = n
-            .get(1..)
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|r| (1..=nr).contains(r))
-        else {
-            continue;
-        };
-        g[r - 1][c] = true;
-        known.push((*n).to_string());
-    }
-    (g, known)
-}
-
-fn prompt(nc: usize, nr: usize) -> String {
-    let last = COLS[nc - 1] as char;
-    r#"This greyscale wallpaper is shown on an e-ink reader. A red grid divides it into {NC} columns (A-{LAST}) and {NR} rows (1-{NR}); each cell is labelled in its top-left corner.
-
-A quote in a white box may later be placed over the image. List every cell that contains any part of a POINT OF INTEREST: the main subject, people, animals, faces and eyes, the focal point, a key object (moon, sun, building), or existing text or lettering. Include a cell if even a small part of such a thing is in it.
-
-Background texture is NOT a point of interest and may be covered: sky, swirls, stars, grain, foliage, waves, water, fog, ground, patterns, plain areas. Most images have a subject and a background; only the subject's cells are busy.
-
-Answer with JSON only:
-{"subject": "<few words>", "busy": ["A1", "B2"], "quotiness": "low|normal|high"}
-quotiness: "high" if large calm areas exist, "normal" if some usable calm area, "low" if a quote would mostly fight the art."#
-        .replace("{NC}", &nc.to_string())
-        .replace("{NR}", &nr.to_string())
-        .replace("{LAST}", &last.to_string())
-}
-
-/// The outermost `{...}` of a model reply (first `{` to last `}`).
-fn extract_json(text: &str) -> Option<&str> {
-    let (a, b) = (text.find('{')?, text.rfind('}')?);
-    (a < b).then(|| &text[a..=b])
-}
-
-/// Parses the model's text reply into the page's proposal.
-pub fn interpret_reply(content: &str, o: Orientation) -> Result<Value, String> {
-    let (nc, nr) = grid_for(o);
-    let v: Value = extract_json(content)
-        .and_then(|j| serde_json::from_str(j).ok())
-        .ok_or("model reply was not JSON")?;
-    let names: Vec<&str> = v["busy"]
-        .as_array()
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let (grid, known) = busy_grid(&names, nc, nr);
-    let quotiness = match v["quotiness"].as_str() {
-        Some("low") => Some(Quotiness::Low),
-        Some("normal") => Some(Quotiness::Normal),
-        Some("high") => Some(Quotiness::High),
-        _ => None,
-    };
-    Ok(json!({
-        "subject": v["subject"].as_str().unwrap_or(""),
-        "busy": known,
-        "quotiness": quotiness,
-        "regions": derive_regions(&grid, nc, nr),
-    }))
 }
 
 // ---------------------------------------------------------------- LLM client
@@ -427,23 +249,6 @@ fn boundary(ctx: &Ctx, r: &Req) -> Option<Resp> {
     None
 }
 
-fn percent_decode(s: &str) -> Option<String> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let h = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(h, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
 fn orientation(s: &str) -> Option<Orientation> {
     match s {
         "portrait" => Some(Orientation::Portrait),
@@ -461,7 +266,7 @@ fn names(dir: &Path) -> Vec<String> {
 
 /// The listed gallery file named by a URL segment (exact match only: no paths, no traversal).
 fn lookup(ctx: &Ctx, seg: &str) -> Option<(String, PathBuf)> {
-    let n = percent_decode(seg)?;
+    let n = percent_decode_strict(seg)?;
     names(&ctx.gallery)
         .into_iter()
         .find(|x| *x == n)
@@ -1032,78 +837,6 @@ mod tests {
         );
         let bad = req("GET", "/api/frame/b.png/landscape.png?rotate=45", &[], b"");
         assert_eq!(handle(&c, &bad).status, 400);
-    }
-
-    #[test]
-    fn base64_round_trips() {
-        for data in [
-            &b""[..],
-            b"f",
-            b"fo",
-            b"foo",
-            b"foob",
-            &[0u8, 255, 128, 7, 9, 200][..],
-        ] {
-            assert_eq!(b64_decode(&b64_encode(data)).unwrap(), data);
-        }
-        assert_eq!(b64_encode(b"foobar"), "Zm9vYmFy");
-        assert_eq!(b64_encode(b"fo"), "Zm8=");
-        assert_eq!(b64_decode("Zm9v\nYmFy").unwrap(), b"foobar");
-        assert!(b64_decode("Zm9*").is_none());
-        assert!(b64_decode("Zg==Zg").is_none());
-    }
-
-    fn fixture(file: &str, busy: &[&str], expect: &[(u16, u16, u16, u16, u8)]) {
-        let o = if file.ends_with("landscape") {
-            Orientation::Landscape
-        } else {
-            Orientation::Portrait
-        };
-        let (nc, nr) = grid_for(o);
-        let (g, known) = busy_grid(busy, nc, nr);
-        assert_eq!(known.len(), busy.len(), "{file}");
-        let want: Vec<Region> = expect
-            .iter()
-            .map(|&(x0, y0, x1, y1, weight)| Region {
-                x0,
-                y0,
-                x1,
-                y1,
-                weight,
-            })
-            .collect();
-        assert_eq!(derive_regions(&g, nc, nr), want, "{file}");
-    }
-
-    #[test]
-    fn region_derivation_matches_the_spike_fixtures() {
-        fixture(
-            "desert-walk-landscape",
-            &["D4", "D5", "D6"],
-            &[(50, 50, 950, 500, 3), (500, 500, 950, 833, 2)],
-        );
-        fixture(
-            "desert-walk-portrait",
-            &["C5", "C6", "B6"],
-            &[
-                (50, 50, 950, 500, 3),
-                (500, 500, 950, 875, 2),
-                (50, 750, 500, 875, 1),
-            ],
-        );
-        fixture(
-            "outchy-reading-time-typography-landscape",
-            &["D6", "E6", "F6"],
-            &[(50, 50, 950, 833, 3)],
-        );
-        fixture(
-            "outchy-reading-time-typography-portrait",
-            &[
-                "A6", "A7", "A8", "B6", "B7", "B8", "C6", "C7", "C8", "D6", "D7", "D8", "E6", "E7",
-                "E8", "F7", "F8",
-            ],
-            &[(50, 50, 950, 625, 3)],
-        );
     }
 
     /// One-shot fake model server; returns its URL and a handle yielding the request body.

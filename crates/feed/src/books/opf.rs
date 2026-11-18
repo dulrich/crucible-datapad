@@ -3,6 +3,7 @@
 
 use super::xml::{epub_type, local, tokens, Tok};
 use super::zip::Zip;
+use crate::util::percent_decode_lossy;
 
 #[derive(Debug, Clone, Default)]
 pub struct Opf {
@@ -24,25 +25,6 @@ pub struct RawToc {
     pub href: String,
 }
 
-fn pct_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let hex = |c: u8| (c as char).to_digit(16);
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Resolves `href` (percent-encoded, relative to the member `base`) to a normalised member
 /// path, keeping a `#fragment`. `None` for an external URL or a path escaping the root.
 pub fn resolve(base: &str, href: &str) -> Option<String> {
@@ -53,7 +35,7 @@ pub fn resolve(base: &str, href: &str) -> Option<String> {
         Some((p, f)) => (p, Some(f)),
         None => (href, None),
     };
-    let decoded = pct_decode(path);
+    let decoded = percent_decode_lossy(path);
     let mut parts: Vec<&str> = if path.is_empty() {
         base.split('/').collect()
     } else {
@@ -73,7 +55,7 @@ pub fn resolve(base: &str, href: &str) -> Option<String> {
     }
     let p = parts.join("/");
     Some(match frag {
-        Some(f) => format!("{p}#{}", pct_decode(f)),
+        Some(f) => format!("{p}#{}", percent_decode_lossy(f)),
         None => p,
     })
 }

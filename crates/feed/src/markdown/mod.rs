@@ -1,5 +1,6 @@
 //! Markdown note -> block model (front matter, headings, paragraphs, list items, quotes).
 
+use crate::util::percent_decode_or_raw;
 use feeds::models::BlockKind;
 use std::ops::{Deref, DerefMut};
 
@@ -335,24 +336,6 @@ enum Seg {
     Image(Block),
 }
 
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Some(Ok(v)) = s.get(i + 1..i + 3).map(|h| u8::from_str_radix(h, 16)) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
-}
-
 fn file_stem(p: &str) -> String {
     let name = p.rsplit(['/', '\\']).next().unwrap_or(p);
     name.rsplit_once('.').map_or(name, |(s, _)| s).to_string()
@@ -385,7 +368,7 @@ fn image_block(target: &str, alt: &str, wiki: bool) -> Option<Block> {
     b.alt = Some(alt);
     if !remote {
         b.img = Some(ImgRef {
-            path: percent_decode(t),
+            path: percent_decode_or_raw(t),
             wiki,
         });
     }

@@ -7,7 +7,8 @@ pub mod xhtml;
 pub mod xml;
 pub mod zip;
 
-use crate::bundle::{encode_pgm, output_dims, probe_bytes, EncodeOpts, Stamp, ENCODER_VERSION};
+use crate::bundle::{encode_pgm, output_dims, probe_bytes, EncodeOpts, ENCODER_VERSION};
+use crate::util::{fnv1a, stamp, ByteLru, Stamp, Weigh, FNV_OFFSET};
 use feeds::models::{
     Anchor, Block, BlockKind, Book, BookIndex, BookIndexEntry, BookSection, Note, SectionInfo,
     TocEntry,
@@ -37,15 +38,9 @@ pub const BOOKS_BYTES: usize = 48 * 1024 * 1024;
 /// Part of every rev: bump when parsing or sectioning changes the served bytes.
 pub const BOOKS_FORMAT: &str = "books-1";
 
-fn fnv(seed: u64, data: &[u8]) -> u64 {
-    data.iter().fold(seed, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
 /// Book id: the first 12 hex digits of FNV-1a 64 over the file stem (stable across revs).
 pub fn book_id(stem: &str) -> String {
-    format!("{:016x}", fnv(0xcbf2_9ce4_8422_2325, stem.as_bytes()))[..12].to_string()
+    format!("{:016x}", fnv1a(FNV_OFFSET, stem.as_bytes()))[..12].to_string()
 }
 
 /// Book rev: FNV-1a 64 hex over `(len, mtime ns)`, [`BOOKS_FORMAT`] and the image encoder.
@@ -53,10 +48,10 @@ pub fn book_rev(st: &Stamp) -> String {
     let ns =
         st.1.duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-    let mut h = fnv(0xcbf2_9ce4_8422_2325, &st.0.to_le_bytes());
-    h = fnv(h, &ns.to_le_bytes());
-    h = fnv(h, BOOKS_FORMAT.as_bytes());
-    h = fnv(h, ENCODER_VERSION.as_bytes());
+    let mut h = fnv1a(FNV_OFFSET, &st.0.to_le_bytes());
+    h = fnv1a(h, &ns.to_le_bytes());
+    h = fnv1a(h, BOOKS_FORMAT.as_bytes());
+    h = fnv1a(h, ENCODER_VERSION.as_bytes());
     format!("{h:016x}")
 }
 
@@ -391,6 +386,12 @@ pub struct Served {
     pub bytes: usize,
 }
 
+impl Weigh for Arc<Served> {
+    fn weight(&self) -> usize {
+        self.bytes
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Entry {
     meta: BookIndexEntry,
@@ -398,13 +399,11 @@ struct Entry {
     stamp: Stamp,
 }
 
-#[derive(Default)]
 struct State {
     entries: Vec<Entry>,
     index_json: String,
     stamps: Vec<(PathBuf, Stamp)>,
-    lru: Vec<(String, Arc<Served>, u64)>,
-    tick: u64,
+    lru: ByteLru<String, Arc<Served>>,
     dir_error: bool,
     scanned: bool,
 }
@@ -417,19 +416,18 @@ pub struct Library {
 
 const EMPTY_INDEX: &str = "{\"books\":[]}";
 
-pub fn file_stamp(p: &Path) -> Option<Stamp> {
-    let m = std::fs::metadata(p).ok()?;
-    Some((m.len(), m.modified().ok()?))
-}
-
 impl Library {
     /// A library over `dir`, scanned once now.
     pub fn new(dir: PathBuf) -> Library {
         let lib = Library {
             dir,
             state: Mutex::new(State {
+                entries: Vec::new(),
                 index_json: EMPTY_INDEX.into(),
-                ..State::default()
+                stamps: Vec::new(),
+                lru: ByteLru::new(BOOKS_BYTES),
+                dir_error: false,
+                scanned: false,
             }),
         };
         lib.refresh();
@@ -450,7 +448,7 @@ impl Library {
                 p.extension()
                     .is_some_and(|x| x.eq_ignore_ascii_case("epub"))
             })
-            .filter_map(|p| Some((p.clone(), file_stamp(&p)?)))
+            .filter_map(|p| Some((p.clone(), stamp(&p)?)))
             .collect();
         v.sort();
         Ok(v)
@@ -520,7 +518,7 @@ impl Library {
         st.stamps = list;
         let live: Vec<String> = entries.iter().map(|e| e.meta.id.clone()).collect();
         st.lru
-            .retain(|(k, _, _)| live.iter().any(|id| k.starts_with(id.as_str())));
+            .retain(|k| live.iter().any(|id| k.starts_with(id.as_str())));
         st.entries = entries;
         true
     }
@@ -545,13 +543,10 @@ impl Library {
         let (path, stamp) = self.locate(id, rev)?;
         let key = format!("{id}/{rev}");
         let mut st = self.state.lock().ok()?;
-        st.tick += 1;
-        let t = st.tick;
-        if let Some(e) = st.lru.iter_mut().find(|e| e.0 == key) {
-            e.2 = t;
-            return Some(e.1.clone());
+        if let Some(s) = st.lru.get(&key) {
+            return Some(s);
         }
-        if file_stamp(&path) != Some(stamp) {
+        if crate::util::stamp(&path) != Some(stamp) {
             return None;
         }
         let p = match parse_book(&path, id, rev) {
@@ -574,22 +569,13 @@ impl Library {
             images: p.images,
             bytes,
         });
-        if bytes <= BOOKS_BYTES {
-            let mut total: usize = st.lru.iter().map(|e| e.1.bytes).sum();
-            while total + bytes > BOOKS_BYTES && !st.lru.is_empty() {
-                let i = (0..st.lru.len()).min_by_key(|&i| st.lru[i].2).unwrap_or(0);
-                total -= st.lru.remove(i).1.bytes;
-            }
-            st.lru.push((key, s.clone(), t));
-        }
+        st.lru.insert(key, s.clone());
         Some(s)
     }
 
     /// Retained parsed bytes (tests, logs).
     pub fn retained(&self) -> usize {
-        self.state
-            .lock()
-            .map_or(0, |s| s.lru.iter().map(|e| e.1.bytes).sum())
+        self.state.lock().map_or(0, |s| s.lru.bytes())
     }
 
     /// Encodes archive member `member` of the EPUB at `path` (the PGM the manifest dims advertise).

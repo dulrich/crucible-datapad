@@ -5,19 +5,11 @@ use super::select::day_string;
 use super::{resolve_under, stamp, Bundle, Candidate, Item, Stamp, MAX_NOTE_BYTES};
 use crate::markdown;
 use crate::timeutil::rfc3339_utc;
+use crate::util::fnv1a;
 use feeds::models::{ReadingEntry, ReadingIndex, ReadingItem};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-fn fnv1a(seed: u64, data: &[u8]) -> u64 {
-    let mut h = seed;
-    for b in data {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
 
 /// Stable, URL-safe opaque id: 128-bit FNV-1a (two seeds) of the vault-relative path, hex.
 pub fn item_id(path: &str) -> String {

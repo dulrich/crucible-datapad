@@ -11,6 +11,7 @@ pub mod http;
 pub mod manifest;
 pub mod markdown;
 pub mod timeutil;
+mod util;
 mod wire;
 
 use bundle::{Candidate, Source};

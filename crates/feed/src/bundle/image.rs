@@ -646,9 +646,7 @@ mod tests {
     }
 
     fn fnv1a(b: &[u8]) -> u64 {
-        b.iter().fold(0xcbf29ce484222325u64, |h, &x| {
-            (h ^ u64::from(x)).wrapping_mul(0x100000001b3)
-        })
+        crate::util::fnv1a(crate::util::FNV_OFFSET, b)
     }
 
     /// Deterministic 1200x900 RGBA source with a partially transparent region (resize + alpha).
