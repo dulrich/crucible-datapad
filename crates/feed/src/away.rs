@@ -74,34 +74,7 @@ pub fn gallery_files(dir: &Path) -> Vec<PathBuf> {
 
 /// P5 header `(w, h, pixel offset)`, whitespace- and comment-tolerant; maxval must be 255.
 pub fn pgm_header(b: &[u8]) -> Option<(u32, u32, usize)> {
-    let mut i = 2;
-    if !b.starts_with(b"P5") {
-        return None;
-    }
-    let mut nums = [0u32; 3];
-    for n in &mut nums {
-        loop {
-            match b.get(i)? {
-                c if c.is_ascii_whitespace() => i += 1,
-                b'#' => {
-                    while *b.get(i)? != b'\n' {
-                        i += 1;
-                    }
-                }
-                _ => break,
-            }
-        }
-        let start = i;
-        while b.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        *n = std::str::from_utf8(&b[start..i]).ok()?.parse().ok()?;
-    }
-    // exactly one whitespace byte separates maxval from the raster
-    if nums[2] != 255 || !b.get(i)?.is_ascii_whitespace() {
-        return None;
-    }
-    Some((nums[0], nums[1], i + 1))
+    feeds::pgm::header(b, feeds::pgm::Syntax::Lenient)
 }
 
 /// The PGM for orientation `o` from a source file's bytes. A P5 PGM is passed through
@@ -559,6 +532,21 @@ mod tests {
     use super::*;
     use feeds::models::QuoteAnchor;
     use std::fs;
+
+    /// The exporter keeps its wide acceptance set on the shared tokenizer: comments and any ASCII
+    /// whitespace are accepted, and the raster length is not its check.
+    #[test]
+    fn pgm_header_shared_tokenizer_verdicts() {
+        let cases: [(&[u8], _); 4] = [
+            (b"P5\n# c\n2 1\n255\n\x01\x02", Some((2, 1, 15))),
+            (b"P5 2 2 255\n\x00", Some((2, 2, 11))),
+            (b"P5\x0c2 1 255\n", Some((2, 1, 11))),
+            (b"P5 2 1 255#\n", None),
+        ];
+        for (b, want) in cases {
+            assert_eq!(pgm_header(b), want, "{b:?}");
+        }
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("dpfeed-away-{}-{name}", std::process::id()));

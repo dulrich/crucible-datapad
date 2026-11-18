@@ -23,7 +23,7 @@ const TITLE_LINE: i32 = 42;
 /// turns busy.
 const TITLE_W: i32 = MEASURE - 32;
 /// Text measure: the portrait content width, kept in landscape so lines stay readable.
-const MEASURE: i32 = 1072 - 2 * M;
+const MEASURE: i32 = crate::WIDTH as i32 - 2 * M;
 
 /// Per-orientation page geometry.
 #[derive(Clone, Copy)]
@@ -595,33 +595,10 @@ pub struct Gray<'a> {
 /// Decode a binary PGM (`P5`, maxval 255, one whitespace byte before the pixels): `(w, h, pixels)`.
 /// Anything else (other magic, 16-bit maxval, zero size, a short body) is `None`.
 pub fn parse_pgm(b: &[u8]) -> Option<(u32, u32, &[u8])> {
-    fn ws(c: u8) -> bool {
-        matches!(c, b' ' | b'\t' | b'\n' | b'\r')
-    }
-    fn num(b: &[u8], i: &mut usize) -> Option<u32> {
-        while *i < b.len() && ws(b[*i]) {
-            *i += 1;
-        }
-        let st = *i;
-        while *i < b.len() && b[*i].is_ascii_digit() {
-            *i += 1;
-        }
-        if *i == st || *i - st > 9 {
-            return None;
-        }
-        std::str::from_utf8(&b[st..*i]).ok()?.parse().ok()
-    }
-    if b.get(..2)? != b"P5" {
+    let (w, h, i) = feeds::pgm::header(b, feeds::pgm::Syntax::Strict)?;
+    if w == 0 || h == 0 {
         return None;
     }
-    let mut i = 2;
-    let w = num(b, &mut i)?;
-    let h = num(b, &mut i)?;
-    let max = num(b, &mut i)?;
-    if max != 255 || w == 0 || h == 0 || !ws(*b.get(i)?) {
-        return None;
-    }
-    i += 1;
     let n = (w as usize).checked_mul(h as usize)?;
     let body = b.get(i..)?;
     (body.len() >= n).then(|| (w, h, &body[..n]))

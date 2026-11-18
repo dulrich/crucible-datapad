@@ -4,6 +4,7 @@
 use super::{Candidate, MAX_ITEMS};
 use crate::cv::{Cell, ViewResult};
 use crate::timeutil::parse_day;
+use feeds::models::Queue;
 use std::path::Path;
 
 fn cell_text(c: &Cell) -> Option<String> {
@@ -67,16 +68,7 @@ pub struct Source {
     pub view_id: String,
     pub per_day: bool,
     pub created_desc: bool,
-    pub queue: Option<String>,
-}
-
-/// The reading queues, highest priority first (the tag a path keeps when sources overlap).
-pub const QUEUES: [&str; 3] = ["today", "works", "backlog"];
-
-/// Priority rank of a queue tag: lower wins; untagged is last.
-fn queue_rank(q: Option<&str>) -> usize {
-    q.and_then(|q| QUEUES.iter().position(|n| *n == q))
-        .unwrap_or(QUEUES.len())
+    pub queue: Option<Queue>,
 }
 
 pub fn parse_source(spec: &str) -> Result<Source, String> {
@@ -97,12 +89,12 @@ pub fn parse_source(spec: &str) -> Result<Source, String> {
         match m.trim() {
             q if q.starts_with("queue=") => {
                 let name = &q["queue=".len()..];
-                if !QUEUES.contains(&name) {
+                let Some(queue) = Queue::parse(name) else {
                     return Err(format!(
                         "source {spec:?}: unknown queue {name:?} (expected today, works or backlog)"
                     ));
-                }
-                s.queue = Some(name.to_string());
+                };
+                s.queue = Some(queue);
             }
             "day" => s.per_day = true,
             "created-desc" => s.created_desc = true,
@@ -212,7 +204,6 @@ pub fn candidates(view: &ViewResult) -> Vec<Candidate> {
             created_day: cell(created_i)
                 .and_then(cell_text)
                 .and_then(|s| parse_day(&s)),
-            queue: None,
             queues: vec![],
         });
     }
@@ -226,18 +217,12 @@ pub fn sort_created_desc(c: &mut [Candidate]) {
 
 /// Concatenates source lists in order, deduplicated by path (first wins, so the order is the
 /// source order), capped at [`MAX_ITEMS`]. The kept entry's `queues` is the union of every queue
-/// any source listed the path under, ordered today, works, backlog; `queue` is the first of them
-/// (the highest priority), `None` when no source tagged it.
+/// any source listed the path under, ordered today, works, backlog (its first member, the highest
+/// priority, is the wire `queue`); empty when no source tagged it.
 pub fn merge(lists: Vec<Vec<Candidate>>) -> Vec<Candidate> {
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut out: Vec<Candidate> = Vec::new();
-    for mut c in lists.into_iter().flatten() {
-        // fold the single tag into the membership list
-        if let Some(q) = c.queue.clone() {
-            if !c.queues.contains(&q) {
-                c.queues.push(q);
-            }
-        }
+    for c in lists.into_iter().flatten() {
         match seen.get(&c.path) {
             None => {
                 seen.insert(c.path.clone(), out.len());
@@ -253,8 +238,7 @@ pub fn merge(lists: Vec<Vec<Candidate>>) -> Vec<Candidate> {
         }
     }
     for c in &mut out {
-        c.queues.sort_by_key(|q| queue_rank(Some(q)));
-        c.queue = c.queues.first().cloned();
+        c.queues.sort();
     }
     out.truncate(MAX_ITEMS);
     out
@@ -393,7 +377,6 @@ mod tests {
             publication: None,
             minutes: None,
             created_day: None,
-            queue: None,
             queues: vec![],
         };
         let m = merge(vec![
@@ -413,8 +396,7 @@ mod tests {
             publication: None,
             minutes: None,
             created_day: None,
-            queue: q.map(String::from),
-            queues: vec![],
+            queues: q.and_then(Queue::parse).into_iter().collect(),
         };
         let m = merge(vec![
             vec![
@@ -428,7 +410,7 @@ mod tests {
         ]);
         let got: Vec<_> = m
             .iter()
-            .map(|c| (c.path.as_str(), c.queue.as_deref()))
+            .map(|c| (c.path.as_str(), c.queues.first().map(|q| q.name())))
             .collect();
         assert_eq!(
             got,
@@ -460,16 +442,16 @@ mod tests {
         );
         assert!(parse_source("nohash").is_err());
         assert!(parse_source("a#b|frob").is_err());
-        for q in QUEUES {
-            let s = parse_source(&format!("a#b|day|queue={q}")).unwrap();
-            assert_eq!(s.queue.as_deref(), Some(q));
+        for q in Queue::ALL {
+            let s = parse_source(&format!("a#b|day|queue={}", q.name())).unwrap();
+            assert_eq!(s.queue, Some(q));
         }
         assert!(parse_source("a#b|queue=later").is_err());
         assert!(parse_source("a#b|queue=").is_err());
         assert!(parse_source("a#b|queue=Today").is_err());
         assert!(parse_source("").is_err());
         let d = default_sources();
-        let qs: Vec<_> = d.iter().map(|s| s.queue.as_deref()).collect();
+        let qs: Vec<_> = d.iter().map(|s| s.queue.map(Queue::name)).collect();
         assert_eq!(qs, [Some("backlog"), Some("today"), Some("works")]);
         let ids: Vec<_> = d.iter().map(|s| s.view_id.as_str()).collect();
         assert_eq!(
@@ -496,8 +478,7 @@ mod tests {
             publication: None,
             minutes: None,
             created_day: None,
-            queue: q.map(String::from),
-            queues: vec![],
+            queues: q.and_then(Queue::parse).into_iter().collect(),
         };
         let m = merge(vec![
             vec![
@@ -514,9 +495,12 @@ mod tests {
         ]);
         let got: Vec<_> = m
             .iter()
-            .map(|c| (c.path.as_str(), c.queue.as_deref(), c.queues.clone()))
+            .map(|c| {
+                let names: Vec<_> = c.queues.iter().map(|q| q.name()).collect();
+                (c.path.as_str(), c.queues.first().map(|q| q.name()), names)
+            })
             .collect();
-        let v = |q: &[&str]| q.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let v = |q: &[&'static str]| q.to_vec();
         assert_eq!(
             got,
             [

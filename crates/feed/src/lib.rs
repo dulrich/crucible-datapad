@@ -13,6 +13,7 @@ pub mod markdown;
 pub mod timeutil;
 
 use bundle::{Candidate, Source};
+use feeds::models::Queue;
 use std::path::{Path, PathBuf};
 
 /// Aggregate counts for one source run (never titles or paths).
@@ -63,8 +64,7 @@ pub fn run_source(
         bundle::sort_created_desc(&mut cands);
     }
     for c in &mut cands {
-        c.queue.clone_from(&source.queue);
-        c.queues = source.queue.iter().cloned().collect();
+        c.queues = source.queue.into_iter().collect();
     }
     stat.candidates = cands.len();
     Ok((cands, stat))
@@ -173,7 +173,7 @@ pub fn probe_views(socket: &Path, sources: &[Source], now: u64) -> Result<String
             "{} (per-day={}, queue={}, listed={listed})",
             s.view_id,
             s.per_day,
-            s.queue.as_deref().unwrap_or("none")
+            s.queue.map_or("none", Queue::name)
         );
         match run_source(&mut client, s, today) {
             Ok((c, st)) => {
@@ -212,28 +212,20 @@ pub fn probe_views(socket: &Path, sources: &[Source], now: u64) -> Result<String
     });
     let mut counts = [0usize; 4];
     for c in &merged {
-        counts[bundle::QUEUES
-            .iter()
-            .position(|n| Some(*n) == c.queue.as_deref())
-            .unwrap_or(bundle::QUEUES.len())] += 1;
+        counts[c.queues.first().map_or(Queue::ALL.len(), |&q| q as usize)] += 1;
     }
     let _ = writeln!(
         out,
         "queues: today={} works={} backlog={} untagged={}",
         counts[0], counts[1], counts[2], counts[3]
     );
-    let member = |n: &str| {
-        merged
-            .iter()
-            .filter(|c| c.queues.iter().any(|q| q == n))
-            .count()
-    };
+    let member = |q: Queue| merged.iter().filter(|c| c.queues.contains(&q)).count();
     let _ = writeln!(
         out,
         "queue membership (an item in two queues counts in both): today={} works={} backlog={}",
-        member("today"),
-        member("works"),
-        member("backlog")
+        member(Queue::Today),
+        member(Queue::Works),
+        member(Queue::Backlog)
     );
     let _ = writeln!(
         out,

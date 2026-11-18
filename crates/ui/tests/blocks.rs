@@ -33,6 +33,24 @@ fn parse_pgm_rejects_bad_input() {
     assert_eq!(parse_pgm(b"P5\n3 2\n255"), None, "no separator and no body");
 }
 
+/// The device reader keeps its narrow acceptance set on the shared tokenizer: no comments, and a
+/// short raster is rejected.
+#[test]
+fn parse_pgm_shared_tokenizer_verdicts() {
+    let mut short = b"P5 2 2 255\n".to_vec();
+    short.push(0);
+    let cases: [(&[u8], _); 4] = [
+        (b"P5\n# c\n2 1\n255\n\x01\x02", None),
+        (&short, None),
+        (b"P5\x0c2 1 255\n\x01\x02", None),
+        (b"P5\n2 1\n255\n\x01\x02", Some((2, 1, 2))),
+    ];
+    for (b, want) in cases {
+        let got = parse_pgm(b).map(|(w, h, px)| (w, h, px.len()));
+        assert_eq!(got, want, "{b:?}");
+    }
+}
+
 /// Rows of the page body whose 600 centred pixels are all `v`.
 fn solid_rows(f: &ui::Frame, v: u8, w: u32) -> usize {
     let s = &f.surface;

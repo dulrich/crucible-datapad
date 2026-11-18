@@ -412,13 +412,60 @@ pub struct ReadingEntry {
     /// Index (created) date `YYYY-MM-DD`; absent from old exporters or when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
-    /// Reading queue (`today`, `works`, `backlog`); absent from old exporters or when untagged.
+    /// Reading queue; absent from old exporters or when untagged. The exporter writes the first
+    /// of `queues` here for older devices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue: Option<String>,
+    pub queue: Option<Queue>,
     /// Every queue the item is listed under, ordered today, works, backlog; `queue` is the first.
     /// Absent from old exporters, which means membership is just `queue`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub queues: Vec<String>,
+    pub queues: Vec<Queue>,
+}
+
+impl ReadingEntry {
+    /// The queues this entry is a member of: `queues` when non-empty, else its single `queue`,
+    /// else Backlog.
+    pub fn membership(&self) -> &[Queue] {
+        if !self.queues.is_empty() {
+            &self.queues
+        } else {
+            std::slice::from_ref(self.queue.as_ref().unwrap_or(&Queue::Backlog))
+        }
+    }
+}
+
+/// A reading queue, in priority order (the derived `Ord` is the wire `queues` order). Serialized
+/// lowercase; an unknown name deserializes to Backlog, never an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Queue {
+    Today,
+    Works,
+    Backlog,
+}
+
+impl Queue {
+    pub const ALL: [Queue; 3] = [Queue::Today, Queue::Works, Queue::Backlog];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Queue::Today => "today",
+            Queue::Works => "works",
+            Queue::Backlog => "backlog",
+        }
+    }
+
+    /// Exact name match; `None` for anything else (the exporter's `--source` check).
+    pub fn parse(s: &str) -> Option<Queue> {
+        Queue::ALL.into_iter().find(|q| q.name() == s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Queue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Queue, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(Queue::parse(&s).unwrap_or(Queue::Backlog))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -634,37 +681,7 @@ pub struct BookSection {
 // One wire contract: the exporter serializes [`AwayIndex`], the device deserializes it and
 // fetches `/away/<away_image_src(id, orientation)>` for each orientation whose rev is set.
 
-/// Panel orientation of an away image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Orientation {
-    /// 1072x1448.
-    Portrait,
-    /// 1448x1072.
-    Landscape,
-}
-
-impl Orientation {
-    pub const ALL: [Orientation; 2] = [Orientation::Portrait, Orientation::Landscape];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Orientation::Portrait => "portrait",
-            Orientation::Landscape => "landscape",
-        }
-    }
-
-    /// The panel box `(w, h)` an image of this orientation fills exactly.
-    pub fn size(self) -> (u32, u32) {
-        match self {
-            Orientation::Portrait => (1072, 1448),
-            Orientation::Landscape => (1448, 1072),
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Orientation> {
-        Orientation::ALL.into_iter().find(|o| o.name() == s)
-    }
-}
+pub use screen::Orientation;
 
 /// The away image route id `<id>/<portrait|landscape>.pgm`.
 pub fn away_image_src(id: &str, o: Orientation) -> String {
@@ -1029,10 +1046,28 @@ mod tests {
             r#"{"items":[{"id":"a","title":"T","publication":null,"minutes":null,"fetchedAt":"x","queue":"today"}]}"#,
         )
         .unwrap();
-        assert_eq!(j.items[0].queue.as_deref(), Some("today"));
+        assert_eq!(j.items[0].queue, Some(Queue::Today));
         assert!(serde_json::to_string(&j)
             .unwrap()
             .contains(r#""queue":"today""#));
+    }
+
+    #[test]
+    fn queue_membership_fallback() {
+        let e = |extra: &str| -> ReadingEntry {
+            serde_json::from_str(&format!(
+                r#"{{"id":"a","title":"T","publication":null,"minutes":null,"fetchedAt":"x"{extra}}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(e("").membership(), [Queue::Backlog]);
+        assert_eq!(e(r#","queue":"weird""#).membership(), [Queue::Backlog]);
+        assert_eq!(e(r#","queue":"works""#).membership(), [Queue::Works]);
+        // `queues` beats `queue`; an unknown member is Backlog
+        assert_eq!(
+            e(r#","queue":"today","queues":["works","weird"]"#).membership(),
+            [Queue::Works, Queue::Backlog]
+        );
     }
 
     #[test]

@@ -124,6 +124,7 @@ dependencies = [
 name = "feeds"
 version = "0.8.0"
 dependencies = [
+ "screen",
  "serde",
  "serde_json",
 ]

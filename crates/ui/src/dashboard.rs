@@ -13,6 +13,7 @@ use feeds::models::{
     clock_minutes, Astro, Astronomy, Daily, Forecast, MoonEvent, RateLimits, ReadingEntry,
     ReadingIndex,
 };
+use feeds::time::{days_from_civil, weekday as weekday_of};
 use screen::{Rect, Surface};
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -132,32 +133,20 @@ fn hm(m: i32) -> String {
     format!("{:02}:{:02}", m / 60, m % 60)
 }
 
-/// Three-letter weekday of a `YYYY-MM-DD...` date (Sakamoto), `None` when it does not parse.
+/// Three-letter weekday of a `YYYY-MM-DD...` date, `None` when it does not parse.
 fn weekday(date: &str) -> Option<&'static str> {
     let b = date.as_bytes();
     if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
         return None;
     }
-    let y: i32 = date.get(0..4)?.parse().ok()?;
-    let m: i32 = date.get(5..7)?.parse().ok()?;
-    let d: i32 = date.get(8..10)?.parse().ok()?;
+    let y: i64 = date.get(0..4)?.parse().ok()?;
+    let m: i64 = date.get(5..7)?.parse().ok()?;
+    let d: i64 = date.get(8..10)?.parse().ok()?;
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-    let yy = if m < 3 { y - 1 } else { y };
-    let w = (yy + yy / 4 - yy / 100 + yy / 400 + T[(m - 1) as usize] + d).rem_euclid(7);
-    Some(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][w as usize])
-}
-
-/// Days since 1970-01-01 of a proleptic Gregorian date (Hinnant's `days_from_civil`).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    let w = weekday_of(days_from_civil(y, m, d));
+    Some(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][w])
 }
 
 /// `YYYY-MM-DDTHH:MM[:SS[.frac]]` plus an optional `Z` / `±HH:MM` suffix: the seconds since the
@@ -297,22 +286,9 @@ fn event_line(e: &MoonEvent) -> (String, String) {
 
 // ---------- queues ----------
 
-/// Whether an entry is a member of queue `q`: its `queues` set when non-empty, else its single
-/// `queue`, else Backlog (an unknown value also counts as Backlog).
+/// Whether an entry is a member of queue `q` ([`ReadingEntry::membership`]).
 fn in_queue(e: &ReadingEntry, q: QueueId) -> bool {
-    fn id(s: &str) -> QueueId {
-        match s {
-            "today" => QueueId::Today,
-            "works" => QueueId::Works,
-            // any unknown value
-            _ => QueueId::Backlog,
-        }
-    }
-    if !e.queues.is_empty() {
-        e.queues.iter().any(|s| id(s) == q)
-    } else {
-        e.queue.as_deref().map_or(QueueId::Backlog, id) == q
-    }
+    e.membership().iter().any(|&m| QueueId::from(m) == q)
 }
 
 /// The index entries of one reading queue, in index order. Membership is the entry's `queues` set
@@ -1359,7 +1335,7 @@ fn queues(c: &mut Cx, input: &DashboardInput, r: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use feeds::models::{RateSource, RateWindow};
+    use feeds::models::{Queue, RateSource, RateWindow};
 
     fn win(k: &str, p: f64, r: Option<&str>) -> RateWindow {
         RateWindow {
@@ -1368,6 +1344,11 @@ mod tests {
             used_percent: Some(p),
             resets_at: r.map(str::to_string),
         }
+    }
+
+    /// A wire queue name as the device deserializes it (unknown -> Backlog).
+    fn wire_queue(s: &str) -> Queue {
+        Queue::parse(s).unwrap_or(Queue::Backlog)
     }
 
     fn entry(id: &str, queue: Option<&str>) -> ReadingEntry {
@@ -1379,7 +1360,7 @@ mod tests {
             fetched_at: "x".into(),
             rev: None,
             date: None,
-            queue: queue.map(str::to_string),
+            queue: queue.map(wire_queue),
             queues: vec![],
         }
     }
@@ -1451,7 +1432,7 @@ mod tests {
     fn queue_membership_is_the_set_when_present() {
         let both = |id: &str, q: &[&str]| {
             let mut e = entry(id, q.first().copied());
-            e.queues = q.iter().map(|s| s.to_string()).collect();
+            e.queues = q.iter().map(|s| wire_queue(s)).collect();
             e
         };
         let idx = ReadingIndex {
@@ -1462,7 +1443,7 @@ mod tests {
                 // `queues` wins over a stale `queue`; an unknown member counts as Backlog.
                 {
                     let mut e = both("d", &["weird"]);
-                    e.queue = Some("today".into());
+                    e.queue = Some(Queue::Today);
                     e
                 },
                 both("e", &["today"]),

@@ -150,10 +150,10 @@ pub fn entries(n: usize) -> ReadingIndex {
                     Some(format!("2026-11-{:02}", 1 + i % 12))
                 },
                 queue: match i % 5 {
-                    0 | 1 => Some("today".into()),
-                    2 => Some("works".into()),
+                    0 | 1 => Some(Queue::Today),
+                    2 => Some(Queue::Works),
                     3 => None,
-                    _ => Some("backlog".into()),
+                    _ => Some(Queue::Backlog),
                 },
                 queues: vec![],
             })
@@ -483,7 +483,7 @@ pub fn tab_input(tab: QueueId) -> DashboardInput {
 pub fn empty_queue_input() -> DashboardInput {
     let mut i = tab_input(QueueId::Works);
     let mut idx = entries(8);
-    idx.items.retain(|e| e.queue.as_deref() != Some("works"));
+    idx.items.retain(|e| e.queue != Some(Queue::Works));
     i.reading = Feed::Fresh(cached(idx, 30));
     i
 }

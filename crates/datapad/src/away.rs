@@ -10,8 +10,8 @@ use std::time::Duration;
 use feeds::cache::Cache;
 use feeds::http::get_with;
 use feeds::models::{
-    away_image_src, valid_item_id, AwayIndex, GalleryEntry, Orientation as Wire, QuoteAnchor,
-    Quotiness, Region,
+    away_image_src, valid_item_id, AwayIndex, GalleryEntry, Orientation, QuoteAnchor, Quotiness,
+    Region,
 };
 use ui::{AwayContent, QuoteBox};
 
@@ -28,19 +28,11 @@ pub const K_AWAY_REVS: &str = "away-revs";
 /// Image cache subdirectory of the feed cache: `away/<id>-<orientation>.pgm`.
 const AWAY_DIR: &str = "away";
 
-/// The wire orientation of the panel orientation (the models type is the exporter's contract).
-pub fn wire(o: screen::Orientation) -> Wire {
-    match o {
-        screen::Orientation::Portrait => Wire::Portrait,
-        screen::Orientation::Landscape => Wire::Landscape,
-    }
-}
-
-fn file_name(id: &str, o: Wire) -> String {
+fn file_name(id: &str, o: Orientation) -> String {
     format!("{id}-{}.pgm", o.name())
 }
 
-fn rev_key(id: &str, o: Wire) -> String {
+fn rev_key(id: &str, o: Orientation) -> String {
     format!("{id}-{}", o.name())
 }
 
@@ -108,7 +100,7 @@ fn stored_revs(cache: &Cache) -> HashMap<String, String> {
 }
 
 /// Fetch one image to `path` (tmp + rename), only if it is a P5 of exactly the panel size.
-fn fetch_image(url: &str, bearer: Option<&str>, path: &Path, o: Wire) -> bool {
+fn fetch_image(url: &str, bearer: Option<&str>, path: &Path, o: Orientation) -> bool {
     let r = get_with(url, FETCH_TIMEOUT, bearer)
         .map_err(|e| e.to_string())
         .and_then(|resp| {
@@ -138,7 +130,7 @@ pub fn fetch_images(
     base: &str,
     bearer: Option<&str>,
     index: &AwayIndex,
-    o: Wire,
+    o: Orientation,
     stop: &AtomicBool,
 ) {
     let dir = cache.dir().join(AWAY_DIR);
@@ -169,7 +161,7 @@ pub fn fetch_images(
         .gallery
         .iter()
         .flat_map(|g| {
-            Wire::ALL
+            Orientation::ALL
                 .into_iter()
                 .filter(|&w| g.rev(w).is_some())
                 .map(|w| rev_key(&g.id, w))
@@ -214,7 +206,7 @@ pub fn evict_away(cache_dir: &Path, index: &AwayIndex) {
         .iter()
         .filter(|g| valid_item_id(&g.id))
         .flat_map(|g| {
-            Wire::ALL
+            Orientation::ALL
                 .into_iter()
                 .filter(|&w| g.rev(w).is_some())
                 .map(|w| file_name(&g.id, w))
@@ -260,7 +252,7 @@ enum Quoting {
 /// The effective quote state of `g` for `o`: its regions when the index carries them (an empty list
 /// is no-quote; invalid regions are ignored, and a list with none valid left is no-quote), else the
 /// legacy `quote` anchor translated as the exporter migrates v1 (audit M3).
-fn quoting(g: &GalleryEntry, o: Wire) -> Quoting {
+fn quoting(g: &GalleryEntry, o: Orientation) -> Quoting {
     match g.regions(o) {
         Some(rs) => {
             let v: Vec<Region> = rs.iter().filter(|r| r.valid()).copied().collect();
@@ -326,7 +318,7 @@ struct Cand<'a> {
 pub fn load_content(
     mode: AwayMode,
     cache: &Cache,
-    o: screen::Orientation,
+    o: Orientation,
     next: u32,
     fonts: &ui::Fonts,
 ) -> AwayContent {
@@ -334,7 +326,6 @@ pub fn load_content(
         return AwayContent::default();
     }
     let eff = mode.resolve(next);
-    let wo = wire(o);
     let Some(index) = cache
         .read::<AwayIndex>(K_AWAY)
         .ok()
@@ -349,12 +340,12 @@ pub fn load_content(
     let cands: Vec<Cand> = index
         .gallery
         .iter()
-        .filter(|g| valid_item_id(&g.id) && g.rev(wo).is_some())
+        .filter(|g| valid_item_id(&g.id) && g.rev(o).is_some())
         .map(|g| Cand {
             g,
-            path: dir.join(file_name(&g.id, wo)),
-            quoting: quoting(g, wo),
-            rev_ok: revs.get(&rev_key(&g.id, wo)).map(String::as_str) == g.rev(wo),
+            path: dir.join(file_name(&g.id, o)),
+            quoting: quoting(g, o),
+            rev_ok: revs.get(&rev_key(&g.id, o)).map(String::as_str) == g.rev(o),
         })
         .filter(|c| regular_file(&c.path))
         .collect();
@@ -370,7 +361,7 @@ pub fn load_content(
     };
     let weights: Vec<u32> = pool
         .iter()
-        .map(|c| quotiness_weight(c.g.quotiness(wo), eff == AwayMode::GalleryQuote))
+        .map(|c| quotiness_weight(c.g.quotiness(o), eff == AwayMode::GalleryQuote))
         .collect();
     let order = weighted_order(&weights);
     let slot = next as usize;
@@ -378,9 +369,9 @@ pub fn load_content(
     let image = picked.and_then(|c| {
         let bytes = std::fs::read(&c.path).ok()?;
         match ui::parse_pgm(&bytes) {
-            Some((w, h, _)) if (w, h) == wo.size() => Some(bytes),
+            Some((w, h, _)) if (w, h) == o.size() => Some(bytes),
             _ => {
-                logf!("away: {} is not a {:?} P5", c.path.display(), wo.size());
+                logf!("away: {} is not a {:?} P5", c.path.display(), o.size());
                 None
             }
         }
@@ -407,7 +398,7 @@ pub fn load_content(
     if eff.wants_quote() && too_long > 0 {
         logf!(
             "away: skipped {too_long} of {all_quotes} quotes as too long for {}",
-            wo.name()
+            o.name()
         );
     }
     let mut quote = None;
@@ -459,7 +450,7 @@ pub fn load_content(
     if eff.wants_image() && image.is_none() {
         logf!(
             "away: {eff:?} mode, no cached image for {}; showing {}",
-            wo.name(),
+            o.name(),
             if quote.is_some() {
                 "the quote only"
             } else {
@@ -515,7 +506,7 @@ mod tests {
         }
     }
 
-    fn pgm(o: Wire) -> Vec<u8> {
+    fn pgm(o: Orientation) -> Vec<u8> {
         let (w, h) = o.size();
         let mut b = format!("P5\n{w} {h}\n255\n").into_bytes();
         b.resize(b.len() + (w * h) as usize, 0x80);
@@ -533,10 +524,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut revs = HashMap::new();
         for (i, g) in idx.gallery.iter().enumerate() {
-            let mut b = pgm(Wire::Portrait);
+            let mut b = pgm(Orientation::Portrait);
             *b.last_mut().unwrap() = 10 + i as u8;
             std::fs::write(dir.join(format!("{}-portrait.pgm", g.id)), b).unwrap();
-            let mut bl = pgm(Wire::Landscape);
+            let mut bl = pgm(Orientation::Landscape);
             *bl.last_mut().unwrap() = 10 + i as u8;
             std::fs::write(dir.join(format!("{}-landscape.pgm", g.id)), bl).unwrap();
             revs.insert(format!("{}-landscape", g.id), "bbbb".to_string());
@@ -557,8 +548,8 @@ mod tests {
         c.image.as_ref().map(|b| *b.last().unwrap() - 10)
     }
 
-    const P: screen::Orientation = screen::Orientation::Portrait;
-    const L: screen::Orientation = screen::Orientation::Landscape;
+    const P: Orientation = Orientation::Portrait;
+    const L: Orientation = Orientation::Landscape;
 
     #[test]
     fn weighted_order_is_the_old_rotation_for_equal_weights() {
@@ -574,7 +565,7 @@ mod tests {
         let anchor = |q: Option<QuoteAnchor>| {
             let mut g = entry("a", true, true);
             g.quote = q;
-            quoting(&g, Wire::Portrait)
+            quoting(&g, Orientation::Portrait)
         };
         assert_eq!(anchor(None), Quoting::Unassessed);
         assert_eq!(anchor(Some(QuoteAnchor::Centre)), Quoting::Unassessed);
@@ -591,25 +582,25 @@ mod tests {
         g.quote = Some(QuoteAnchor::Off);
         g.portrait_regions = Some(vec![TOP_BAND]);
         assert_eq!(
-            quoting(&g, Wire::Portrait),
+            quoting(&g, Orientation::Portrait),
             Quoting::Regions(vec![TOP_BAND])
         );
         assert_eq!(
-            quoting(&g, Wire::Landscape),
+            quoting(&g, Orientation::Landscape),
             Quoting::Off,
             "a legacy anchor only speaks for an orientation without regions"
         );
         g.portrait_regions = Some(vec![]);
-        assert_eq!(quoting(&g, Wire::Portrait), Quoting::Off);
+        assert_eq!(quoting(&g, Orientation::Portrait), Quoting::Off);
         let bad = Region { x1: 0, ..TOP_BAND };
         g.portrait_regions = Some(vec![bad, BOTTOM_BAND]);
         assert_eq!(
-            quoting(&g, Wire::Portrait),
+            quoting(&g, Orientation::Portrait),
             Quoting::Regions(vec![BOTTOM_BAND]),
             "invalid regions are ignored"
         );
         g.portrait_regions = Some(vec![bad]);
-        assert_eq!(quoting(&g, Wire::Portrait), Quoting::Off);
+        assert_eq!(quoting(&g, Orientation::Portrait), Quoting::Off);
     }
 
     #[test]
@@ -722,7 +713,7 @@ mod tests {
         };
         let (d, cache) = seed("quotiness-orient", &idx, &[]);
         let f = Fonts::embedded();
-        let count = |m: AwayMode, o: screen::Orientation| {
+        let count = |m: AwayMode, o: Orientation| {
             let mut c = [0usize; 2];
             for n in 0..400 {
                 c[which(&load_content(m, &cache, o, n, &f)).unwrap() as usize] += 1;
@@ -821,7 +812,7 @@ mod tests {
         cache
             .write(K_AWAY, &serde_json::to_string(&idx).unwrap())
             .unwrap();
-        let p = screen::Orientation::Portrait;
+        let p = Orientation::Portrait;
         // Nothing cached: gallery falls back to none, gallery+quote to the quote.
         assert_eq!(
             load_content(AwayMode::Gallery, &cache, p, 0, &Fonts::embedded()),
@@ -833,11 +824,11 @@ mod tests {
         // Cached: b and c have portrait files, a does not -> [b, c]; next=1 -> c.
         let dir = d.join("away");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("b-portrait.pgm"), pgm(Wire::Portrait)).unwrap();
+        std::fs::write(dir.join("b-portrait.pgm"), pgm(Orientation::Portrait)).unwrap();
         std::fs::write(dir.join("c-portrait.pgm"), b"P5\n1 1\n255\n\x00").unwrap();
-        std::fs::write(dir.join("a-landscape.pgm"), pgm(Wire::Landscape)).unwrap();
+        std::fs::write(dir.join("a-landscape.pgm"), pgm(Orientation::Landscape)).unwrap();
         let c = load_content(AwayMode::Gallery, &cache, p, 0, &Fonts::embedded());
-        assert_eq!(c.image.unwrap(), pgm(Wire::Portrait));
+        assert_eq!(c.image.unwrap(), pgm(Orientation::Portrait));
         let c = load_content(AwayMode::Gallery, &cache, p, 1, &Fonts::embedded());
         assert!(c.image.is_none(), "wrong-size file is refused");
         assert_eq!(
@@ -874,10 +865,7 @@ mod tests {
             .write(K_AWAY, &serde_json::to_string(&idx).unwrap())
             .unwrap();
         let f = Fonts::embedded();
-        for o in [
-            screen::Orientation::Portrait,
-            screen::Orientation::Landscape,
-        ] {
+        for o in [Orientation::Portrait, Orientation::Landscape] {
             let seen: Vec<String> = (0..4)
                 .map(|n| {
                     let c = load_content(AwayMode::Quote, &cache, o, n, &f);
@@ -896,13 +884,7 @@ mod tests {
         cache
             .write(K_AWAY, &serde_json::to_string(&only).unwrap())
             .unwrap();
-        let c = load_content(
-            AwayMode::Quote,
-            &cache,
-            screen::Orientation::Portrait,
-            0,
-            &f,
-        );
+        let c = load_content(AwayMode::Quote, &cache, Orientation::Portrait, 0, &f);
         assert!(c.quote.is_none());
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -7,10 +7,14 @@ use crate::abi::{UpdateMode, Waveform};
 use crate::{Geometry, Rect, Result, Screen, Surface, WaitOutcome, WHITE};
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The one panel orientation, shared by the screen transform, the UI, the device state files and
+/// the exporter's away-image wire names (`portrait` / `landscape`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Orientation {
+    /// 1072x1448.
     #[default]
     Portrait,
+    /// 1448x1072.
     Landscape,
 }
 
@@ -18,6 +22,26 @@ pub enum Orientation {
 /// edge lies along the physical right edge (logical (0,0) is physical top-right). Confirmed on the
 /// device (`references/kindle-pw3-ui-acceptance-2026-11-12.md`).
 impl Orientation {
+    pub const ALL: [Orientation; 2] = [Orientation::Portrait, Orientation::Landscape];
+
+    /// The wire and state-file name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Orientation::Portrait => "portrait",
+            Orientation::Landscape => "landscape",
+        }
+    }
+
+    /// The inverse of [`Orientation::name`]; anything else is `None`.
+    pub fn parse(s: &str) -> Option<Orientation> {
+        Orientation::ALL.into_iter().find(|o| o.name() == s)
+    }
+
+    /// The PW3 panel box `(w, h)` an image of this orientation fills exactly.
+    pub fn size(self) -> (u32, u32) {
+        self.logical_size(1072, 1448)
+    }
+
     /// Logical (width, height) for a physical (portrait) size.
     pub fn logical_size(self, phys_w: u32, phys_h: u32) -> (u32, u32) {
         match self {

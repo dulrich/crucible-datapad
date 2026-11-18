@@ -1519,7 +1519,6 @@ mod tests {
             publication: None,
             minutes: None,
             created_day: None,
-            queue: None,
             queues: vec![],
         }];
         let mut cache = NoteCache::default();

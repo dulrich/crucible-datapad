@@ -164,7 +164,7 @@ impl DeviceNet {
             base,
             self.cfg.reading.token.as_deref(),
             &index,
-            away::wire(o),
+            o,
             stop,
         );
         away::evict_away(self.cache.dir(), &index);

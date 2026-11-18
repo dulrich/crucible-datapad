@@ -688,11 +688,7 @@ fn parse_pages(v: &serde_json::Value) -> Vec<PageMemo> {
             Some(PageMemo {
                 id: e.get("id")?.as_str()?.to_string(),
                 page: usize::try_from(e.get("page")?.as_u64()?).ok()?,
-                orientation: match e.get("o")?.as_str()? {
-                    "portrait" => Orientation::Portrait,
-                    "landscape" => Orientation::Landscape,
-                    _ => return None,
-                },
+                orientation: Orientation::parse(e.get("o")?.as_str()?)?,
                 preset: u8::try_from(e.get("preset")?.as_u64()?).ok()?,
             })
         })
@@ -738,11 +734,7 @@ pub fn resolve_usb(cfg: UsbMode, over: Option<&str>) -> (UsbMode, UsbSource, Opt
 impl State {
     pub fn parse(text: &str) -> Option<State> {
         let f: StateFile = serde_json::from_str(text).ok()?;
-        let orientation = match f.orientation.as_str() {
-            "portrait" => Orientation::Portrait,
-            "landscape" => Orientation::Landscape,
-            _ => return None,
-        };
+        let orientation = Orientation::parse(&f.orientation)?;
         (f.light <= 2).then_some(State {
             orientation,
             light: f.light,
@@ -857,10 +849,7 @@ impl State {
     }
 
     pub fn to_json(&self) -> String {
-        let o = match self.orientation {
-            Orientation::Portrait => "portrait",
-            Orientation::Landscape => "landscape",
-        };
+        let o = self.orientation.name();
         let mode = self.away_mode.map_or(String::new(), |m| {
             format!(",\"away_mode\":\"{}\"", m.name())
         });
@@ -891,10 +880,7 @@ impl State {
                     serde_json::json!({
                         "id": m.id,
                         "page": m.page,
-                        "o": match m.orientation {
-                            Orientation::Portrait => "portrait",
-                            Orientation::Landscape => "landscape",
-                        },
+                        "o": m.orientation.name(),
                         "preset": m.preset,
                     })
                 })

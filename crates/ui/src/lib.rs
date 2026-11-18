@@ -86,6 +86,16 @@ impl QueueId {
     }
 }
 
+impl From<feeds::models::Queue> for QueueId {
+    fn from(q: feeds::models::Queue) -> QueueId {
+        match q {
+            feeds::models::Queue::Today => QueueId::Today,
+            feeds::models::Queue::Works => QueueId::Works,
+            feeds::models::Queue::Backlog => QueueId::Backlog,
+        }
+    }
+}
+
 /// One Bookshelf row (a book the stock reader can open); the device fills these in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BookEntry {
