@@ -7,6 +7,7 @@
   "entries": [
     {"path":"device/launchers/datapad.sh","disposition":"sh","modes":["exec"],"exec-suffix":"datapad.sh"},
     {"path":"scripts/deploy.sh","disposition":"sh","modes":["exec"]},
+    {"path":"scripts/ebooks-ingest.sh","disposition":"sh","modes":["exec"]},
     {"path":"scripts/gates.sh","disposition":"sh","modes":["exec"]}
   ]
 }
