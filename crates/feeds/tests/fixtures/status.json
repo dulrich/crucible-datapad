@@ -1,1 +1,0 @@
-{"generatedAt":"t","hosts":[{"hostId":"alpha","ok":true,"services":[{"name":"a","ok":true},{"name":"b"}],"load":0.2},{"hostId":"beta","ok":false}]}

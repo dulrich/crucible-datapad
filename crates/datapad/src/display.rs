@@ -102,7 +102,6 @@ pub fn invert_outline(s: &mut screen::Surface, r: Rect, border: u32) {
     }
 }
 
-/// Logs what the device offers for local time, then applies the configured `TZ` override. Runs before
 /// The highlightable target rect under a logical touch-down. The exit corner and the page-turn
 /// zones are never highlighted (a page-turn zone is a whole side; the turn is its own feedback).
 pub fn target_rect(frame: &Frame, x: i32, y: i32) -> Option<Rect> {

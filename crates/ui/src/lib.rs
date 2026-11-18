@@ -22,8 +22,8 @@ pub use dashboard::{
     busy_rects, dashboard, queue_count, queue_entries, DashboardInput, DeviceStatus, UsbControl,
 };
 pub use feeds::models::{
-    Astro, AstroDay, Astronomy, Daily, FleetSummary, Forecast, Host, MoonEvent, NameList,
-    RateLimits, ReadingEntry, ReadingIndex, ReadingItem, Status,
+    Astro, AstroDay, Astronomy, Daily, FleetSummary, Forecast, MoonEvent, NameList, RateLimits,
+    ReadingEntry, ReadingIndex, ReadingItem,
 };
 pub use gauge::BurnStyle;
 pub use reader::{

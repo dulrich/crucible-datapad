@@ -18,7 +18,7 @@ pub const BACKOFF: Duration = Duration::from_secs(45);
 pub const MAX_FAILURES: u32 = 3;
 /// Margin after the Wi-Fi driver is first seen unloaded before `mem` may be written. Measured teardown
 /// after `wirelessEnable 0` runs 1.8-2.1 s until `ath6kl_sdio` leaves `/proc/modules`
-/// (`references/device-logs/2026-11-16/teardown-1794903673.log`); the unload is the last step, so this
+/// (`references/records/device-logs/2026-11-16/teardown-1794903673.log`); the unload is the last step, so this
 /// margin only covers the gap between the unload and the observation.
 pub const DRIVER_MARGIN: Duration = Duration::from_secs(1);
 pub const CMD: &str = "com.lab126.cmd";

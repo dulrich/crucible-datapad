@@ -65,7 +65,7 @@ pub struct DashboardInput {
     pub astro: Feed<Astro>,
     pub rate_limits: Feed<RateLimits>,
     pub daily: Feed<Daily>,
-    /// The reading index; the queue tabs and rows are derived from it by `ReadingEntry.queue`.
+    /// The reading index; the queue tabs and rows are derived from it by the entry's `queues` membership (else `queue`, else Backlog).
     pub reading: Feed<ReadingIndex>,
     /// Device-local books, in display order (the Bookshelf tab).
     pub bookshelf: Vec<BookEntry>,

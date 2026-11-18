@@ -1,6 +1,7 @@
 //! Single-threaded HTTP/1.1 server over std `TcpListener`: bearer auth, an in-memory bundle
-//! swapped in by a background [`Builder`] (requests never wait on a rebuild), strict
-//! per-connection timeouts. GET serves the bundle; the one POST route, `/reading/<id>/read`,
+//! swapped in by a background [`Builder`] (a rebuild never blocks requests, but a cold book parse
+//! runs inside the request that asks for it: ~16 ms mean, measured with `datapad-feed probe-books`,
+//! 108 books in 1.77 s), strict per-connection timeouts. GET serves the bundle; the one POST route, `/reading/<id>/read`,
 //! writes the note's `read` frontmatter through the cv daemon (see [`Server::handle_post`]).
 
 use crate::auth::{bearer, ct_eq};

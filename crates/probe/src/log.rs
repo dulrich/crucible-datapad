@@ -43,17 +43,6 @@ impl Log {
         Ok(log)
     }
 
-    /// Create a log at exactly `path` (the USB probe keeps its live log off `/mnt/us`).
-    pub fn create_at(path: &str) -> std::io::Result<Log> {
-        let file = File::create(path)?;
-        let mut log = Log {
-            file: Some(file),
-            start: Instant::now(),
-        };
-        log.line(&format!("log {path} (wall unix {})", now_secs()));
-        Ok(log)
-    }
-
     /// A log that only echoes to stdout (tests).
     #[cfg(test)]
     pub fn stdout_only() -> Log {

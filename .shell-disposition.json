@@ -1,8 +1,8 @@
 {
   "exclude": [
     {"path":"references/spikes/","reason":"frozen device-only reference spikes (busybox ash, run from /mnt/us/documents); the mode guard matches the tracked repo path and needs realpath, so it would refuse them on the Kindle; never executed by any gate. Disposition if ever revived: sh, exec."},
-    {"path":"device/sh/","reason":"device-only measurement inner scripts (busybox ash, run from /mnt/us/datapad/sh). Busybox realpath is now measured present (references/kindle-pw3-measurements-2026-11-12.md), so the guard would work; they stay excluded as frozen probe tooling. Restore steps use set -u without -e by design. Disposition if re-included: sh, exec, exec-suffix=<basename>, set -eu plus '|| true' on restore steps."},
-    {"path":"device/launchers/datapad-*.sh","reason":"device-only measurement launchers (busybox ash, run from /mnt/us/documents). realpath is measured present, so they could be guarded with exec-suffix=<basename>; kept excluded as frozen probe tooling. The product launcher device/launchers/datapad.sh is gated (entry below)."}
+    {"path":"device/sh/","reason":"device-only measurement inner scripts for the remaining probes (coexist, idle, idle-frozen, takeover; busybox ash, run from /mnt/us/datapad/sh). Busybox realpath is now measured present (references/kindle-pw3-measurements-2026-11-12.md), so the guard would work; they stay excluded as frozen probe tooling. Restore steps use set -u without -e by design. Disposition if re-included: sh, exec, exec-suffix=<basename>, set -eu plus '|| true' on restore steps."},
+    {"path":"device/launchers/datapad-*.sh","reason":"device-only measurement launchers for the remaining probes (busybox ash, run from /mnt/us/documents). realpath is measured present, so they could be guarded with exec-suffix=<basename>; kept excluded as frozen probe tooling. The product launcher device/launchers/datapad.sh is gated (entry below)."}
   ],
   "entries": [
     {"path":"device/launchers/datapad.sh","disposition":"sh","modes":["exec"],"exec-suffix":"datapad.sh"},

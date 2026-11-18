@@ -9,8 +9,8 @@
 //! - Shutdown: [`NetHandle`] is owned by `event_loop::session()`; dropping it (every return path) sets the
 //!   stop flag, wakes the worker and **joins** it, so `with_wifi`'s guard has restored the prior
 //!   `wirelessEnable` before `lifecycle::finish()` runs. Stop is checked between requests and in the
-//!   linger wait: the join waits for at most one in-flight request (`FETCH_TIMEOUT`) or the
-//!   Wi-Fi connect wait, plus the restore. The panic-hook path (`finish()` from the hook) cannot
+//!   linger wait: the join waits for at most one in-flight request (bounded by the per-call
+//!   timeout of that fetch: 15 s in `store.rs`, 30 s in `away.rs`) or the Wi-Fi connect wait, plus the restore. The panic-hook path (`finish()` from the hook) cannot
 //!   join the worker; that risk is unchanged from before (a panic mid-window may leave Wi-Fi on).
 
 use std::collections::{BTreeMap, HashSet, VecDeque};

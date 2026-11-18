@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+- `datapad-probe sleep` and `datapad-probe usb` removed (sources frozen under `references/spikes/2026-11-15-probe/`); captured device logs moved to `references/records/`.
+
 ## 0.8.0 — 2026-11-17
 
 - datapad: converted books open in datapad itself. The Bookshelf joins the exporter's books list to the Kindle's library by file name; a converted book opens in datapad, and anything else (dictionaries, books not yet converted) still hands off to the stock reader. A book's first open downloads its text in one Wi-Fi window and keeps it in `/mnt/us/datapad/books/` (at most 256 MiB, least recently read books removed first); its pictures are fetched a section at a time as you read.

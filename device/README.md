@@ -1,6 +1,6 @@
 # device kit
 
-Measurement kit for the Kindle PW3 (datapad-foundation WP-4 device session), now **frozen**: `scripts/deploy.sh` deploys only the product launcher `datapad.sh`. To re-run a probe, copy its launcher to `/mnt/us/documents/` and any inner script to `/mnt/us/datapad/sh/` by hand, then delete them afterwards. Logs land in `/mnt/us/datapad/logs/`; every probe copies the binary to `/tmp` first and nothing writes outside `/mnt/us` and `/tmp`.
+Measurement kit for the Kindle PW3 (datapad-foundation WP-4 device session), now **frozen** (the USB-cycle, USB and sleep probes live in `references/spikes/2026-11-15-usbcycle/`): `scripts/deploy.sh` deploys only the product launcher `datapad.sh`. To re-run a probe, copy its launcher to `/mnt/us/documents/` and any inner script to `/mnt/us/datapad/sh/` by hand, then delete them afterwards. Logs land in `/mnt/us/datapad/logs/`; every probe copies the binary to `/tmp` first and nothing writes outside `/mnt/us` and `/tmp`.
 
 ## Tap order
 
@@ -31,14 +31,3 @@ The **datapad** Library item (`device/launchers/datapad.sh`) copies `/mnt/us/dat
 - **Watchdog:** `datapad watchdog` runs in its own session; if the heartbeat (`/tmp/datapad.heartbeat`) stops for more than 120 s, or the session dies without its clean marker, it SIGKILLs the session and runs the same restore. Last resort: hold power ~40 s.
 - Wi-Fi is enabled only for a refresh, only after the OTA block re-verifies; on refusal the cards show stale/unavailable and nothing retries in a loop.
 
-## datapad-usbcycle (USB-cycle spike, measurement only)
-
-Copy `device/launchers/datapad-usbcycle.sh` to `<vol>/documents/` and `device/sh/usbcycle-inner.sh` to `<vol>/datapad/sh/` by hand (no `datapad-probe` needed). Start with the cable **out** and tap **datapad-usbcycle**; follow the on-screen prompts (plug in, eject on the PC with `util eject-kindle`, `lsblk` check, second eject). It freezes the UI, logs lipc events, sysfs and mounts to `/tmp/datapad-usbcycle.log` (never touching `/mnt/us` while exported), tries a 30 s RTC suspend, replays plug events / soft-connect to re-export, then restores and launches `datapad.sh`. The log is copied to `/mnt/us/datapad/logs/usbcycle-<epoch>.log`; grep `STEP` and `P[1-8]:`. Watchdog 2400 s; last resort hold power ~40 s. Delete both files afterwards.
-
-## datapad-usbcycle2 (USB-cycle spike run 2, measurement only)
-
-Copy `device/launchers/datapad-usbcycle2.sh` to `<vol>/documents/` and `device/sh/usbcycle2-inner.sh` to `<vol>/datapad/sh/` by hand. Start with the cable **out**, tap **datapad-usbcycle2**, then: plug in (stock export), `util eject-kindle`, leave the cable in while it tries device-side re-exports (STOP/CONT volumd, `hal usbPlugIn`, `hal usbConfigured`; P5), eject again if the drive reappears, then P8: `disableMounting=1` plus the working edge or a replug, then clearing it with the cable in. The stock UI stays live. Export detection uses `driveModeState`/`userstoreIsAvailable`/the lun file, never `/proc/mounts`. `disableMounting` is always reset to 0 on exit. The log is `/mnt/us/datapad/logs/usbcycle2-<epoch>.log` (epoch timestamps, for correlating with the host journal); grep `STEP`, `EDGE`, `P5:`, `P8:`. Watchdog 1800 s. Delete both files afterwards.
-
-## datapad-usbcycle3 (USB-cycle spike run 3, measurement only)
-
-Copy `device/launchers/datapad-usbcycle3.sh` to `<vol>/documents/` and `device/sh/usbcycle3-inner.sh` to `<vol>/datapad/sh/`. Measures which restore order exports the drive when volumd was SIGSTOPped through the plug. Trial A uses today's `restore()` order (CONT awesome, CONT volumd, pillow enable). Trial B runs after an eject: it re-freezes with the cable in, has you replug, then uses the run-1 order (CONT awesome, pillow enable, CONT volumd). Start with the cable out. Grep `TRIAL` and `WAIT` in `/mnt/us/datapad/logs/usbcycle3-<epoch>.log`.

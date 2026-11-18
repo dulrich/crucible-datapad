@@ -871,7 +871,7 @@ mod tests {
             },
         );
         assert!(go, "Home after reading relaunches");
-        // The lone Home poll is not stable: start at the 5 s bound, re-issue 4 s later (< 8 s).
+        // The lone Home poll is not stable: start at the 5 s bound, re-issue 4 s later (9 s in all).
         assert_eq!(*starts.borrow(), [PRESTART_MS, PRESTART_MS + REISSUE_MS]);
         assert_eq!(m.sets.len(), 2);
     }

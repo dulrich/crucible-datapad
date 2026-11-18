@@ -223,24 +223,6 @@ impl<'de> Deserialize<'de> for Daily {
     }
 }
 
-// ---- Command Center /api/status ----
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct Status {
-    #[serde(default)]
-    pub hosts: Vec<Host>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct Host {
-    #[serde(rename = "hostId")]
-    pub host_id: String,
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub services: Vec<serde_json::Value>,
-}
-
 // ---- fleet summary (exporter `/fleet.json`, projected from Command Center /api/fleet) ----
 //
 // One wire contract: the exporter serializes [`FleetSummary`], the device deserializes it.
@@ -1122,15 +1104,6 @@ mod tests {
         assert_eq!(b.total_tokens, Some(5));
         assert!(serde_json::from_str::<Daily>("[]").is_err());
         assert!(serde_json::from_str::<Daily>("\"nope\"").is_err());
-    }
-
-    #[test]
-    fn status_parses() {
-        let s: Status = serde_json::from_str(&fx("status.json")).unwrap();
-        assert_eq!(s.hosts.len(), 2);
-        assert_eq!(s.hosts[0].host_id, "alpha");
-        assert!(s.hosts[0].ok && !s.hosts[1].ok);
-        assert_eq!(s.hosts[0].services.len(), 2);
     }
 
     #[test]

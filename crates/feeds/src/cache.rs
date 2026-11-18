@@ -191,7 +191,7 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Status;
+    use crate::models::RateLimits;
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("feeds-cache-{tag}-{}", std::process::id()));
@@ -199,20 +199,23 @@ mod tests {
         d
     }
 
-    const BODY: &str = r#"{"hosts":[{"hostId":"a","ok":true,"extra":1}]}"#;
+    const BODY: &str = r#"{"sources":[{"source":"a","extra":1}]}"#;
 
     #[test]
     fn round_trip_with_age() {
         let c = Cache::new(tmp("rt"));
-        assert!(c.read_at::<Status>("status", 0).unwrap().is_none());
+        assert!(c.read_at::<RateLimits>("status", 0).unwrap().is_none());
         c.write_at("status", BODY, 1000).unwrap();
-        let r = c.read_at::<Status>("status", 1090).unwrap().unwrap();
-        assert_eq!(r.value.hosts[0].host_id, "a");
+        let r = c.read_at::<RateLimits>("status", 1090).unwrap().unwrap();
+        assert_eq!(r.value.sources[0].source, "a");
         assert_eq!((r.fetched_at, r.age_secs), (1000, 90));
         assert!(!c.dir().join("status.json.tmp").exists());
         // clock going backwards never underflows
         assert_eq!(
-            c.read_at::<Status>("status", 5).unwrap().unwrap().age_secs,
+            c.read_at::<RateLimits>("status", 5)
+                .unwrap()
+                .unwrap()
+                .age_secs,
             0
         );
     }
@@ -233,15 +236,15 @@ mod tests {
         let c = Cache::new(tmp("tmp"));
         c.write_at("status", BODY, 10).unwrap();
         fs::write(c.dir().join("status.json.tmp"), b"{ half written").unwrap();
-        let r = c.read_at::<Status>("status", 11).unwrap().unwrap();
+        let r = c.read_at::<RateLimits>("status", 11).unwrap().unwrap();
         assert_eq!(r.fetched_at, 10);
         // a tmp with no real file reads as absent
         fs::write(c.dir().join("other.json.tmp"), b"{}").unwrap();
-        assert!(c.read_at::<Status>("other", 11).unwrap().is_none());
+        assert!(c.read_at::<RateLimits>("other", 11).unwrap().is_none());
         // and a later write replaces the stale tmp
         c.write_at("status", BODY, 20).unwrap();
         assert_eq!(
-            c.read_at::<Status>("status", 21)
+            c.read_at::<RateLimits>("status", 21)
                 .unwrap()
                 .unwrap()
                 .fetched_at,
@@ -253,7 +256,7 @@ mod tests {
     fn staleness_boundary() {
         let c = Cache::new(tmp("stale"));
         c.write_at("status", BODY, 100).unwrap();
-        let at = |now| c.read_at::<Status>("status", now).unwrap().unwrap();
+        let at = |now| c.read_at::<RateLimits>("status", now).unwrap().unwrap();
         assert!(!at(160).is_stale(60));
         assert!(at(161).is_stale(60));
     }
@@ -274,7 +277,7 @@ mod tests {
         fs::create_dir_all(c.dir()).unwrap();
         fs::write(c.dir().join("k.json"), b"garbage").unwrap();
         assert!(matches!(
-            c.read_at::<Status>("k", 1),
+            c.read_at::<RateLimits>("k", 1),
             Err(CacheError::Corrupt(_))
         ));
     }
