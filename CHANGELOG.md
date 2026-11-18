@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.9.0 — 2026-11-18
+
 - datapad: the four feed URLs in `config.json` (`weather_url`, `rate_limits_url`, `daily_url`, `astro_url`) now default to empty, and a feed with no URL is not fetched. Set the ones you use; `device/config.example.json` shows the shape (documentation addresses).
 - datapad: the token-burn rows are ordered Claude, Fable, then the other sources by name.
 - datapad-feed: the books directory defaults to `$XDG_DATA_HOME/datapad-feed/books` (else `$HOME/.local/share/datapad-feed/books`) and honours `DATAPAD_FEED_BOOKS`; `--books DIR` still wins.
