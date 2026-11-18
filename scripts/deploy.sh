@@ -85,4 +85,4 @@ echo "deployed build $bid"
 case "$bid" in
   *-dirty) echo "deploy: warning: $bid: the working tree has uncommitted changes, so this build id does not identify the deployed code" >&2 ;;
 esac
-echo "eject (run it yourself): util eject-kindle"
+echo "now eject the Kindle safely (unmount it before unplugging)"

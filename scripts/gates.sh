@@ -16,7 +16,8 @@ usage: scripts/gates.sh
        scripts/gates.sh --build | --version
 
 Runs, failing fast: cargo fmt --check; clippy (host, armv7); cargo test; armv7 release build;
-help-gate; shell-disposition-gate; unit-hardening-gate; cargo audit (if installed); trivy fs.
+cargo audit (if installed); trivy fs. When scripts/fleet-gates.sh is present it then runs the fleet
+help, shell-disposition and unit-hardening gates.
 USAGE
     exit 0 ;;
 esac
@@ -31,20 +32,17 @@ case "${1:-}" in
     exit 0 ;;
 esac
 cd "$(dirname "$0")/.."
-CC=${FLEET_GATES_DIR}
 step() { echo "== $*"; "$@"; }
 step cargo fmt --check
 step cargo clippy --workspace --all-targets -- -D warnings
 step cargo clippy --workspace --target armv7-unknown-linux-musleabi -- -D warnings
 step cargo test --workspace
 step cargo build --release --target armv7-unknown-linux-musleabi
-step bun "$CC/help-gate.mjs" .
-step bun "$CC/shell-disposition-gate.mjs" .
-step bun "$CC/unit-hardening-gate.mjs" .
 if command -v cargo-audit >/dev/null 2>&1; then
   step cargo audit
 else
   echo "== cargo audit: NOT INSTALLED (skipped)"
 fi
 step trivy fs --scanners vuln --include-dev-deps --skip-db-update --exit-code 1 --severity CRITICAL,HIGH .
+if [ -f scripts/fleet-gates.sh ]; then step sh scripts/fleet-gates.sh; fi
 echo "== all gates passed"

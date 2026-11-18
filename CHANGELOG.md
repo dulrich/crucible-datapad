@@ -7,6 +7,7 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 - datapad: the four feed URLs in `config.json` (`weather_url`, `rate_limits_url`, `daily_url`, `astro_url`) now default to empty, and a feed with no URL is not fetched. Set the ones you use; `device/config.example.json` shows the shape (documentation addresses).
 - datapad: the token-burn rows are ordered Claude, Fable, then the other sources by name.
 - datapad-feed: the books directory defaults to `$XDG_DATA_HOME/datapad-feed/books` (else `$HOME/.local/share/datapad-feed/books`) and honours `DATAPAD_FEED_BOOKS`; `--books DIR` still wins.
+- `datapad-feed.service` reads an optional `EnvironmentFile` (`~/.config/datapad-feed/env`).
 
 ## 0.8.2 — 2026-11-18
 
@@ -14,22 +15,22 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## 0.8.1 — 2026-11-18
 
-- Internal: the second code review (`reviews/2026-11-17-tn-code-review.md`) is remediated, with no intended change in behaviour. Queue membership, exit intent and Settings targets are typed; notes and books share one reading context; the waiters, guarded `/mnt/us` writes and lipc calls each have one runner; and every Rust file over 1000 lines is split into a module directory.
-- `datapad-probe sleep` and `datapad-probe usb` removed (sources frozen under `references/spikes/2026-11-15-probe/`); captured device logs moved to `references/records/`.
+- Internal: the second code review is remediated, with no intended change in behaviour. Queue membership, exit intent and Settings targets are typed; notes and books share one reading context; the waiters, guarded `/mnt/us` writes and lipc calls each have one runner; and every Rust file over 1000 lines is split into a module directory.
+- `datapad-probe sleep` and `datapad-probe usb` removed (sources frozen as reference material); captured device logs moved out of the probe tree.
 
 ## 0.8.0 — 2026-11-17
 
 - datapad: converted books open in datapad itself. The Bookshelf joins the exporter's books list to the Kindle's library by file name; a converted book opens in datapad, and anything else (dictionaries, books not yet converted) still hands off to the stock reader. A book's first open downloads its text in one Wi-Fi window and keeps it in `/mnt/us/datapad/books/` (at most 256 MiB, least recently read books removed first); its pictures are fetched a section at a time as you read.
 - datapad: in a book, page turns cross from one section into the next, the bar has ‹ Section, Contents, Settings and Section ›, the contents page jumps to any chapter, and a footnote mark opens its note on its own page, with Back to the same page. Italics are drawn in Inter Italic.
 - datapad: books and notes reopen at the same text after a change of orientation or text size, not only on the same page as before. Progress shows as a percentage in the reader, on the queue and list rows, and on the Bookshelf. `state.json` gains `books`, `notes` and `last_read`; page positions saved by 0.7.x are kept until each item is next opened.
-- datapad-feed: serves the EPUB library in `~/books/epub` (`--books DIR`) at `/books/index.json`, `/books/<id>/<rev>/book.json`, `/books/<id>/<rev>/<n>.json` and `/books/<id>/<rev>/img/<n>.pgm`, under the existing token. Books are split into sections of at most 40,000 characters and 24 images, footnotes are collected into the manifest, and 1-px rule images are dropped. A missing or unreadable library serves an empty list and never stops the notes. New `probe-books` prints per-book counts and parse errors. The markdown exporter now keeps `*italic*` spans.
-- scripts: `scripts/ebooks-ingest.sh` copies DRM-free originals from a mounted Kindle's `dedrm/` and `documents/` (or a directory) into `notes-repo/ebooks/originals/` and converts each new one to EPUB with Calibre and KFX Input. It never commits.
+- datapad-feed: serves an EPUB library (`--books DIR`; the 0.8.0 default was a fixed directory on the author's host, replaced in the next release) at `/books/index.json`, `/books/<id>/<rev>/book.json`, `/books/<id>/<rev>/<n>.json` and `/books/<id>/<rev>/img/<n>.pgm`, under the existing token. Books are split into sections of at most 40,000 characters and 24 images, footnotes are collected into the manifest, and 1-px rule images are dropped. A missing or unreadable library serves an empty list and never stops the notes. New `probe-books` prints per-book counts and parse errors. The markdown exporter now keeps `*italic*` spans.
+- scripts: a host helper copies DRM-free originals from a mounted Kindle's `dedrm/` and `documents/` (or a directory) into a local library and converts each new one to EPUB with Calibre and KFX Input. It never commits.
 
 ## 0.7.0 — 2026-11-17
 
 - datapad: the dashboard is laid out around reading. A tab bar holds Today, Works, Backlog and Bookshelf, each with its count, over one paged list (title, publication, minutes). Tapping a tab selects it; tapping the selected tab, or "open list", opens that queue.
-- datapad: a sun/moon section replaces the Fleet card and the hourly temperature line. It shows a sun arc (sunrise, solar noon, now, sunset, dawn and dusk, day length) and a drawn moon disc with % lit, waxing or waning, moonrise and moonset, and the next phase. Its data comes from Weather Tracker's full forecast: new `config.json` key `astro_url` (default `http://192.0.2.10:4770/api/forecast`). The device no longer fetches `status_url` or the exporter's `/fleet.json`; an old `status_url` is still accepted and ignored.
-- datapad: token burn has one row per source, in the order Claude, Fable, codex-a, codex-b. Each row shows the label, the weekly gauge with its %, the 5h gauge with its % in a lighter fill (Codex rows), then the reset time in local time (from `config.json` `tz`). Settings picks the gauge style: Arc (default), Ring or Bars.
+- datapad: a sun/moon section replaces the Fleet card and the hourly temperature line. It shows a sun arc (sunrise, solar noon, now, sunset, dawn and dusk, day length) and a drawn moon disc with % lit, waxing or waning, moonrise and moonset, and the next phase. Its data comes from Weather Tracker's full forecast: new `config.json` key `astro_url` (default was a fixed LAN address, since removed). The device no longer fetches `status_url` or the exporter's `/fleet.json`; an old `status_url` is still accepted and ignored.
+- datapad: token burn has one row per source, in the order Claude, Fable, then the two Codex profiles. Each row shows the label, the weekly gauge with its %, the 5h gauge with its % in a lighter fill (Codex rows), then the reset time in local time (from `config.json` `tz`). Settings picks the gauge style: Arc (default), Ring or Bars.
 - datapad: the reader has a control bar (Back, mark read, previous/next item in the same queue, Settings). Back from an item returns to where it was opened: the dashboard, or the list page holding it. An item reopens on the page where it was left, also after a relaunch, if the orientation and reader text size are unchanged (`state.json` keeps the 64 most recent).
 - datapad: a Settings view, opened from the dashboard or the reader, holds away mode, light, orientation, reader text size, dashboard density, refresh interval, suspend, USB mode and the token-burn style. Choices are saved in `state.json` and beat `config.json`; a USB-mode change applies at the next launch.
 - datapad: tapping a row on the dashboard opens its item, in every queue, or its book on the Bookshelf tab.
@@ -112,7 +113,7 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 - datapad-feed: new bearer routes `GET /fleet.json` (fetched from the host-local Command Center and cached 30 s; 503 when it is down), `GET /away/index.json` and `GET /away/<id>/<portrait|landscape>.pgm`. Gallery images come from `--gallery DIR` (default `~/Pictures/datapad-gallery`) and quotes from the vault's 3-2-1 notes.
 - datapad-feed: images are now encoded for e-ink with Atkinson dithering, a gamma 1.2 / contrast 1.15 tone curve and light sharpening, chosen on the panel against the old encoding. Every image-bearing reading item gets a new revision once and the device re-fetches it.
 - datapad-feed: new `image-trial SRC... --out DIR` writes panel-sized sheets comparing six encoder variants side by side.
-- datapad-probe: new `sleep` and `usb` measurement subcommands (spike findings in `references/kindle-pw3-sleep-usb-spike-2026-11-13.md`).
+- datapad-probe: new `sleep` and `usb` measurement subcommands (findings recorded in the project notes).
 
 ## 0.1.1 — 2026-11-13
 

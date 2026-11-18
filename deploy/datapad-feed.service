@@ -9,6 +9,8 @@ After=crucible-vault.service
 
 [Service]
 Type=simple
+# Optional env file; it may set DATAPAD_FEED_BOOKS=<books dir>.
+EnvironmentFile=-%h/.config/datapad-feed/env
 ExecStart=%h/.local/bin/datapad-feed serve --bind 0.0.0.0:4791
 Restart=on-failure
 RestartSec=5
