@@ -21,7 +21,7 @@ impl BurnStyle {
     pub const LABELS: [&'static str; 3] = ["Arc", "Ring", "Bars"];
     pub const ALL: [BurnStyle; 3] = [BurnStyle::Arc, BurnStyle::Ring, BurnStyle::Bars];
 
-    /// The segment index (`Target::SetBurnStyle`).
+    /// The segment index (`Setting::BurnStyle`).
     pub fn index(self) -> u8 {
         match self {
             BurnStyle::Arc => 0,

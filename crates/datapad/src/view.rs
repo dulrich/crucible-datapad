@@ -83,88 +83,38 @@ impl View {
         }
     }
 
-    /// The same view at `page` (the dashboard and Settings have none).
-    pub fn with_page(self, page: usize) -> View {
+    /// Move the view to `page` (the dashboard and Settings have none).
+    pub fn set_page(&mut self, to: usize) {
         match self {
-            View::Index { queue, .. } => View::Index { queue, page },
-            View::Item {
-                item,
-                origin,
-                queue,
-                ..
-            } => View::Item {
-                item,
-                page,
-                origin,
-                queue,
-            },
-            View::Book {
-                id,
-                rev,
-                section,
-                origin,
-                ..
-            } => View::Book {
-                id,
-                rev,
-                section,
-                page,
-                origin,
-            },
-            View::Toc { from, .. } => View::Toc { page, from },
-            View::Note { id, from, .. } => View::Note { id, page, from },
-            v => v,
+            View::Index { page, .. }
+            | View::Item { page, .. }
+            | View::Book { page, .. }
+            | View::Toc { page, .. }
+            | View::Note { page, .. } => *page = to,
+            View::Dashboard | View::Settings { .. } => {}
         }
     }
 
-    /// A book view moved to `section`, `page` (any other view unchanged).
-    pub fn with_section(self, section: u32, page: usize) -> View {
-        match self {
-            View::Book {
-                id, rev, origin, ..
-            } => View::Book {
-                id,
-                rev,
-                section,
-                page,
-                origin,
-            },
-            v => v,
+    /// Move a book view to `section`, `page` (any other view unchanged).
+    pub fn set_section(&mut self, to: u32, at: usize) {
+        if let View::Book { section, page, .. } = self {
+            (*section, *page) = (to, at);
         }
     }
 
-    /// The same view at page 0 (pagination changes with orientation); sub-views reset the view
-    /// they return to.
-    pub fn first_page(self) -> View {
-        match self {
-            View::Settings { from } => View::Settings {
-                from: Box::new(from.first_page()),
-            },
-            View::Toc { from, .. } => View::Toc {
-                page: 0,
-                from: Box::new(from.first_page()),
-            },
-            View::Note { id, from, .. } => View::Note {
-                id,
-                page: 0,
-                from: Box::new(from.first_page()),
-            },
-            v => v.with_page(0),
+    /// Reset to page 0 (pagination changes with orientation); sub-views reset the view they
+    /// return to.
+    pub fn first_page(&mut self) {
+        if let View::Settings { from } | View::Toc { from, .. } | View::Note { from, .. } = self {
+            from.first_page();
         }
+        self.set_page(0);
     }
 
-    /// An index or item view's page clamped to the rendered page count (other views unchanged).
-    pub fn clamp_page(self, pages: usize) -> View {
-        match self {
-            View::Index { .. }
-            | View::Item { .. }
-            | View::Book { .. }
-            | View::Toc { .. }
-            | View::Note { .. } => {
-                let page = self.page().min(pages.max(1) - 1);
-                self.with_page(page)
-            }
-            v => v,
+    /// Clamp a paged view's page to the rendered page count (other views unchanged).
+    pub fn clamp_page(&mut self, pages: usize) {
+        if self.paged() {
+            self.set_page(self.page().min(pages.max(1) - 1));
         }
     }
 
@@ -218,9 +168,11 @@ impl View {
                 | View::Toc { .. }
                 | View::Note { .. },
                 Target::PrevPage | Target::NextPage,
-            ) => self
-                .turned_page(target, pages)
-                .map(|p| self.clone().with_page(p)),
+            ) => self.turned_page(target, pages).map(|p| {
+                let mut v = self.clone();
+                v.set_page(p);
+                v
+            }),
             _ => None,
         }
     }
@@ -317,6 +269,28 @@ pub(crate) mod tests {
     use std::time::Duration;
     use ui::QueueId;
 
+    /// The in-place setters as consuming forms, for comparing views in expressions.
+    trait Moved {
+        fn clamped(self, pages: usize) -> View;
+        fn reset(self) -> View;
+        fn at_section(self, section: u32, page: usize) -> View;
+    }
+
+    impl Moved for View {
+        fn clamped(mut self, pages: usize) -> View {
+            self.clamp_page(pages);
+            self
+        }
+        fn reset(mut self) -> View {
+            self.first_page();
+            self
+        }
+        fn at_section(mut self, section: u32, page: usize) -> View {
+            self.set_section(section, page);
+            self
+        }
+    }
+
     pub(crate) fn item() -> Box<ReadingItem> {
         Box::new(
             serde_json::from_value(serde_json::json!({"id":"a","title":"t","blocks":[]}))
@@ -399,7 +373,7 @@ pub(crate) mod tests {
         .navigate(&Target::Back, 1)
         .unwrap();
         assert_eq!(
-            far.clamp_page(3),
+            far.clamped(3),
             View::Index {
                 queue: QueueId::Today,
                 page: 2
@@ -410,13 +384,13 @@ pub(crate) mod tests {
                 queue: QueueId::Today,
                 page: 1
             }
-            .clamp_page(3),
+            .clamped(3),
             View::Index {
                 queue: QueueId::Today,
                 page: 1
             }
         );
-        assert_eq!(View::Dashboard.clamp_page(3), View::Dashboard);
+        assert_eq!(View::Dashboard.clamped(3), View::Dashboard);
     }
 
     #[test]
@@ -444,7 +418,7 @@ pub(crate) mod tests {
         assert_eq!(s.navigate(&Target::Back, 4), Some(next));
         // Rotation resets the page, not the origin.
         assert!(matches!(
-            it.first_page(),
+            it.reset(),
             View::Item {
                 page: 0,
                 origin: Origin::Dashboard,
@@ -459,7 +433,7 @@ pub(crate) mod tests {
                 origin: Origin::Dashboard,
                 queue: QueueId::Works,
             }
-            .clamp_page(3)
+            .clamped(3)
             .page(),
             2
         );
@@ -495,7 +469,7 @@ pub(crate) mod tests {
         let s = it.navigate(&Target::Settings, 5).unwrap();
         assert_eq!(s.navigate(&Target::Back, 5), Some(it.clone()));
         // Rotation inside Settings resets the page of the view it returns to.
-        let back = s.first_page().navigate(&Target::Back, 5).unwrap();
+        let back = s.reset().navigate(&Target::Back, 5).unwrap();
         assert_eq!(back.page(), 0);
         assert!(matches!(
             back,
@@ -508,13 +482,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn setters_move_in_place() {
+        let mut v = View::Index {
+            queue: QueueId::Today,
+            page: 3,
+        };
+        v.set_page(1);
+        assert_eq!(v.page(), 1);
+        let mut d = View::Dashboard;
+        d.set_page(4);
+        assert_eq!(d, View::Dashboard);
+        let mut s = View::Settings { from: Box::new(v) };
+        s.first_page();
+        assert_eq!(s.base().page(), 0);
+        s.clamp_page(1);
+        assert!(matches!(s, View::Settings { .. }));
+    }
+
+    #[test]
     fn rotate_resets_pages() {
         assert_eq!(
             View::Index {
                 queue: QueueId::Today,
                 page: 3
             }
-            .first_page(),
+            .reset(),
             View::Index {
                 queue: QueueId::Today,
                 page: 0
@@ -526,7 +518,7 @@ pub(crate) mod tests {
             origin: Origin::Index(2),
             queue: QueueId::Today,
         }
-        .first_page();
+        .reset();
         assert!(matches!(
             v,
             View::Item {
@@ -536,7 +528,7 @@ pub(crate) mod tests {
                 ..
             }
         ));
-        assert_eq!(View::Dashboard.first_page(), View::Dashboard);
+        assert_eq!(View::Dashboard.reset(), View::Dashboard);
     }
 
     #[test]
@@ -633,11 +625,8 @@ pub(crate) mod tests {
         let s = book.navigate(&Target::Settings, 4).unwrap();
         assert_eq!(s.navigate(&Target::Back, 4), Some(book.clone()));
         // Rotation resets the page of the book and of its sub-views.
-        assert_eq!(book.clone().first_page().page(), 0);
-        assert_eq!(
-            toc.first_page().navigate(&Target::Back, 1).unwrap().page(),
-            0
-        );
-        assert_eq!(book.with_section(5, 2).page(), 2);
+        assert_eq!(book.clone().reset().page(), 0);
+        assert_eq!(toc.reset().navigate(&Target::Back, 1).unwrap().page(), 0);
+        assert_eq!(book.at_section(5, 2).page(), 2);
     }
 }

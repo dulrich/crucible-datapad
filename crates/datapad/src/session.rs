@@ -12,8 +12,8 @@ use feeds::models::{item_key, Book};
 use screen::{Orientation, Rect};
 use ui::{
     Astro, AwayContent, BarNav, CardId, Daily, DashboardInput, DeviceStatus, Feed, Fonts, Forecast,
-    Frame, IndexMarks, ItemLayout, QueueId, RateLimits, ReadingIndex, ReadingItem, SettingsInput,
-    Target, REFRESH_CHOICES_MIN,
+    Frame, IndexMarks, ItemLayout, QueueId, RateLimits, ReadingIndex, ReadingItem, Setting,
+    SettingsInput, Target, REFRESH_CHOICES_MIN,
 };
 
 use crate::away;
@@ -70,22 +70,77 @@ enum Resume {
     Page(usize),
 }
 
-/// The open book's section laid out for one orientation and preset.
+/// Raw PGM bytes of images, keyed by wire `src`.
+type Images = HashMap<String, Vec<u8>>;
+
+/// What a tap redraws: the wave, and whether it turned a page (`None` = no redraw).
+type Redraw = Option<(Wave, bool)>;
+
+/// A section laid out for one orientation and preset.
 struct SecLayout {
     section: u32,
     layout: ItemLayout,
 }
 
-/// The open book: its manifest, the current section's layout and images.
-struct BookCtx {
+/// The open book: its manifest and rev, and the image jobs already queued this open.
+struct BookSrc {
     book: Book,
     rev: String,
-    sec: Option<SecLayout>,
-    /// Raw PGMs of section `images_for`, keyed by `src`.
-    images: HashMap<String, Vec<u8>>,
-    images_for: Option<u32>,
     /// `(section, near_end)` image jobs already queued this open.
     queued: HashSet<(u32, bool)>,
+}
+
+/// The open item or book (any of its views): a note is a one-section book (section 0, laid out
+/// from the item its view carries). One layout cache keyed on (section, orientation, preset),
+/// one image map; the network policy for images stays per kind (a note loads its images at open,
+/// a book per section with the fetch hints of [`Session::book_hints`]).
+struct Reading {
+    /// `None` = a note.
+    book: Option<BookSrc>,
+    /// The laid-out section ([`Reading::fresh`] is the one freshness test).
+    sec: Option<SecLayout>,
+    /// Raw PGMs of section `images_for`, keyed by wire `src`.
+    images: HashMap<String, Vec<u8>>,
+    images_for: Option<u32>,
+}
+
+impl Reading {
+    /// A note with its images (loaded when it was opened).
+    fn note(images: HashMap<String, Vec<u8>>) -> Reading {
+        Reading {
+            book: None,
+            sec: None,
+            images,
+            images_for: Some(0),
+        }
+    }
+
+    /// The layout of `section`, if one exists for this orientation and (clamped) preset.
+    fn fresh(&self, section: u32, o: Orientation, preset: u8) -> Option<&ItemLayout> {
+        let preset = preset.min(ui::READER_SIZES.len() as u8 - 1);
+        self.sec
+            .as_ref()
+            .filter(|s| {
+                s.section == section && s.layout.orientation() == o && s.layout.preset() == preset
+            })
+            .map(|s| &s.layout)
+    }
+
+    /// Percent read when `page` of section `section`'s `layout` opens: a note's progress, a
+    /// book's book-wide share of characters.
+    fn percent(&self, section: u32, layout: &ItemLayout, page: usize) -> u8 {
+        let Some(b) = &self.book else {
+            return frac_percent(layout.progress(page));
+        };
+        let before: u64 = b
+            .book
+            .sections
+            .iter()
+            .take(section as usize)
+            .map(|i| u64::from(i.chars))
+            .sum();
+        percent(before + u64::from(layout.chars_before(page)), b.book.chars)
+    }
 }
 
 /// Whole percent of `done` over `total`, rounded and clamped to 0..=100 (0 when `total` is 0).
@@ -98,23 +153,6 @@ pub(crate) fn percent(done: u64, total: u64) -> u8 {
 
 fn frac_percent(f: f32) -> u8 {
     (f * 100.0).round().clamp(0.0, 100.0) as u8
-}
-
-impl BookCtx {
-    /// Book-wide percent read when `page` of section `section`'s `layout` opens.
-    fn percent(&self, section: u32, layout: &ItemLayout, page: usize) -> u8 {
-        let before: u64 = self
-            .book
-            .sections
-            .iter()
-            .take(section as usize)
-            .map(|i| u64::from(i.chars))
-            .sum();
-        percent(
-            before + u64::from(layout.chars_before(page)),
-            self.book.chars,
-        )
-    }
 }
 
 /// One draw, applied in order after the request's network commands.
@@ -150,10 +188,6 @@ pub struct Session {
     pub cache: Cache,
     pub fonts: Fonts,
     pub view: View,
-    /// Raw PGM bytes of the open item's images, keyed by wire `src` (loaded when it is opened).
-    pub images: HashMap<String, Vec<u8>>,
-    /// The open item laid out once for `orientation`; rebuilt on every open and on rotation.
-    pub layout: Option<ItemLayout>,
     pub frame: Option<Frame>,
     pub wifi_note: String,
     /// Consecutive failed windows of the wedge kind ([`net::is_wedge`]); a success resets it.
@@ -178,8 +212,8 @@ pub struct Session {
     cc_books: Vec<ui::BookEntry>,
     /// The device book store (tests point it at a temp root).
     pub store: BookStore,
-    /// The open book (any of its book, contents, footnote or Settings views).
-    bk: Option<BookCtx>,
+    /// The open item or book (any of its reading, contents, footnote or Settings views).
+    read: Option<Reading>,
     /// Where the next layout of the open item or book lands (see [`Resume`]).
     resume: Option<Resume>,
     /// An uncached book open waiting on its `BookOpen` job.
@@ -235,8 +269,6 @@ impl Session {
             policy: RedrawPolicy::new(cfg.waveforms, cfg.full_refresh_every),
             cfg,
             view: View::Dashboard,
-            images: HashMap::new(),
-            layout: None,
             frame: None,
             wifi_note: "off".into(),
             wifi_wedged: 0,
@@ -252,7 +284,7 @@ impl Session {
             books: Vec::new(),
             cc_books: Vec::new(),
             store: BookStore::new(books::BOOKS_DIR),
-            bk: None,
+            read: None,
             resume: None,
             pending_book: None,
             last_img_check: 0,
@@ -534,45 +566,27 @@ impl Session {
     }
 
     pub fn render(&mut self, now: u64) {
-        let mut resumed = None;
+        // A note's layout lives only while its item view is shown (its images stay).
+        if !matches!(self.view, View::Item { .. }) {
+            if let Some(r) = self.read.as_mut().filter(|r| r.book.is_none()) {
+                r.sec = None;
+            }
+        }
         let frame = match &self.view {
             View::Dashboard => {
-                self.layout = None;
                 ui::dashboard(&self.fonts, &self.dashboard_input(now), self.orientation)
             }
-            View::Index { queue, page } => {
-                self.layout = None;
-                self.index_frame(*queue, *page, now)
-            }
+            View::Index { queue, page } => self.index_frame(*queue, *page, now),
             View::Settings { .. } => {
-                self.layout = None;
                 ui::settings(&self.fonts, &self.settings_input(), self.orientation)
             }
-            View::Book { .. } => {
-                self.layout = None;
-                match self.settle_book() {
-                    Some(_) => self.book_page_frame(),
-                    None => {
-                        logf!("book: section unreadable; back to the Bookshelf");
-                        self.close_book();
-                        self.view = View::Index {
-                            queue: QueueId::Bookshelf,
-                            page: 0,
-                        };
-                        return self.render(now);
-                    }
-                }
-            }
             View::Toc { page, .. } => {
-                self.layout = None;
-                let toc = self.bk.as_ref().map_or(&[][..], |b| &b.book.toc[..]);
+                let toc = self.open_book_src().map_or(&[][..], |b| &b.book.toc[..]);
                 ui::toc_index(&self.fonts, toc, *page, self.orientation)
             }
             View::Note { id, page, .. } => {
-                self.layout = None;
                 let note = self
-                    .bk
-                    .as_ref()
+                    .open_book_src()
                     .and_then(|b| b.book.notes.iter().find(|n| n.id == *id))
                     .cloned()
                     .unwrap_or_default();
@@ -585,69 +599,140 @@ impl Session {
                     &|_| None,
                 )
             }
-            View::Item {
-                item, page, queue, ..
-            } => {
-                let preset = self.prefs.reader_preset();
-                // The layout is per orientation; an open drops it (`open_item`), so a present
-                // one is for this item.
-                if self
-                    .layout
-                    .as_ref()
-                    .is_none_or(|l| l.orientation() != self.orientation || l.preset() != preset)
-                {
-                    let images = &self.images;
+            View::Item { .. } | View::Book { .. } => {
+                match self.settle().and_then(|_| self.reading_frame(now)) {
+                    Some(f) => f,
+                    None => {
+                        logf!("book: section unreadable; back to the Bookshelf");
+                        self.close_book();
+                        self.view = View::Index {
+                            queue: QueueId::Bookshelf,
+                            page: 0,
+                        };
+                        return self.render(now);
+                    }
+                }
+            }
+        };
+        // The page is clamped here, where the page count is known: a remembered page opens
+        // unclamped (`open_item`) and lands on the last page when the item got shorter.
+        self.view.clamp_page(frame.pages);
+        self.frame = Some(frame);
+    }
+
+    /// The open book's manifest and rev, if a book is open.
+    fn open_book_src(&self) -> Option<&BookSrc> {
+        self.read.as_ref().and_then(|r| r.book.as_ref())
+    }
+
+    /// The frame of the open item or book view, its section laid out by [`Session::settle`].
+    fn reading_frame(&self, now: u64) -> Option<Frame> {
+        let r = self.read.as_ref()?;
+        match (&self.view, &r.book) {
+            (
+                View::Item {
+                    item, page, queue, ..
+                },
+                None,
+            ) => {
+                let l = r.fresh(0, self.orientation, self.prefs.reader_preset())?;
+                let marked = net::lock(&self.outbox).marked(&item.id);
+                let progress = Some(r.percent(0, l, *page));
+                let nav = self.item_nav(*queue, &item.id, now, progress);
+                Some(l.page_frame(&self.fonts, *page, marked, &nav))
+            }
+            (View::Book { section, page, .. }, Some(b)) => {
+                let l = r.fresh(*section, self.orientation, self.prefs.reader_preset())?;
+                let n = b.book.sections.len();
+                let nav = BarNav {
+                    prev: *section > 0,
+                    next: (*section as usize) + 1 < n,
+                    position: Some((*section as usize + 1, n)),
+                    progress: Some(r.percent(*section, l, *page)),
+                };
+                Some(l.book_frame(&self.fonts, *page, &nav))
+            }
+            _ => None,
+        }
+    }
+
+    /// Lay out the open item's or book's section on screen (reusing a fresh layout), apply a
+    /// pending resume to the view's page (a legacy page memo is converted to an anchor and saved
+    /// at once) and clamp it. The page count; `None` when the section cannot be read.
+    fn settle(&mut self) -> Option<usize> {
+        let (section, mut page) = match &self.view {
+            View::Item { page, .. } => (0, *page),
+            View::Book { section, page, .. } => (*section, *page),
+            _ => return None,
+        };
+        // An item view always reads as a note (one is made if the view was set directly).
+        if matches!(self.view, View::Item { .. })
+            && !self.read.as_ref().is_some_and(|r| r.book.is_none())
+        {
+            self.read = Some(Reading::note(HashMap::new()));
+        }
+        let preset = self.prefs.reader_preset();
+        let r = self.read.as_mut()?;
+        if r.fresh(section, self.orientation, preset).is_none() {
+            let layout = match (&self.view, &r.book) {
+                (View::Item { item, .. }, None) => {
+                    let images = &r.images;
                     let look = |src: &str| {
                         let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
                         Some(ui::Gray { w, h, data })
                     };
-                    self.layout = Some(ItemLayout::new(
+                    ItemLayout::new(&self.fonts, item, self.orientation, preset, &look)
+                }
+                (View::Book { .. }, Some(b)) => {
+                    let sec = self.store.load_section(&b.book.id, &b.rev, section)?;
+                    if r.images_for != Some(section) {
+                        r.images = self.store.load_section_images(&b.book.id, &b.rev, section);
+                        r.images_for = Some(section);
+                    }
+                    let images = &r.images;
+                    let look = |src: &str| {
+                        let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
+                        Some(ui::Gray { w, h, data })
+                    };
+                    ItemLayout::from_blocks(
                         &self.fonts,
-                        item,
+                        &b.book.title,
+                        None,
+                        &sec.blocks,
                         self.orientation,
                         preset,
                         &look,
-                    ));
+                    )
                 }
-                let Some(l) = self.layout.as_ref() else {
-                    unreachable!("layout built above")
-                };
-                // A pending resume (an anchor, or a legacy page memo converted to one) picks the
-                // page of the fresh layout; the legacy conversion is stored at once.
-                let mut pg = *page;
-                match self.resume.take() {
-                    Some(Resume::Anchor { block, char, .. }) => pg = l.page_of(block, char),
-                    Some(Resume::Page(p)) => {
-                        pg = p.min(l.page_count() - 1);
-                        let (block, char) = l.anchor_of(pg);
-                        self.prefs.remember_note(NoteAnchor {
-                            id: item.id.clone(),
-                            block,
-                            char,
-                            percent: frac_percent(l.progress(pg)),
-                        });
-                        self.persist();
-                    }
-                    None => {}
-                }
-                resumed = Some(pg);
-                let marked = net::lock(&self.outbox).marked(&item.id);
-                let nav = self.item_nav(
-                    *queue,
-                    &item.id,
-                    now,
-                    Some(frac_percent(l.progress(pg.min(l.page_count() - 1)))),
-                );
-                l.page_frame(&self.fonts, pg, marked, &nav)
-            }
-        };
-        if let Some(pg) = resumed {
-            self.view = std::mem::replace(&mut self.view, View::Dashboard).with_page(pg);
+                _ => return None,
+            };
+            r.sec = Some(SecLayout { section, layout });
         }
-        // The page is clamped here, where the page count is known: a remembered page opens
-        // unclamped (`open_item`) and lands on the last page when the item got shorter.
-        self.view = std::mem::replace(&mut self.view, View::Dashboard).clamp_page(frame.pages);
-        self.frame = Some(frame);
+        let layout = &r.sec.as_ref()?.layout;
+        let mut convert = false;
+        match self.resume {
+            Some(Resume::Anchor {
+                section: s,
+                block,
+                char,
+            }) if s == section => {
+                page = layout.page_of(block, char);
+                self.resume = None;
+            }
+            Some(Resume::Page(p)) => {
+                page = p;
+                self.resume = None;
+                convert = true;
+            }
+            _ => {}
+        }
+        let count = layout.page_count();
+        self.view.set_page(page.min(count - 1));
+        if convert {
+            self.record_position();
+            self.persist();
+        }
+        Some(count)
     }
 
     /// Only the feeds of `card` are read (a non-fresh one asks for a refresh).
@@ -698,8 +783,8 @@ impl Session {
     }
 
     /// Open `id` from the cache only (never brings Wi-Fi up). Images on disk are shown, the rest
-    /// are placeholders. `None` = not cached.
-    fn open_cached(&mut self, id: &str) -> Option<ReadingItem> {
+    /// are placeholders. The item and its images; `None` = not cached.
+    fn open_cached(&self, id: &str) -> Option<(ReadingItem, Images)> {
         let item = match self.cache.read::<ReadingItem>(&item_key(id)) {
             Ok(Some(c)) => c.value,
             Ok(None) => return None,
@@ -709,13 +794,13 @@ impl Session {
             }
         };
         // Images are keyed to the id that was opened, never to an id the payload claims.
-        self.images = if item.id == id {
+        let images = if item.id == id {
             load_images(self.cache.dir(), &item)
         } else {
             logf!("item {id}: payload id {:?} differs; no images", item.id);
             HashMap::new()
         };
-        Some(item)
+        Some((item, images))
     }
 
     /// Item ids of the reading rows on the frame (the visible index page).
@@ -734,31 +819,15 @@ impl Session {
     /// `(section, block, char, percent)`; `None` when no layout for the current orientation and
     /// preset exists.
     fn position(&self) -> Option<(u32, u32, u32, u8)> {
-        let ok = |l: &ItemLayout| {
-            l.orientation() == self.orientation
-                && l.preset()
-                    == self
-                        .prefs
-                        .reader_preset()
-                        .min(ui::READER_SIZES.len() as u8 - 1)
+        let r = self.read.as_ref()?;
+        let (section, page) = match (self.view.base(), &r.book) {
+            (View::Item { page, .. }, None) => (0, *page),
+            (View::Book { section, page, .. }, Some(_)) => (*section, *page),
+            _ => return None,
         };
-        match self.view.base() {
-            View::Item { page, .. } => {
-                let l = self.layout.as_ref().filter(|l| ok(l))?;
-                let (b, c) = l.anchor_of(*page);
-                Some((0, b, c, frac_percent(l.progress(*page))))
-            }
-            View::Book { section, page, .. } => {
-                let bk = self.bk.as_ref()?;
-                let s = bk
-                    .sec
-                    .as_ref()
-                    .filter(|s| s.section == *section && ok(&s.layout))?;
-                let (b, c) = s.layout.anchor_of(*page);
-                Some((*section, b, c, bk.percent(*section, &s.layout, *page)))
-            }
-            _ => None,
-        }
+        let l = r.fresh(section, self.orientation, self.prefs.reader_preset())?;
+        let (b, c) = l.anchor_of(page);
+        Some((section, b, c, r.percent(section, l, page)))
     }
 
     /// Store the reading position of the open item or book in the anchors (no save).
@@ -797,9 +866,8 @@ impl Session {
     }
 
     fn drop_layouts(&mut self) {
-        self.layout = None;
-        if let Some(bk) = &mut self.bk {
-            bk.sec = None;
+        if let Some(r) = &mut self.read {
+            r.sec = None;
         }
     }
 
@@ -819,9 +887,10 @@ impl Session {
         self.close_book();
     }
 
-    /// Drop the open book's context and unpin it from the store.
+    /// Drop the open book's context and unpin it from the store (an open note is kept).
     fn close_book(&mut self) {
-        if self.bk.take().is_some() {
+        if self.read.as_ref().is_some_and(|r| r.book.is_some()) {
+            self.read = None;
             books::set_in_use(None);
         }
         self.resume = None;
@@ -850,14 +919,15 @@ impl Session {
     /// Open a cached item from the current index page or the dashboard, or from the open item
     /// (next/prev keeps its queue and origin). The page is the remembered one when it was left
     /// under this orientation and reader preset, else 0; `render` clamps it to the page count.
-    fn open_item(&mut self, item: ReadingItem) {
+    fn open_item(&mut self, item: ReadingItem, images: Images) {
         let (queue, origin) = match &self.view {
             View::Index { queue, page } => (*queue, Origin::Index(*page)),
             View::Item { queue, origin, .. } => (*queue, *origin),
             _ => (self.queue_tab, Origin::Dashboard),
         };
-        // Next/prev leaves the open item.
+        // Next/prev leaves the open item (a book cannot be open under an item view).
         self.leave_reading();
+        self.close_book();
         // The anchor wins; a legacy page memo is consumed on its item's first open (kept as the
         // page only under the same orientation and preset, else dropped).
         self.resume = None;
@@ -873,7 +943,7 @@ impl Session {
                 self.resume = Some(Resume::Page(m.page));
             }
         }
-        self.layout = None;
+        self.read = Some(Reading::note(images));
         self.view = View::Item {
             item: Box::new(item),
             page: 0,
@@ -887,12 +957,12 @@ impl Session {
     /// background), else an item fetch with the row pending. The wave to redraw with.
     fn open_row(&mut self, id: &str, req: &mut Req) -> Option<Wave> {
         let stale = item_needs_fetch(&self.cache, id);
-        if let Some(item) = self.open_cached(id) {
+        if let Some((item, images)) = self.open_cached(id) {
             if stale {
                 // Shown as cached now; refreshed in the background (no hot swap).
                 req.net.push(NetCmd::Prefetch(vec![id.to_string()]));
             }
-            self.open_item(item);
+            self.open_item(item, images);
             Some(Wave::Nav)
         } else if self.cfg.reading_base().is_some() {
             self.pending = Some(id.to_string());
@@ -911,7 +981,7 @@ impl Session {
         self.hold();
         self.drop_layouts();
         self.orientation = self.orientation.toggled();
-        self.view = std::mem::replace(&mut self.view, View::Dashboard).first_page();
+        self.view.first_page();
         logf!("rotate: now {:?}", self.orientation);
         self.persist();
         self.policy.rotate()
@@ -1006,10 +1076,12 @@ impl Session {
                         logf!("item {id}: fetch failed; open abandoned");
                     }
                     // A row tapped on the dashboard opens too (the view is still the dashboard).
-                    if let (Some(item), View::Dashboard | View::Index { .. } | View::Item { .. }) =
-                        (item, &self.view)
+                    if let (
+                        Some((item, images)),
+                        View::Dashboard | View::Index { .. } | View::Item { .. },
+                    ) = (item, &self.view)
                     {
-                        self.open_item(item);
+                        self.open_item(item, images);
                     }
                     if !away {
                         req.draws.push(whole);
@@ -1070,6 +1142,8 @@ impl Session {
 
     /// A tap or swipe resolved to `target` (touched down at `t_down`). A page turn calls
     /// `drain(self, first)` to fold the already-queued turns: it returns `(net delta, turns)`.
+    /// The targets every view treats alike go first ([`Session::tap_any`]); the rest dispatch on
+    /// the view, then the target.
     pub fn on_tap(
         &mut self,
         target: Option<&Target>,
@@ -1078,39 +1152,58 @@ impl Session {
         drain: impl FnOnce(&Session, i32) -> (i32, usize),
     ) -> Req {
         let mut req = Req::default();
-        let mut draw = None;
-        let mut turned = false;
         // Any tap abandons a pending uncached open (a row tap below may set a new one).
         let abandoned = self.pending.take();
         self.pending_book = None;
-        match target {
-            Some(Target::Card(c)) if self.card_needs_refresh(c, now) => {
-                self.start_refresh(&mut req);
-                self.sched.refreshed(now);
-            }
-            Some(Target::Refresh) => {
-                self.start_refresh(&mut req);
-                self.sched.refreshed(now);
-            }
-            Some(Target::MarkRead) => {
-                if let View::Item { item, .. } = &self.view {
-                    let mut o = net::lock(&self.outbox);
-                    let m = o.toggle(&item.id);
-                    if let Err(e) = o.save() {
-                        logf!("outbox save: {e}");
+        let mut draw = match target {
+            Some(t) => match self.tap_any(t, now, &mut req) {
+                Some(d) => d,
+                None => match &self.view {
+                    View::Dashboard => self.tap_dashboard(t, t_down, now, &mut req, drain),
+                    View::Item { .. } => self.tap_item(t, t_down, now, &mut req, drain),
+                    View::Book { .. } => self.tap_book(t, t_down, drain),
+                    View::Toc { .. } => self.tap_toc(t, t_down, now, &mut req, drain),
+                    View::Note { .. } => self.tap_note(t, t_down, now, &mut req, drain),
+                    View::Index { .. } | View::Settings { .. } => {
+                        self.tap_paged(t, t_down, now, &mut req, drain)
                     }
-                    drop(o);
-                    logf!("mark-read {}: {m}", item.id);
-                    req.net.push(NetCmd::OutboxChanged);
-                    draw = Some(Wave::Nav);
-                }
+                },
+            },
+            None => None,
+        };
+        if draw.is_none() && abandoned.is_some() && self.pending.is_none() {
+            draw = Some((Wave::Nav, false)); // clear the abandoned row's busy state
+        }
+        if matches!(self.view, View::Book { .. }) {
+            self.book_hints(&mut req);
+        }
+        if let Some((wave, turned)) = draw {
+            req.draws.push(Draw::Whole {
+                wave,
+                turned,
+                prefetch_index: true,
+            });
+        }
+        req
+    }
+
+    /// The targets that mean the same in whatever view they are tapped (controls, rows, the exit
+    /// intents): `None` = a per-view target. A control whose value is refused draws nothing.
+    fn tap_any(&mut self, t: &Target, now: u64, req: &mut Req) -> Option<Redraw> {
+        let nav = |w: Option<Wave>| w.map(|w| (w, false));
+        Some(match t {
+            Target::Card(c) if !self.card_needs_refresh(c, now) => None,
+            Target::Card(_) | Target::Refresh => {
+                self.start_refresh(req);
+                self.sched.refreshed(now);
+                None
             }
-            Some(Target::Light(i)) if *i <= 2 => {
+            Target::Light(i) if *i <= 2 => {
                 self.light.select(self.ops.as_mut(), *i);
                 self.persist();
-                draw = Some(Wave::Nav);
+                Some((Wave::Nav, false))
             }
-            Some(Target::AwayMode(i)) if AwayMode::from_index(*i).is_some() => {
+            Target::AwayMode(i) if AwayMode::from_index(*i).is_some() => {
                 self.away_mode = AwayMode::from_index(*i);
                 logf!(
                     "away mode: {:?} (segment {})",
@@ -1118,196 +1211,20 @@ impl Session {
                     self.effective_mode().index()
                 );
                 self.persist();
-                draw = Some(Wave::Nav);
+                Some((Wave::Nav, false))
             }
-            Some(Target::Rotate) => draw = Some(self.rotate()),
-            Some(Target::SetOrientation(i))
-                if *i <= 1 && (*i == 1) != (self.orientation == Orientation::Landscape) =>
-            {
-                draw = Some(self.rotate());
-            }
-            Some(Target::ReadingRow(id)) => draw = self.open_row(id, &mut req),
-            Some(Target::OpenBook(id)) => draw = self.open_book(id, &mut req),
-            Some(t @ (Target::PrevItem | Target::NextItem))
-                if matches!(self.view, View::Book { .. }) =>
-            {
-                let View::Book { section, .. } = &self.view else {
-                    unreachable!("guarded")
-                };
-                let n = self.bk.as_ref().map_or(0, |b| b.book.sections.len() as u32);
-                let to = if *t == Target::PrevItem {
-                    section.checked_sub(1)
-                } else {
-                    (section + 1 < n).then_some(section + 1)
-                };
-                match to {
-                    Some(sec) if self.set_section(sec, None, 0) => {
-                        self.policy.view_changed();
-                        draw = Some(Wave::Nav);
-                    }
-                    _ => logf!("book nav: no such section"),
-                }
-            }
-            Some(Target::Toc) if matches!(self.view, View::Book { .. }) => {
-                self.view = View::Toc {
-                    page: 0,
-                    from: Box::new(self.view.clone()),
-                };
-                self.policy.view_changed();
-                draw = Some(Wave::Nav);
-            }
-            Some(Target::TocEntry(n)) if matches!(self.view, View::Toc { .. }) => {
-                let jump = match (&self.bk, self.view.base()) {
-                    (
-                        Some(bk),
-                        View::Book {
-                            id, rev, origin, ..
-                        },
-                    ) => bk.book.toc.get(*n as usize).map(|e| {
-                        let last = bk.book.sections.len().max(1) as u32 - 1;
-                        let a = e.anchor;
-                        let section = a.section.min(last);
-                        let v = View::Book {
-                            id: id.clone(),
-                            rev: rev.clone(),
-                            section,
-                            page: 0,
-                            origin: *origin,
-                        };
-                        (v, section, a.block, a.char)
-                    }),
-                    _ => None,
-                };
-                match jump {
-                    Some((v, section, block, char)) => {
-                        self.view = v;
-                        self.resume = Some(Resume::Anchor {
-                            section,
-                            block,
-                            char,
-                        });
-                        self.policy.view_changed();
-                        draw = Some(Wave::Nav);
-                    }
-                    None => logf!("toc: no entry {n}"),
-                }
-            }
-            Some(Target::Note(id))
-                if matches!(self.view, View::Book { .. } | View::Note { .. }) =>
-            {
-                if self
-                    .bk
-                    .as_ref()
-                    .is_some_and(|b| b.book.notes.iter().any(|x| x.id == *id))
-                {
-                    self.view = View::Note {
-                        id: id.clone(),
-                        page: 0,
-                        from: Box::new(self.view.clone()),
-                    };
-                    self.policy.view_changed();
-                    draw = Some(Wave::Nav);
-                } else {
-                    logf!("note {id}: not in the book");
-                }
-            }
-            Some(Target::Back) if matches!(self.view, View::Book { .. }) => {
-                self.leave_reading();
-                if let Some(v) = self.view.navigate(&Target::Back, 1) {
-                    self.close_book();
-                    self.rejoin();
-                    self.view = v;
-                    self.policy.view_changed();
-                    draw = Some(Wave::Nav);
-                }
-            }
-            Some(t @ (Target::PrevItem | Target::NextItem)) => {
-                let step = if *t == Target::PrevItem { -1 } else { 1 };
-                match self.neighbour(step, now) {
-                    Some(id) => draw = self.open_row(&id, &mut req),
-                    None => logf!("item nav: no neighbour"),
-                }
-            }
-            Some(Target::Queue(q)) if matches!(self.view, View::Dashboard) => {
-                if *q == self.queue_tab {
-                    // The selected tab (or its "open list" affordance) opens the list.
-                    if *q == QueueId::Bookshelf {
-                        self.load_books();
-                    }
-                    self.view = View::Index { queue: *q, page: 0 };
-                    self.policy.view_changed();
-                } else {
-                    self.queue_tab = *q;
-                }
-                draw = Some(Wave::Nav);
-            }
-            Some(Target::Back) if matches!(self.view, View::Item { .. }) => {
-                // The item last shown may sit on another index page than the one it was
-                // opened from (next/prev), so find its page in the queue's current index.
-                self.leave_reading();
-                if let View::Item {
-                    item,
-                    origin,
-                    queue,
-                    ..
-                } = &self.view
-                {
-                    self.view = match origin {
-                        Origin::Dashboard => View::Dashboard,
-                        Origin::Index(from) => View::Index {
-                            queue: *queue,
-                            page: self.index_page_of(*queue, &item.id, *from, now),
-                        },
-                    };
-                    self.policy.view_changed();
-                    draw = Some(Wave::Nav);
-                }
-            }
-            Some(Target::SetReaderSize(i)) if usize::from(*i) < ui::READER_SIZES.len() => {
-                self.hold();
-                self.prefs.reader_size = Some(*i);
-                self.drop_layouts();
-                self.persist();
-                draw = Some(Wave::Nav);
-            }
-            Some(Target::SetDensity(i)) if usize::from(*i) < ui::DENSITIES.len() => {
-                self.prefs.density = Some(*i);
-                self.persist();
-                draw = Some(Wave::Nav);
-            }
-            Some(Target::SetRefresh(i)) if usize::from(*i) < REFRESH_CHOICES_MIN.len() => {
-                self.prefs.refresh_min = Some(REFRESH_CHOICES_MIN[usize::from(*i)]);
-                self.sched.set_refresh_secs(self.refresh_secs());
-                self.persist();
-                draw = Some(Wave::Nav);
-            }
-            Some(Target::SetSuspend(on)) => {
-                self.prefs.suspend = Some(*on);
-                self.persist();
-                draw = Some(Wave::Nav);
-            }
-            Some(Target::SetBurnStyle(i)) if ui::BurnStyle::from_index(*i).is_some() => {
-                self.prefs.burn_style = Some(*i);
-                self.persist();
-                draw = Some(Wave::Nav);
-            }
-            Some(Target::SetUsbMode(i)) if *i <= 1 => {
-                // Persisted only: the running session keeps the mode it launched with.
-                let mode = if *i == 1 {
-                    UsbMode::Handback
-                } else {
-                    UsbMode::Button
-                };
-                self.prefs.usb_mode = Some(mode);
-                self.persist();
-                draw = Some(Wave::Nav);
-            }
-            Some(Target::Book(path)) => {
+            Target::Light(_) | Target::AwayMode(_) => None,
+            Target::Rotate => Some((self.rotate(), false)),
+            Target::Set(s) => nav(self.apply(*s)),
+            Target::ReadingRow(id) => nav(self.open_row(id, req)),
+            Target::OpenBook(id) => nav(self.open_book(id, req)),
+            Target::Book(path) => {
                 // The event loop ends the session; `run` opens the book after the restore.
                 logf!("bookshelf: open requested {path}");
                 self.after = After::OpenBook(path.clone());
+                None
             }
-            Some(Target::Usb) => {
+            Target::Usb => {
                 if crate::usb::button_acts(self.cfg.usb, crate::usb::link()) {
                     self.after = After::UsbRelaunch;
                 } else {
@@ -1317,58 +1234,318 @@ impl Session {
                         crate::usb::link()
                     );
                 }
+                None
             }
-            Some(t) => {
-                if coalesce::turn_of(t).is_some() && is_stale(self.turn_quiet, t_down) {
-                    logf!("page turn: dropped (touched during redraw)");
-                } else if let (View::Book { .. }, Some(first)) = (&self.view, coalesce::turn_of(t))
-                {
-                    if let Some(wave) = self.book_turn(first, drain) {
-                        turned = true;
-                        draw = Some(wave);
+            _ => return None,
+        })
+    }
+
+    /// A Settings control: validate its index (one no control produces changes nothing and draws
+    /// nothing), set, persist, and the wave to redraw with. Orientation rotates.
+    fn apply(&mut self, s: Setting) -> Option<Wave> {
+        match s {
+            Setting::Orientation(i) => {
+                // The orientation in force is no change.
+                let to = i <= 1 && (i == 1) != (self.orientation == Orientation::Landscape);
+                return to.then(|| self.rotate());
+            }
+            Setting::ReaderSize(i) if usize::from(i) < ui::READER_SIZES.len() => {
+                self.hold();
+                self.prefs.reader_size = Some(i);
+                self.drop_layouts();
+            }
+            Setting::Density(i) if usize::from(i) < ui::DENSITIES.len() => {
+                self.prefs.density = Some(i);
+            }
+            Setting::Refresh(i) if usize::from(i) < REFRESH_CHOICES_MIN.len() => {
+                self.prefs.refresh_min = Some(REFRESH_CHOICES_MIN[usize::from(i)]);
+                self.sched.set_refresh_secs(self.refresh_secs());
+            }
+            Setting::Suspend(on) => self.prefs.suspend = Some(on),
+            Setting::BurnStyle(i) if ui::BurnStyle::from_index(i).is_some() => {
+                self.prefs.burn_style = Some(i);
+            }
+            // Persisted only: the running session keeps the mode it launched with.
+            Setting::UsbMode(i) if i <= 1 => {
+                self.prefs.usb_mode = Some(if i == 1 {
+                    UsbMode::Handback
+                } else {
+                    UsbMode::Button
+                });
+            }
+            _ => return None,
+        }
+        self.persist();
+        Some(Wave::Nav)
+    }
+
+    /// The dashboard: a queue tab selects it, the selected one opens its list.
+    fn tap_dashboard(
+        &mut self,
+        t: &Target,
+        t_down: Instant,
+        now: u64,
+        req: &mut Req,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Redraw {
+        let Target::Queue(q) = t else {
+            return self.tap_paged(t, t_down, now, req, drain);
+        };
+        if *q == self.queue_tab {
+            // The selected tab (or its "open list" affordance) opens the list.
+            if *q == QueueId::Bookshelf {
+                self.load_books();
+            }
+            self.view = View::Index { queue: *q, page: 0 };
+            self.policy.view_changed();
+        } else {
+            self.queue_tab = *q;
+        }
+        Some((Wave::Nav, false))
+    }
+
+    /// An open item: its read mark and Back (to the page of the queue's index that holds it).
+    fn tap_item(
+        &mut self,
+        t: &Target,
+        t_down: Instant,
+        now: u64,
+        req: &mut Req,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Redraw {
+        let View::Item {
+            item,
+            origin,
+            queue,
+            ..
+        } = &self.view
+        else {
+            return None;
+        };
+        match t {
+            Target::MarkRead => {
+                let mut o = net::lock(&self.outbox);
+                let m = o.toggle(&item.id);
+                if let Err(e) = o.save() {
+                    logf!("outbox save: {e}");
+                }
+                drop(o);
+                logf!("mark-read {}: {m}", item.id);
+                req.net.push(NetCmd::OutboxChanged);
+            }
+            Target::Back => {
+                // The item last shown may sit on another index page than the one it was
+                // opened from (next/prev), so find its page in the queue's current index.
+                let (id, origin, queue) = (item.id.clone(), *origin, *queue);
+                self.leave_reading();
+                self.view = match origin {
+                    Origin::Dashboard => View::Dashboard,
+                    Origin::Index(from) => View::Index {
+                        queue,
+                        page: self.index_page_of(queue, &id, from, now),
+                    },
+                };
+                self.policy.view_changed();
+            }
+            _ => return self.tap_paged(t, t_down, now, req, drain),
+        }
+        Some((Wave::Nav, false))
+    }
+
+    /// An open book: section steps, contents, a note reference, Back (closing it) and page turns
+    /// across sections.
+    fn tap_book(
+        &mut self,
+        t: &Target,
+        t_down: Instant,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Redraw {
+        let View::Book { section, .. } = &self.view else {
+            return None;
+        };
+        let section = *section;
+        match t {
+            Target::PrevItem | Target::NextItem => {
+                let n = self
+                    .open_book_src()
+                    .map_or(0, |b| b.book.sections.len() as u32);
+                let to = if *t == Target::PrevItem {
+                    section.checked_sub(1)
+                } else {
+                    (section + 1 < n).then_some(section + 1)
+                };
+                match to {
+                    Some(sec) if self.set_section(sec, None, 0) => self.policy.view_changed(),
+                    _ => {
+                        logf!("book nav: no such section");
+                        return None;
                     }
-                } else if let (Some(_), Some(first)) =
-                    (self.view.turned_page(t, self.pages()), coalesce::turn_of(t))
-                {
-                    // Fold the already-queued page turns, then render once.
-                    let p0 = self.view.page();
-                    let (delta, n) = drain(self, first);
-                    let p = coalesce::final_page(p0, delta, self.pages());
-                    if n > 1 {
-                        logf!("page turn: coalesced {n} -> page {p}");
-                    }
-                    if p != p0 {
-                        self.view = std::mem::replace(&mut self.view, View::Dashboard).with_page(p);
-                        turned = true;
-                        // Full-cadence page turns never touch the nav cadence.
-                        draw = Some(self.policy.page_turn());
-                    }
-                } else if let Some(v) = self.view.navigate(t, self.pages()) {
-                    if matches!(v, View::Settings { .. }) {
-                        self.leave_reading();
-                        self.hold();
-                    }
-                    self.view = v;
-                    self.policy.view_changed();
-                    draw = Some(Wave::Nav);
                 }
             }
-            None => {}
+            Target::Toc => {
+                self.view = View::Toc {
+                    page: 0,
+                    from: Box::new(self.view.clone()),
+                };
+                self.policy.view_changed();
+            }
+            Target::Note(id) => return self.open_note(id),
+            Target::Back => {
+                self.leave_reading();
+                let v = self.view.navigate(&Target::Back, 1)?;
+                self.close_book();
+                self.rejoin();
+                self.view = v;
+                self.policy.view_changed();
+            }
+            _ => {
+                return match coalesce::turn_of(t) {
+                    Some(_) if is_stale(self.turn_quiet, t_down) => {
+                        logf!("page turn: dropped (touched during redraw)");
+                        None
+                    }
+                    Some(first) => self.book_turn(first, drain).map(|w| (w, true)),
+                    None => self.tap_navigate(t),
+                };
+            }
         }
-        if draw.is_none() && abandoned.is_some() && self.pending.is_none() {
-            draw = Some(Wave::Nav); // clear the abandoned row's busy state
+        Some((Wave::Nav, false))
+    }
+
+    /// The book's contents: an entry jumps to its anchor.
+    fn tap_toc(
+        &mut self,
+        t: &Target,
+        t_down: Instant,
+        now: u64,
+        req: &mut Req,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Redraw {
+        let Target::TocEntry(n) = t else {
+            return self.tap_paged(t, t_down, now, req, drain);
+        };
+        let jump = match (self.open_book_src(), self.view.base()) {
+            (
+                Some(bk),
+                View::Book {
+                    id, rev, origin, ..
+                },
+            ) => bk.book.toc.get(*n as usize).map(|e| {
+                let last = bk.book.sections.len().max(1) as u32 - 1;
+                let a = e.anchor;
+                let section = a.section.min(last);
+                let v = View::Book {
+                    id: id.clone(),
+                    rev: rev.clone(),
+                    section,
+                    page: 0,
+                    origin: *origin,
+                };
+                (v, section, a.block, a.char)
+            }),
+            _ => None,
+        };
+        let Some((v, section, block, char)) = jump else {
+            logf!("toc: no entry {n}");
+            return None;
+        };
+        self.view = v;
+        self.resume = Some(Resume::Anchor {
+            section,
+            block,
+            char,
+        });
+        self.policy.view_changed();
+        Some((Wave::Nav, false))
+    }
+
+    /// A footnote: a note reference inside it follows that note.
+    fn tap_note(
+        &mut self,
+        t: &Target,
+        t_down: Instant,
+        now: u64,
+        req: &mut Req,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Redraw {
+        match t {
+            Target::Note(id) => self.open_note(id),
+            _ => self.tap_paged(t, t_down, now, req, drain),
         }
-        if matches!(self.view, View::Book { .. }) {
-            self.book_hints(&mut req);
+    }
+
+    /// Open footnote `id` of the open book over the current view (Back returns to it).
+    fn open_note(&mut self, id: &str) -> Redraw {
+        if !self
+            .open_book_src()
+            .is_some_and(|b| b.book.notes.iter().any(|x| x.id == id))
+        {
+            logf!("note {id}: not in the book");
+            return None;
         }
-        if let Some(wave) = draw {
-            req.draws.push(Draw::Whole {
-                wave,
-                turned,
-                prefetch_index: true,
-            });
+        self.view = View::Note {
+            id: id.to_string(),
+            page: 0,
+            from: Box::new(self.view.clone()),
+        };
+        self.policy.view_changed();
+        Some((Wave::Nav, false))
+    }
+
+    /// What every view but a book does with the rest: next/prev item (the queue's neighbour),
+    /// then page turns (the queued ones folded in, then one render) and navigation.
+    fn tap_paged(
+        &mut self,
+        t: &Target,
+        t_down: Instant,
+        now: u64,
+        req: &mut Req,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Redraw {
+        if let Target::PrevItem | Target::NextItem = t {
+            let step = if *t == Target::PrevItem { -1 } else { 1 };
+            return match self.neighbour(step, now) {
+                Some(id) => self.open_row(&id, req).map(|w| (w, false)),
+                None => {
+                    logf!("item nav: no neighbour");
+                    None
+                }
+            };
         }
-        req
+        match coalesce::turn_of(t) {
+            Some(_) if is_stale(self.turn_quiet, t_down) => {
+                logf!("page turn: dropped (touched during redraw)");
+                None
+            }
+            Some(first) if self.view.turned_page(t, self.pages()).is_some() => {
+                let p0 = self.view.page();
+                let (delta, n) = drain(self, first);
+                let p = coalesce::final_page(p0, delta, self.pages());
+                if n > 1 {
+                    logf!("page turn: coalesced {n} -> page {p}");
+                }
+                if p == p0 {
+                    return None;
+                }
+                self.view.set_page(p);
+                // Full-cadence page turns never touch the nav cadence.
+                Some((self.policy.page_turn(), true))
+            }
+            _ => self.tap_navigate(t),
+        }
+    }
+
+    /// The view's own navigation for `t` (Settings, Back from a list or a sub-view); entering
+    /// Settings leaves the reading position held.
+    fn tap_navigate(&mut self, t: &Target) -> Redraw {
+        let v = self.view.navigate(t, self.pages())?;
+        if matches!(v, View::Settings { .. }) {
+            self.leave_reading();
+            self.hold();
+        }
+        self.view = v;
+        self.policy.view_changed();
+        Some((Wave::Nav, false))
     }
 
     /// A scheduler tick: battery and refresh start when due, then the tick's redraw.
@@ -1465,15 +1642,16 @@ impl Session {
             });
         }
         logf!("book {id}: open rev {rev} section {section}");
-        self.bk = Some(BookCtx {
-            book,
-            rev: rev.clone(),
+        self.read = Some(Reading {
+            book: Some(BookSrc {
+                book,
+                rev: rev.clone(),
+                queued: HashSet::new(),
+            }),
             sec: None,
             images: HashMap::new(),
             images_for: None,
-            queued: HashSet::new(),
         });
-        self.layout = None;
         self.view = View::Book {
             id,
             rev,
@@ -1486,94 +1664,19 @@ impl Session {
         true
     }
 
-    /// Lay out the open book view's section (reusing a layout for this orientation and preset),
-    /// apply a pending resume anchor to the view's page and clamp it. The page count; `None` when
-    /// the section cannot be read.
-    fn settle_book(&mut self) -> Option<usize> {
-        let View::Book { section, page, .. } = &self.view else {
-            return None;
-        };
-        let (section, mut page) = (*section, *page);
-        let preset = self.prefs.reader_preset();
-        let bk = self.bk.as_mut()?;
-        let fresh = bk.sec.as_ref().is_some_and(|s| {
-            s.section == section
-                && s.layout.orientation() == self.orientation
-                && s.layout.preset() == preset.min(ui::READER_SIZES.len() as u8 - 1)
-        });
-        if !fresh {
-            let sec = self.store.load_section(&bk.book.id, &bk.rev, section)?;
-            if bk.images_for != Some(section) {
-                bk.images = self
-                    .store
-                    .load_section_images(&bk.book.id, &bk.rev, section);
-                bk.images_for = Some(section);
-            }
-            let images = &bk.images;
-            let look = |src: &str| {
-                let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
-                Some(ui::Gray { w, h, data })
-            };
-            let layout = ItemLayout::from_blocks(
-                &self.fonts,
-                &bk.book.title,
-                None,
-                &sec.blocks,
-                self.orientation,
-                preset,
-                &look,
-            );
-            bk.sec = Some(SecLayout { section, layout });
-        }
-        let layout = &bk.sec.as_ref()?.layout;
-        if let Some(Resume::Anchor {
-            section: s,
-            block,
-            char,
-        }) = self.resume
-        {
-            if s == section {
-                page = layout.page_of(block, char);
-                self.resume = None;
-            }
-        }
-        let count = layout.page_count();
-        let page = page.min(count - 1);
-        self.view = std::mem::replace(&mut self.view, View::Dashboard).with_page(page);
-        Some(count)
-    }
-
-    /// The frame of the open book view (its section laid out by [`Session::settle_book`]).
-    fn book_page_frame(&self) -> Frame {
-        let (View::Book { section, page, .. }, Some(bk)) = (&self.view, &self.bk) else {
-            unreachable!("a book view with its context")
-        };
-        let Some(s) = bk.sec.as_ref().filter(|s| s.section == *section) else {
-            unreachable!("section laid out by settle_book")
-        };
-        let n = bk.book.sections.len();
-        let nav = BarNav {
-            prev: *section > 0,
-            next: (*section as usize) + 1 < n,
-            position: Some((*section as usize + 1, n)),
-            progress: Some(bk.percent(*section, &s.layout, *page)),
-        };
-        s.layout.book_frame(&self.fonts, *page, &nav)
-    }
-
     /// Show `section` of the open book at page `fwd` from its start (`back` = None) or `back`
     /// pages before its end; `false` (view unchanged) when the section cannot be read.
     fn set_section(&mut self, section: u32, back: Option<usize>, fwd: usize) -> bool {
         let before = self.view.clone();
         self.resume = None;
-        self.view = std::mem::replace(&mut self.view, View::Dashboard).with_section(section, 0);
-        match self.settle_book() {
+        self.view.set_section(section, 0);
+        match self.settle() {
             Some(count) => {
                 let page = match back {
                     Some(b) => (count - 1).saturating_sub(b),
                     None => fwd.min(count - 1),
                 };
-                self.view = std::mem::replace(&mut self.view, View::Dashboard).with_page(page);
+                self.view.set_page(page);
                 true
             }
             None => {
@@ -1596,7 +1699,7 @@ impl Session {
             return None;
         };
         let (section, page) = (*section, *page);
-        let sections = self.bk.as_ref()?.book.sections.len() as u32;
+        let sections = self.open_book_src()?.book.sections.len() as u32;
         let pages = self.pages();
         let (has_prev, has_next) = (section > 0, section + 1 < sections);
         let possible = if first > 0 {
@@ -1615,7 +1718,7 @@ impl Session {
         let moved = match dest {
             BookTurn::Page(p) if p == page => false,
             BookTurn::Page(p) => {
-                self.view = std::mem::replace(&mut self.view, View::Dashboard).with_page(p);
+                self.view.set_page(p);
                 true
             }
             BookTurn::Next(off) => self.set_section(section + 1, None, off),
@@ -1628,7 +1731,10 @@ impl Session {
     /// Queue the image fetch for the open section when it is opened and again when its last two
     /// pages are reached (the worker fetches it plus one ahead and dedups).
     fn book_hints(&mut self, req: &mut Req) {
-        let Some(count) = self.settle_book() else {
+        if !matches!(self.view, View::Book { .. }) {
+            return;
+        }
+        let Some(count) = self.settle() else {
             return;
         };
         let View::Book {
@@ -1642,7 +1748,7 @@ impl Session {
             return;
         };
         let (id, rev, section, page) = (id.clone(), rev.clone(), *section, *page);
-        let Some(bk) = self.bk.as_mut() else {
+        let Some(bk) = self.read.as_mut().and_then(|r| r.book.as_mut()) else {
             return;
         };
         let has = |s: u32| {
@@ -1679,7 +1785,10 @@ impl Session {
             return false;
         };
         let (id, rev, section) = (id.clone(), rev.clone(), *section);
-        let Some(bk) = self.bk.as_ref() else {
+        let Some(r) = self.read.as_ref() else {
+            return false;
+        };
+        let Some(bk) = &r.book else {
             return false;
         };
         let want = bk
@@ -1687,19 +1796,19 @@ impl Session {
             .sections
             .get(section as usize)
             .map_or(0, |i| i.images as usize);
-        if bk.images_for != Some(section) || bk.images.len() >= want {
+        if r.images_for != Some(section) || r.images.len() >= want {
             return false;
         }
         let fresh = self.store.load_section_images(&id, &rev, section);
-        if fresh.len() <= bk.images.len() {
+        if fresh.len() <= r.images.len() {
             return false;
         }
         self.hold();
-        if let Some(bk) = self.bk.as_mut() {
-            bk.images = fresh;
-            bk.sec = None;
+        if let Some(r) = self.read.as_mut() {
+            r.images = fresh;
+            r.sec = None;
         }
-        self.settle_book();
+        self.settle();
         true
     }
 }
@@ -1715,6 +1824,13 @@ pub fn state_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Session {
+        /// The open item's or book's laid-out section.
+        fn layout(&self) -> Option<&ItemLayout> {
+            self.read.as_ref()?.sec.as_ref().map(|s| &s.layout)
+        }
+    }
     use crate::sysops::tests::Fake;
     use screen::UpdateMode;
 
@@ -1944,24 +2060,18 @@ mod tests {
             .collect();
         let body = serde_json::json!({"id": "long", "title": "t", "blocks": blocks}).to_string();
         s.cache.write(&item_key("long"), &body).unwrap();
-        let item = s.open_cached("long").unwrap();
-        s.open_item(item.clone());
-        assert!(s.layout.is_none(), "an open drops the layout");
+        let (item, images) = s.open_cached("long").unwrap();
+        s.open_item(item.clone(), images.clone());
+        assert!(s.layout().is_none(), "an open drops the layout");
         s.render(0);
         let pages = s.pages();
         assert!(pages > 1, "multi-page fixture");
-        assert_eq!(
-            s.layout.as_ref().unwrap().orientation(),
-            Orientation::Portrait
-        );
+        assert_eq!(s.layout().unwrap().orientation(), Orientation::Portrait);
         // Rotation: page 0 and a layout for the new orientation; the frame matches a fresh render.
         s.orientation = Orientation::Landscape;
-        s.view = std::mem::replace(&mut s.view, View::Dashboard).first_page();
+        s.view.first_page();
         s.render(0);
-        assert_eq!(
-            s.layout.as_ref().unwrap().orientation(),
-            Orientation::Landscape
-        );
+        assert_eq!(s.layout().unwrap().orientation(), Orientation::Landscape);
         let f = s.frame.as_ref().unwrap();
         assert_eq!(f.orientation, Orientation::Landscape);
         let fresh = ui::ItemLayout::new(
@@ -1983,11 +2093,11 @@ mod tests {
         assert_eq!(f.surface.data(), fresh.surface.data());
         assert_eq!(f.pages, fresh.pages);
         // Opening again (even the same id) rebuilds.
-        s.open_item(item);
-        assert!(s.layout.is_none());
+        s.open_item(item, images);
+        assert!(s.layout().is_none());
         s.view = View::Dashboard;
         s.render(0);
-        assert!(s.layout.is_none(), "leaving the item frees it");
+        assert!(s.layout().is_none(), "leaving the item frees it");
     }
 
     #[test]
@@ -2164,7 +2274,7 @@ mod tests {
         // From an item on page 1: Back returns to that very page.
         cache_index(s, 3, |_| None);
         open(s, "e01");
-        s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(1);
+        s.view.set_page(1);
         let before = s.view.clone();
         s.on_tap(Some(&Target::Settings), now, 0, no_drain);
         assert!(matches!(s.view, View::Settings { .. }));
@@ -2329,14 +2439,14 @@ mod tests {
         let stale = s.stale_after();
         assert_eq!(stale, 3600);
         let tap = |s: &mut Session, t: Target| s.on_tap(Some(&t), now, 0, no_drain);
-        let r = tap(s, Target::SetReaderSize(2));
+        let r = tap(s, Target::Set(Setting::ReaderSize(2)));
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
-        tap(s, Target::SetDensity(0));
-        tap(s, Target::SetRefresh(0));
-        tap(s, Target::SetSuspend(false));
-        tap(s, Target::SetUsbMode(1));
+        tap(s, Target::Set(Setting::Density(0)));
+        tap(s, Target::Set(Setting::Refresh(0)));
+        tap(s, Target::Set(Setting::Suspend(false)));
+        tap(s, Target::Set(Setting::UsbMode(1)));
         assert_eq!(s.settings_input().burn_style, 0, "default Arc");
-        let r = tap(s, Target::SetBurnStyle(2));
+        let r = tap(s, Target::Set(Setting::BurnStyle(2)));
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
         assert_eq!(s.dashboard_input(0).burn_style, ui::BurnStyle::Bars);
         let launch_usb = s.cfg.usb;
@@ -2352,10 +2462,10 @@ mod tests {
             "the running session keeps its launch USB mode"
         );
         // Out-of-range indices change nothing.
-        tap(s, Target::SetReaderSize(3));
-        tap(s, Target::SetRefresh(3));
-        tap(s, Target::SetUsbMode(2));
-        let r = tap(s, Target::SetBurnStyle(3));
+        tap(s, Target::Set(Setting::ReaderSize(3)));
+        tap(s, Target::Set(Setting::Refresh(3)));
+        tap(s, Target::Set(Setting::UsbMode(2)));
+        let r = tap(s, Target::Set(Setting::BurnStyle(3)));
         assert!(r.draws.is_empty(), "out of range burn style");
         assert_eq!(s.prefs.burn_style, Some(2));
         assert_eq!(s.prefs.reader_size, Some(2));
@@ -2380,9 +2490,9 @@ mod tests {
             (2, 0, 0, false, 1)
         );
         // The orientation segment and the shared handlers work from Settings.
-        tap(s, Target::SetOrientation(1));
+        tap(s, Target::Set(Setting::Orientation(1)));
         assert_eq!(s.orientation, Orientation::Landscape);
-        let r = tap(s, Target::SetOrientation(1));
+        let r = tap(s, Target::Set(Setting::Orientation(1)));
         assert!(r.draws.is_empty(), "already landscape");
         tap(s, Target::Light(2));
         assert_eq!(s.light.selected(), 2);
@@ -2619,7 +2729,7 @@ mod tests {
 
     /// The (block, char) anchor of the open item's page `p` in its live layout.
     fn anchor_at(s: &Session, p: usize) -> (u32, u32) {
-        s.layout.as_ref().expect("layout").anchor_of(p)
+        s.layout().expect("layout").anchor_of(p)
     }
 
     fn note_anchor_of(s: &Session, id: &str) -> (u32, u32) {
@@ -2639,7 +2749,7 @@ mod tests {
             s.render(wall);
             assert!(s.pages() > 5, "multi-page fixture");
             assert_eq!(item_page(s), 0, "no memory yet: page 0");
-            s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(3);
+            s.view.set_page(3);
             let a3 = anchor_at(s, 3);
             // Back records the anchor; a reopen in the same session restores its page.
             s.on_tap(Some(&Target::Back), now, wall, no_drain);
@@ -2648,7 +2758,7 @@ mod tests {
             s.render(wall);
             assert_eq!(item_page(s), 3);
             // Turning pages inside the item writes nothing: the file still has page 3's anchor.
-            s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(5);
+            s.view.set_page(5);
             let on_disk = State::load(&t.dir.join("state.json")).0;
             let d = on_disk.prefs.note_anchor("long").unwrap();
             assert_eq!((d.block, d.char), a3);
@@ -2662,7 +2772,7 @@ mod tests {
             s.on_tap(Some(&Target::Back), now, wall, no_drain);
             s.render(wall);
             assert_eq!(item_page(s), 5);
-            s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(4);
+            s.view.set_page(4);
             let a4 = anchor_at(s, 4);
             s.on_exit();
             assert_eq!(note_anchor_of(s, "long"), a4);
@@ -2690,7 +2800,7 @@ mod tests {
         s.queue_tab = QueueId::Works;
         s.on_tap(Some(&Target::ReadingRow("a".into())), now, wall, no_drain);
         s.render(wall);
-        s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(2);
+        s.view.set_page(2);
         let a2 = anchor_at(s, 2);
         s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
         assert_eq!(item_id(s), "b");
@@ -2701,22 +2811,27 @@ mod tests {
         assert_eq!((item_id(s), item_page(s)), ("a", 2));
         // Rotation records the anchor under the orientation that paginated it, and the new
         // layout lands on the page holding it.
-        s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(4);
+        s.view.set_page(4);
         let a4 = anchor_at(s, 4);
         s.on_tap(Some(&Target::Rotate), now, wall, no_drain);
         assert_eq!(s.orientation, Orientation::Landscape);
         assert_eq!(note_anchor_of(s, "a"), a4);
         s.render(wall);
-        let l = s.layout.as_ref().unwrap();
+        let l = s.layout().unwrap();
         assert_eq!(l.orientation(), Orientation::Landscape);
         assert_eq!(item_page(s), l.page_of(a4.0, a4.1));
         // A text size change (Settings) keeps the position too.
         let land = anchor_at(s, item_page(s));
         s.on_tap(Some(&Target::Settings), now, wall, no_drain);
-        s.on_tap(Some(&Target::SetReaderSize(2)), now, wall, no_drain);
+        s.on_tap(
+            Some(&Target::Set(Setting::ReaderSize(2))),
+            now,
+            wall,
+            no_drain,
+        );
         s.on_tap(Some(&Target::Back), now, wall, no_drain);
         s.render(wall);
-        let l = s.layout.as_ref().unwrap();
+        let l = s.layout().unwrap();
         assert_eq!(l.preset(), 2);
         assert_eq!(item_page(s), l.page_of(land.0, land.1));
         assert_eq!(l.anchor_of(item_page(s)).0, land.0, "same block");
@@ -2780,7 +2895,7 @@ mod tests {
         s.prefs.reader_size = Some(2);
         open(s, "long");
         s.render(wall);
-        let l = s.layout.as_ref().unwrap();
+        let l = s.layout().unwrap();
         assert_eq!(item_page(s), l.page_of(a3.0, a3.1));
     }
 
@@ -2828,23 +2943,42 @@ mod tests {
         );
     }
 
+    /// The one freshness test clamps the preset: a layout built for an out-of-range preset (built
+    /// as the last size) is fresh for it, so the position reads from it.
+    #[test]
+    fn freshness_clamps_the_preset_once() {
+        let mut t = session("freshclamp");
+        let s = &mut t.s;
+        cache_item(s, "a");
+        let (item, images) = s.open_cached("a").unwrap();
+        s.open_item(item, images);
+        s.prefs.reader_size = Some(9);
+        s.render(0);
+        let last = (ui::READER_SIZES.len() - 1) as u8;
+        assert_eq!(s.layout().unwrap().preset(), last);
+        let r = s.read.as_ref().unwrap();
+        assert!(r.fresh(0, s.orientation, 9).is_some());
+        assert!(r.fresh(0, s.orientation, last - 1).is_none());
+        assert!(s.position().is_some());
+    }
+
     #[test]
     fn reader_preset_change_rebuilds_the_layout() {
         let mut t = session("preset");
         let s = &mut t.s;
         let now = Instant::now();
         cache_item(s, "a");
-        let item = s.open_cached("a").unwrap();
-        s.open_item(item);
+        let (item, images) = s.open_cached("a").unwrap();
+        s.open_item(item, images.clone());
         s.render(0);
-        assert_eq!(s.layout.as_ref().unwrap().preset(), 1);
+        assert_eq!(s.layout().unwrap().preset(), 1);
         // Through Settings and back: the preset changed, so the layout is rebuilt for it.
         s.on_tap(Some(&Target::Settings), now, 0, no_drain);
-        s.on_tap(Some(&Target::SetReaderSize(2)), now, 0, no_drain);
+        s.on_tap(Some(&Target::Set(Setting::ReaderSize(2))), now, 0, no_drain);
         s.on_tap(Some(&Target::Back), now, 0, no_drain);
         assert!(matches!(s.view, View::Item { .. }));
         s.render(0);
-        assert_eq!(s.layout.as_ref().unwrap().preset(), 2);
+        assert_eq!(s.layout().unwrap().preset(), 2);
     }
 
     #[test]
@@ -3096,12 +3230,12 @@ mod tests {
     }
 
     fn goto_page(s: &mut Session, p: usize) {
-        s.view = std::mem::replace(&mut s.view, View::Dashboard).with_page(p);
+        s.view.set_page(p);
         s.render(now_secs());
     }
 
     fn sec_layout(s: &Session) -> &ItemLayout {
-        &s.bk.as_ref().unwrap().sec.as_ref().unwrap().layout
+        s.layout().unwrap()
     }
 
     /// A 3-section book `bk1` (40, 1 and 40 paragraphs) and its session, opened.
@@ -3146,7 +3280,7 @@ mod tests {
                 page: 0
             }
         );
-        assert!(s.bk.is_none());
+        assert!(s.open_book_src().is_none());
     }
 
     #[test]
@@ -3387,7 +3521,7 @@ mod tests {
             let (_, b, c, _) = s.position().unwrap();
             // Size change through Settings, then rotation, then back to the book.
             tap(s, Target::Settings);
-            tap(s, Target::SetReaderSize(2));
+            tap(s, Target::Set(Setting::ReaderSize(2)));
             tap(s, Target::Back);
             assert_eq!(sec_layout(s).preset(), 2);
             let p = at(s).1;
@@ -3514,17 +3648,13 @@ mod tests {
         open(s, "long");
         s.render(now_secs());
         goto_page(s, 4);
-        let expect = frac_percent(s.layout.as_ref().unwrap().progress(4));
+        let expect = frac_percent(s.layout().unwrap().progress(4));
         assert!(expect > 0);
         let nav = BarNav {
             progress: Some(expect),
             ..BarNav::default()
         };
-        let fresh = s
-            .layout
-            .as_ref()
-            .unwrap()
-            .page_frame(&s.fonts, 4, false, &nav);
+        let fresh = s.layout().unwrap().page_frame(&s.fonts, 4, false, &nav);
         assert_eq!(
             s.frame.as_ref().unwrap().surface.data(),
             fresh.surface.data()

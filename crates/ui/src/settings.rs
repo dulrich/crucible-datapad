@@ -4,7 +4,9 @@
 use crate::canvas::Canvas;
 use crate::controls::seg_control;
 use crate::text::{Fonts, Weight};
-use crate::{BurnStyle, Frame, Orientation, Target, DENSITIES, READER_SIZES, REFRESH_CHOICES_MIN};
+use crate::{
+    BurnStyle, Frame, Orientation, Setting, Target, DENSITIES, READER_SIZES, REFRESH_CHOICES_MIN,
+};
 use screen::Rect;
 
 const M: i32 = 40;
@@ -99,7 +101,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             vec!["Portrait", "Landscape"],
             vec![28.0; 2],
             sel(input.orientation),
-            Box::new(Target::SetOrientation),
+            Box::new(|i| Target::Set(Setting::Orientation(i))),
         ),
         (
             "Reader text size",
@@ -107,7 +109,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             READER_SIZES.to_vec(),
             vec![24.0, 30.0, 38.0],
             sel(input.reader_size),
-            Box::new(Target::SetReaderSize),
+            Box::new(|i| Target::Set(Setting::ReaderSize(i))),
         ),
         (
             "Dashboard list density",
@@ -115,7 +117,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             DENSITIES.to_vec(),
             vec![28.0; 2],
             sel(input.density),
-            Box::new(Target::SetDensity),
+            Box::new(|i| Target::Set(Setting::Density(i))),
         ),
         (
             "Token burn style",
@@ -123,7 +125,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             BurnStyle::LABELS.to_vec(),
             vec![28.0; 3],
             sel(input.burn_style),
-            Box::new(Target::SetBurnStyle),
+            Box::new(|i| Target::Set(Setting::BurnStyle(i))),
         ),
         (
             "Refresh interval",
@@ -131,7 +133,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             refresh,
             vec![28.0; 3],
             sel(input.refresh),
-            Box::new(Target::SetRefresh),
+            Box::new(|i| Target::Set(Setting::Refresh(i))),
         ),
         (
             "Suspend while away",
@@ -139,7 +141,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             vec!["Off", "On"],
             vec![28.0; 2],
             suspend,
-            Box::new(|i| Target::SetSuspend(i == 1)),
+            Box::new(|i| Target::Set(Setting::Suspend(i == 1))),
         ),
         (
             "USB mode",
@@ -147,7 +149,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             vec!["Button", "Handback"],
             vec![28.0; 2],
             sel(input.usb_mode),
-            Box::new(Target::SetUsbMode),
+            Box::new(|i| Target::Set(Setting::UsbMode(i))),
         ),
     ];
 
@@ -218,7 +220,7 @@ mod tests {
                 assert!(r.x >= 32 && r.y >= 32, "{o:?} {t:?} {r:?}");
                 assert!(r.x + r.w as i32 <= w - 32, "{o:?} {t:?} {r:?}");
                 assert!(r.y + r.h as i32 <= h - 32, "{o:?} {t:?} {r:?}");
-                if matches!(t, Target::SetBurnStyle(_)) {
+                if matches!(t, Target::Set(Setting::BurnStyle(_))) {
                     burn += 1;
                 }
                 let (cx, cy) = (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);

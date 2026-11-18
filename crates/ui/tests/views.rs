@@ -3,7 +3,7 @@ mod common;
 use common::{center, hash, ids, idx_feed, tab_input, L, P};
 use ui::{
     bookshelf_index, dashboard, hit_test, reading_index, BarNav, Fonts, Frame, IndexMarks,
-    ItemLayout, QueueId, Target,
+    ItemLayout, QueueId, Setting, Target,
 };
 
 // ---- WP-4: queue index, Bookshelf, reader control bar, Settings ----
@@ -229,13 +229,16 @@ fn settings_segments_emit_their_indices_in_both_orientations() {
     let expect: Vec<Target> = (0..5)
         .map(Target::AwayMode)
         .chain((0..3).map(Target::Light))
-        .chain((0..2).map(Target::SetOrientation))
-        .chain((0..3).map(Target::SetReaderSize))
-        .chain((0..2).map(Target::SetDensity))
-        .chain((0..3).map(Target::SetBurnStyle))
-        .chain((0..3).map(Target::SetRefresh))
-        .chain([Target::SetSuspend(false), Target::SetSuspend(true)])
-        .chain((0..2).map(Target::SetUsbMode))
+        .chain((0..2).map(|i| Target::Set(Setting::Orientation(i))))
+        .chain((0..3).map(|i| Target::Set(Setting::ReaderSize(i))))
+        .chain((0..2).map(|i| Target::Set(Setting::Density(i))))
+        .chain((0..3).map(|i| Target::Set(Setting::BurnStyle(i))))
+        .chain((0..3).map(|i| Target::Set(Setting::Refresh(i))))
+        .chain([
+            Target::Set(Setting::Suspend(false)),
+            Target::Set(Setting::Suspend(true)),
+        ])
+        .chain((0..2).map(|i| Target::Set(Setting::UsbMode(i))))
         .collect();
     for o in [P, L] {
         let fr = ui::settings(&f, &common::settings_input(), o);
