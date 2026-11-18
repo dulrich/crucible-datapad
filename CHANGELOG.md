@@ -4,6 +4,14 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.8.0 — 2026-11-17
+
+- datapad: converted books open in datapad itself. The Bookshelf joins the exporter's books list to the Kindle's library by file name; a converted book opens in datapad, and anything else (dictionaries, books not yet converted) still hands off to the stock reader. A book's first open downloads its text in one Wi-Fi window and keeps it in `/mnt/us/datapad/books/` (at most 256 MiB, least recently read books removed first); its pictures are fetched a section at a time as you read.
+- datapad: in a book, page turns cross from one section into the next, the bar has ‹ Section, Contents, Settings and Section ›, the contents page jumps to any chapter, and a footnote mark opens its note on its own page, with Back to the same page. Italics are drawn in Inter Italic.
+- datapad: books and notes reopen at the same text after a change of orientation or text size, not only on the same page as before. Progress shows as a percentage in the reader, on the queue and list rows, and on the Bookshelf. `state.json` gains `books`, `notes` and `last_read`; page positions saved by 0.7.x are kept until each item is next opened.
+- datapad-feed: serves the EPUB library in `~/books/epub` (`--books DIR`) at `/books/index.json`, `/books/<id>/<rev>/book.json`, `/books/<id>/<rev>/<n>.json` and `/books/<id>/<rev>/img/<n>.pgm`, under the existing token. Books are split into sections of at most 40,000 characters and 24 images, footnotes are collected into the manifest, and 1-px rule images are dropped. A missing or unreadable library serves an empty list and never stops the notes. New `probe-books` prints per-book counts and parse errors. The markdown exporter now keeps `*italic*` spans.
+- scripts: `scripts/ebooks-ingest.sh` copies DRM-free originals from a mounted Kindle's `dedrm/` and `documents/` (or a directory) into `notes-repo/ebooks/originals/` and converts each new one to EPUB with Calibre and KFX Input. It never commits.
+
 ## 0.7.0 — 2026-11-17
 
 - datapad: the dashboard is laid out around reading. A tab bar holds Today, Works, Backlog and Bookshelf, each with its count, over one paged list (title, publication, minutes). Tapping a tab selects it; tapping the selected tab, or "open list", opens that queue.
