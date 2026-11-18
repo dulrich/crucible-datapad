@@ -12,6 +12,8 @@ pub enum Weight {
     Regular,
     Medium,
     Bold,
+    /// Inter Italic (upstream 4.1 italic OTF, subset). Bold-italic draws Bold.
+    Italic,
 }
 
 /// What to do with a character the face has no glyph for (it would draw as the missing-glyph box).
@@ -24,12 +26,32 @@ pub enum UnsupportedGlyphs {
     Keep,
 }
 
+/// A styled text run for [`Fonts::wrap_tagged`]: `text` whose first char sits at char offset
+/// `src` of its source text, drawn in `w`, carrying an opaque `tag` (0 = none).
+#[derive(Clone, Copy, Debug)]
+pub struct Run<'a> {
+    pub text: &'a str,
+    pub w: Weight,
+    pub src: u32,
+    pub tag: u32,
+}
+
+/// One wrapped line: `(text, weight, tag)` pieces and the half-open source char range
+/// `[start, end)` it covers (collapsed whitespace and stripped glyphs fall between lines).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrapLine {
+    pub pieces: Vec<(String, Weight, u32)>,
+    pub start: u32,
+    pub end: u32,
+}
+
 type GlyphCache = RefCell<HashMap<(Weight, u32, char), (Metrics, Vec<u8>)>>;
 
 pub struct Fonts {
     regular: Font,
     medium: Font,
     bold: Font,
+    italic: Font,
     /// Rasterized glyphs keyed by (weight, px bits, char). Single-threaded session use only.
     cache: GlyphCache,
     unsupported: UnsupportedGlyphs,
@@ -46,6 +68,7 @@ impl Fonts {
             regular: load(include_bytes!("../fonts/Inter-Regular.otf")),
             medium: load(include_bytes!("../fonts/Inter-Medium.otf")),
             bold: load(include_bytes!("../fonts/Inter-Bold.otf")),
+            italic: load(include_bytes!("../fonts/Inter-Italic.otf")),
             cache: RefCell::new(HashMap::new()),
             unsupported: UnsupportedGlyphs::Strip,
         }
@@ -85,6 +108,7 @@ impl Fonts {
             Weight::Regular => &self.regular,
             Weight::Medium => &self.medium,
             Weight::Bold => &self.bold,
+            Weight::Italic => &self.italic,
         }
     }
 
@@ -165,45 +189,95 @@ impl Fonts {
         px: f32,
         max_w: i32,
     ) -> Vec<Vec<(String, Weight)>> {
-        type Cs = Vec<(char, Weight)>;
+        let tagged: Vec<Run> = runs
+            .iter()
+            .map(|&(text, w)| Run {
+                text,
+                w,
+                src: 0,
+                tag: 0,
+            })
+            .collect();
+        self.wrap_tagged(&tagged, px, max_w)
+            .into_iter()
+            .map(|l| l.pieces.into_iter().map(|(t, w, _)| (t, w)).collect())
+            .collect()
+    }
+
+    /// [`Fonts::wrap_runs`] over [`Run`]s that carry a source offset and a tag. Every output line
+    /// reports the source range it covers, taken from the offsets of its first and last non-space
+    /// characters (never from re-counting the wrapped text); pieces split on weight and tag.
+    pub fn wrap_tagged(&self, runs: &[Run], px: f32, max_w: i32) -> Vec<WrapLine> {
+        /// Marks the synthetic space joining two words (it has no source offset).
+        const SYNTH: u32 = u32::MAX;
+        #[derive(Clone, Copy)]
+        struct C {
+            ch: char,
+            w: Weight,
+            tag: u32,
+            src: u32,
+        }
+        type Cs = Vec<C>;
         let mut words: Vec<Cs> = Vec::new();
         let mut word: Cs = Vec::new();
-        for (t, w) in runs {
-            for ch in t.chars() {
+        for r in runs {
+            for (i, ch) in r.text.chars().enumerate() {
                 if ch.is_whitespace() {
                     if !word.is_empty() {
                         words.push(std::mem::take(&mut word));
                     }
-                } else if self.supported(*w, ch) {
-                    word.push((ch, *w));
+                } else if self.supported(r.w, ch) {
+                    word.push(C {
+                        ch,
+                        w: r.w,
+                        tag: r.tag,
+                        src: r.src + i as u32,
+                    });
                 }
             }
         }
         if !word.is_empty() {
             words.push(word);
         }
-        let to_runs = |cs: &Cs| -> Vec<(String, Weight)> {
-            let mut out: Vec<(String, Weight)> = Vec::new();
-            for &(c, w) in cs {
-                match out.last_mut() {
-                    Some((t, lw)) if *lw == w => t.push(c),
-                    _ => out.push((c.to_string(), w)),
+        let to_line = |cs: &Cs| -> WrapLine {
+            let mut pieces: Vec<(String, Weight, u32)> = Vec::new();
+            for c in cs {
+                match pieces.last_mut() {
+                    Some((t, lw, lt)) if *lw == c.w && *lt == c.tag => t.push(c.ch),
+                    _ => pieces.push((c.ch.to_string(), c.w, c.tag)),
                 }
             }
-            out
+            let start = cs.iter().find(|c| c.src != SYNTH).map_or(0, |c| c.src);
+            let end = cs
+                .iter()
+                .rev()
+                .find(|c| c.src != SYNTH)
+                .map_or(0, |c| c.src + 1);
+            WrapLine { pieces, start, end }
         };
         let width = |cs: &Cs| -> i32 {
-            to_runs(cs)
-                .iter()
-                .map(|(t, w)| self.measure(*w, t, px))
-                .sum()
+            let mut runs: Vec<(String, Weight)> = Vec::new();
+            for c in cs {
+                match runs.last_mut() {
+                    Some((t, lw)) if *lw == c.w => t.push(c.ch),
+                    _ => runs.push((c.ch.to_string(), c.w)),
+                }
+            }
+            runs.iter().map(|(t, w)| self.measure(*w, t, px)).sum()
         };
-        let mut lines: Vec<Vec<(String, Weight)>> = Vec::new();
+        let mut lines: Vec<WrapLine> = Vec::new();
         let mut cur: Cs = Vec::new();
         for word in words {
             let mut cand = cur.clone();
-            if let Some(&(_, w)) = cand.last() {
-                cand.push((' ', w));
+            if let Some(&l) = cand.last() {
+                // The joining space belongs to a tagged span only when the span continues.
+                let tag = if word[0].tag == l.tag { l.tag } else { 0 };
+                cand.push(C {
+                    ch: ' ',
+                    src: SYNTH,
+                    tag,
+                    ..l
+                });
             }
             cand.extend(word.iter().copied());
             if width(&cand) <= max_w {
@@ -211,21 +285,21 @@ impl Fonts {
                 continue;
             }
             if !cur.is_empty() {
-                lines.push(to_runs(&std::mem::take(&mut cur)));
+                lines.push(to_line(&std::mem::take(&mut cur)));
             }
             let mut piece: Cs = Vec::new();
-            for &(ch, w) in &word {
-                piece.push((ch, w));
+            for &c in &word {
+                piece.push(c);
                 if width(&piece) > max_w && piece.len() > 1 {
                     piece.pop();
-                    lines.push(to_runs(&std::mem::take(&mut piece)));
-                    piece.push((ch, w));
+                    lines.push(to_line(&std::mem::take(&mut piece)));
+                    piece.push(c);
                 }
             }
             cur = piece;
         }
         if !cur.is_empty() {
-            lines.push(to_runs(&cur));
+            lines.push(to_line(&cur));
         }
         lines
     }
@@ -367,6 +441,18 @@ mod tests {
                 ("bold".to_string(), Weight::Bold)
             ]]
         );
+    }
+
+    #[test]
+    fn embedded_italic_face_is_live() {
+        let f = Fonts::embedded();
+        // Inter's italic keeps the upright advances, so the proof is in the ink.
+        let draw = |w| {
+            let mut s = Surface::new(300, 60, 255);
+            f.draw(&mut s, w, "fig", 30.0, 5, 40, 0);
+            s.to_pgm_bytes()
+        };
+        assert_ne!(draw(Weight::Regular), draw(Weight::Italic));
     }
 
     #[test]

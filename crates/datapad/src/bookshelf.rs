@@ -183,6 +183,7 @@ pub fn parse(out: &str) -> Vec<BookEntry> {
                 path,
                 last_access: f[3].trim().parse().ok(),
                 percent,
+                book: None,
             })
         })
         .collect()

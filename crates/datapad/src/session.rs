@@ -276,6 +276,7 @@ impl Session {
                 prev: i > 0,
                 next: i + 1 < order.len(),
                 position: Some((i + 1, order.len())),
+                progress: None,
             },
             None => ItemNav::default(),
         }
@@ -311,6 +312,7 @@ impl Session {
             self.orientation,
             &self.read_set(),
             self.pending.as_deref(),
+            &std::collections::HashMap::new(),
         )
     }
 
@@ -371,6 +373,7 @@ impl Session {
             daily: self.daily_feed(now),
             reading: self.reading_feed(now),
             bookshelf: self.books.clone(),
+            progress: std::collections::HashMap::new(),
             queue_tab: self.queue_tab,
             density: self.prefs.density_preset(),
             light: self.light.selected(),

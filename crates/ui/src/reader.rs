@@ -1,14 +1,14 @@
 //! Reading index (paginated list of items) and the item reader (paginated block model).
 
 use crate::controls::{outline_button, settings_button_sized};
-use crate::text::{Fonts, Weight};
+use crate::text::{Fonts, Run, Weight};
 use crate::{
     frame_rect, queue_entries, size, BookEntry, Feed, Frame, Orientation, QueueId, Target,
     READER_SIZES,
 };
-use feeds::models::{Block, BlockKind, ReadingEntry, ReadingIndex, ReadingItem};
+use feeds::models::{Block, BlockKind, Note, ReadingEntry, ReadingIndex, ReadingItem, TocEntry};
 use screen::{Rect, Surface};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const M: i32 = 40;
 const BODY_TOP: i32 = 170;
@@ -113,6 +113,8 @@ enum Footer<'a> {
     Pager,
     /// The item control bar (inside the same `BODY_FOOT` band).
     Bar(&'a ItemNav),
+    /// The book control bar: section buttons, Contents, Settings.
+    Book(&'a BookNav),
 }
 
 /// Item navigation state for the reader control bar: which neighbours exist, and where the open
@@ -125,6 +127,24 @@ pub struct ItemNav {
     pub next: bool,
     /// (1-based index, total), shown as "item 3 of 98" beside the title.
     pub position: Option<(usize, usize)>,
+    /// Percent read, 0..=100, drawn after the position in the chrome header; `None` draws nothing.
+    pub progress: Option<u8>,
+}
+
+/// Book reader bar state. The page-zone taps stay `Target::PrevPage`/`NextPage` (the session
+/// crosses a section boundary when the page index runs off either end); the bar's section
+/// buttons emit `Target::PrevItem`/`NextItem` (previous/next section) and are disabled when the
+/// matching flag is false.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BookNav {
+    /// A previous section exists.
+    pub prev_section: bool,
+    /// A next section exists.
+    pub next_section: bool,
+    /// Section label such as `3/12`, drawn as `section 3/12` beside the title.
+    pub label: String,
+    /// Percent read of the whole book, drawn after the label; `None` draws nothing.
+    pub progress: Option<u8>,
 }
 
 /// Bar geometry: buttons are 76 px tall, 16 px below the band's top edge.
@@ -145,6 +165,7 @@ fn chrome(
     count: usize,
     mark: Option<bool>,
     footer: Footer,
+    sub: Option<&str>,
 ) -> Vec<(Rect, Target)> {
     let back = Rect::new(M, 40, 200, 80);
     frame_rect(s, back, 3, 0);
@@ -154,14 +175,9 @@ fn chrome(
         None => 600,
     };
     let t = f.ellipsize(Weight::Medium, header, 26.0, hdr_w);
-    let position = match footer {
-        Footer::Bar(nav) => nav.position,
-        Footer::Pager => None,
-    };
-    if let Some((n, total)) = position {
+    if let Some(pos) = sub {
         f.draw(s, Weight::Medium, &t, 26.0, M + 230, 76, 0x50);
-        let pos = format!("item {n} of {total}");
-        f.draw(s, Weight::Regular, &pos, 22.0, M + 230, 108, 0x70);
+        f.draw(s, Weight::Regular, pos, 22.0, M + 230, 108, 0x70);
     } else {
         f.draw(s, Weight::Medium, &t, 26.0, M + 230, 90, 0x50);
     }
@@ -225,6 +241,54 @@ fn chrome(
                 nav.next.then_some(Target::NextItem),
             ));
         }
+        Footer::Book(nav) => {
+            let by = g.h - BODY_FOOT;
+            s.fill_rect(Rect::new(M, by, (g.w - 2 * M) as u32, 2), 0xB0);
+            let y = by + 16;
+            let (bw, cw, sw, gap) = (170, 160, BAR_SETTINGS_W, 10);
+            bar_targets.extend(outline_button(
+                s,
+                f,
+                Rect::new(M, y, bw as u32, BAR_BTN_H as u32),
+                "‹ Section",
+                26.0,
+                nav.prev_section.then_some(Target::PrevItem),
+            ));
+            bar_targets.extend(outline_button(
+                s,
+                f,
+                Rect::new(M + bw + gap, y, cw as u32, BAR_BTN_H as u32),
+                "Contents",
+                26.0,
+                Some(Target::Toc),
+            ));
+            bar_targets.extend(settings_button_sized(
+                s,
+                f,
+                M + bw + gap + cw + gap,
+                y,
+                sw,
+                BAR_BTN_H,
+            ));
+            let w = f.measure(Weight::Medium, &label, 30.0);
+            f.draw(
+                s,
+                Weight::Medium,
+                &label,
+                30.0,
+                (M + bw + cw + sw + 3 * gap + g.w - M - bw) / 2 - w / 2,
+                y + BAR_BTN_H / 2 + 10,
+                0,
+            );
+            bar_targets.extend(outline_button(
+                s,
+                f,
+                Rect::new(g.w - M - bw, y, bw as u32, BAR_BTN_H as u32),
+                "Section ›",
+                26.0,
+                nav.next_section.then_some(Target::NextItem),
+            ));
+        }
     }
     let third = (g.w / 3) as u32;
     let body_h = (g.h - BODY_TOP) as u32;
@@ -286,7 +350,17 @@ fn index_frame(
     let count = starts.len();
     let page = page.min(count - 1);
     let end = starts.get(page + 1).copied().unwrap_or(rows_in.len());
-    let mut targets = chrome(g, fonts, &mut s, header, page, count, None, Footer::Pager);
+    let mut targets = chrome(
+        g,
+        fonts,
+        &mut s,
+        header,
+        page,
+        count,
+        None,
+        Footer::Pager,
+        None,
+    );
     // Row targets are checked before the page zones (first match wins).
     let mut rows = Vec::new();
     match blank {
@@ -377,7 +451,9 @@ fn index_frame(
 /// empty list). Items whose id is in `read` (locally marked read) are omitted from the list, the
 /// count and the page count.
 /// The row of `pending` (an open waiting on a fetch) is drawn busy: filled black with inverted text
-/// and a `loading…` marker on its meta line.
+/// and a `loading…` marker on its meta line. A row whose id is in `progress` (item id → percent)
+/// ends its meta line with `NN%`.
+#[allow(clippy::too_many_arguments)]
 pub fn reading_index(
     fonts: &Fonts,
     feed: &Feed<ReadingIndex>,
@@ -386,6 +462,7 @@ pub fn reading_index(
     orientation: Orientation,
     read: &HashSet<String>,
     pending: Option<&str>,
+    progress: &HashMap<String, u8>,
 ) -> Frame {
     let all: Vec<&ReadingEntry> = match (feed.value(), queue) {
         (None, _) | (Some(_), Some(QueueId::Bookshelf)) => Vec::new(),
@@ -395,11 +472,20 @@ pub fn reading_index(
     let rows: Vec<IdxRow> = all
         .into_iter()
         .filter(|e| !read.contains(&e.id))
-        .map(|e| IdxRow {
-            title: e.title.clone(),
-            meta: index_meta(e.publication.as_deref(), e.minutes, e.date.as_deref()),
-            target: Target::ReadingRow(e.id.clone()),
-            busy: pending == Some(e.id.as_str()),
+        .map(|e| {
+            let mut meta = index_meta(e.publication.as_deref(), e.minutes, e.date.as_deref());
+            if let Some(p) = progress.get(&e.id) {
+                if !meta.is_empty() {
+                    meta.push_str(" · ");
+                }
+                meta.push_str(&format!("{p}%"));
+            }
+            IdxRow {
+                title: e.title.clone(),
+                meta,
+                target: Target::ReadingRow(e.id.clone()),
+                busy: pending == Some(e.id.as_str()),
+            }
         })
         .collect();
     let name = match queue {
@@ -417,7 +503,7 @@ pub fn reading_index(
 }
 
 /// The Bookshelf list: one paginated list of books (title, "author · NN%"), each row a
-/// `Target::Book(path)`. An empty list draws `note` (default "No books found") centred.
+/// `Target::OpenBook(id)` when the entry has a converted-book id, else `Target::Book(path)`. An empty list draws `note` (default "No books found") centred.
 pub fn bookshelf_index(
     fonts: &Fonts,
     books: &[BookEntry],
@@ -438,7 +524,7 @@ pub fn bookshelf_index(
             IdxRow {
                 title: b.title.clone(),
                 meta: parts.join(" · "),
-                target: Target::Book(b.path.clone()),
+                target: b.target(),
                 busy: false,
             }
         })
@@ -553,9 +639,21 @@ struct Img {
     alt: String,
 }
 
+/// Where a laid-out line sits in its source: block index and the half-open Unicode scalar range
+/// of `Block.text` it covers (an image line is `start == end == 0`).
+#[derive(Clone, Copy, Debug)]
+struct LineSrc {
+    block: u32,
+    start: u32,
+    end: u32,
+}
+
 struct Line {
-    /// Styled runs, drawn left to right (empty for image lines).
-    runs: Vec<(String, Weight)>,
+    /// Styled `(text, weight, note tag)` pieces, drawn left to right (empty for image lines). A
+    /// tag above 0 is `note_ids[tag - 1]`.
+    pieces: Vec<(String, Weight, u32)>,
+    /// Source range; `None` for the title and publication lines.
+    src: Option<LineSrc>,
     /// The block's base weight (bullets, and the run weight when no bold applies).
     weight: Weight,
     px: f32,
@@ -599,44 +697,84 @@ const PITCH: i32 = 40;
 const PARA_GAP: i32 = 14;
 const LIST_GAP: i32 = 4;
 
-/// The trimmed text of `text` as runs: `bold` ranges (half-open char offsets into the untrimmed
-/// `text`) in `Weight::Bold`, the rest in `base`. A range that is empty, inverted, out of bounds
-/// or overlaps an accepted one is ignored (rendered regular); ranges are clipped to the trim.
-fn block_runs(text: &str, bold: &[(u32, u32)], base: Weight) -> Vec<(String, Weight)> {
-    let total = text.chars().count();
-    let lead = text.chars().take_while(|c| c.is_whitespace()).count();
-    let trimmed = text.trim();
-    let tlen = trimmed.chars().count();
-    let mut cuts: Vec<(usize, usize)> = Vec::new();
+/// A styled segment of a block's trimmed text: `src` is the char offset of its first char in the
+/// untrimmed `text`; `tag` is a note tag (0 = none).
+struct Seg {
+    text: String,
+    w: Weight,
+    src: u32,
+    tag: u32,
+}
+
+/// Accept `ranges` the way the wire contract allows: a range that is empty, inverted, out of
+/// bounds (`> total`) or overlaps an accepted one is dropped.
+fn valid_ranges<T>(
+    total: usize,
+    ranges: impl IntoIterator<Item = (u32, u32, T)>,
+) -> Vec<(usize, usize, T)> {
+    let mut out = Vec::new();
     let mut prev_end = 0usize;
-    for &(s, e) in bold {
+    for (s, e, t) in ranges {
         let (s, e) = (s as usize, e as usize);
         if s >= e || e > total || s < prev_end {
             continue;
         }
         prev_end = e;
-        let (s, e) = (s.saturating_sub(lead), e.saturating_sub(lead).min(tlen));
-        if s < e {
-            cuts.push((s, e));
-        }
+        out.push((s, e, t));
     }
-    let mut out: Vec<(String, Weight)> = Vec::new();
-    let mut ci = 0;
-    for (i, ch) in trimmed.chars().enumerate() {
-        while ci < cuts.len() && i >= cuts[ci].1 {
-            ci += 1;
-        }
-        let w = if ci < cuts.len() && i >= cuts[ci].0 {
-            Weight::Bold
-        } else {
-            base
-        };
+    out
+}
+
+/// The trimmed text of `text` as segments: `bold` ranges (half-open char offsets into the
+/// untrimmed `text`) in `Weight::Bold`, then `italic` ranges in `Weight::Italic` (bold wins), the
+/// rest in `base`; each `notes` range gets a fresh tag (its id pushed on `note_ids`, tag = index
+/// + 1). Invalid ranges are ignored (see [`valid_ranges`]); ranges are clipped to the trim.
+fn block_segs(
+    text: &str,
+    bold: &[(u32, u32)],
+    italic: &[(u32, u32)],
+    notes: &[(u32, u32, String)],
+    base: Weight,
+    note_ids: &mut Vec<String>,
+) -> Vec<Seg> {
+    let total = text.chars().count();
+    let lead = text.chars().take_while(|c| c.is_whitespace()).count();
+    let mut w_at = vec![base; total];
+    for (s, e, _) in valid_ranges(total, italic.iter().map(|&(s, e)| (s, e, ()))) {
+        w_at[s..e].fill(Weight::Italic);
+    }
+    for (s, e, _) in valid_ranges(total, bold.iter().map(|&(s, e)| (s, e, ()))) {
+        w_at[s..e].fill(Weight::Bold);
+    }
+    let mut tag_at = vec![0u32; total];
+    for (s, e, id) in valid_ranges(total, notes.iter().map(|(s, e, id)| (*s, *e, id))) {
+        note_ids.push(id.clone());
+        tag_at[s..e].fill(note_ids.len() as u32);
+    }
+    let mut out: Vec<Seg> = Vec::new();
+    for (i, ch) in text.trim().chars().enumerate() {
+        let at = lead + i;
+        let (w, tag) = (w_at[at], tag_at[at]);
         match out.last_mut() {
-            Some((t, lw)) if *lw == w => t.push(ch),
-            _ => out.push((ch.to_string(), w)),
+            Some(sg) if sg.w == w && sg.tag == tag => sg.text.push(ch),
+            _ => out.push(Seg {
+                text: ch.to_string(),
+                w,
+                src: at as u32,
+                tag,
+            }),
         }
     }
     out
+}
+
+/// [`block_segs`] without italics or notes, as plain `(text, weight)` runs.
+#[cfg(test)]
+fn block_runs(text: &str, bold: &[(u32, u32)], base: Weight) -> Vec<(String, Weight)> {
+    block_segs(text, bold, &[], &[], base, &mut Vec::new())
+        .into_iter()
+        .map(|g| (g.text, g.w))
+        .collect()
 }
 
 /// How one wrapped block is set: its type, spacing and decoration.
@@ -709,8 +847,16 @@ impl Style {
     }
 }
 
-/// Wrap `runs` under `st` and push the lines (gap and bullet only on the first).
-fn push_lines(out: &mut Vec<Line>, f: &Fonts, runs: &[(&str, Weight)], st: &Style, k: f32) {
+/// Wrap `runs` under `st` and push the lines (gap and bullet only on the first). `block` is the
+/// source block index for lines that carry source offsets (`None` for title lines).
+fn push_lines(
+    out: &mut Vec<Line>,
+    f: &Fonts,
+    runs: &[Run],
+    st: &Style,
+    k: f32,
+    block: Option<u32>,
+) {
     // Preset scale: type size, line pitch and paragraph gap (exactly the base at 1.0).
     let (px, h, gap) = (
         st.px * k,
@@ -718,12 +864,17 @@ fn push_lines(out: &mut Vec<Line>, f: &Fonts, runs: &[(&str, Weight)], st: &Styl
         (st.gap as f32 * k).round() as i32,
     );
     for (i, l) in f
-        .wrap_runs(runs, px, MEASURE - st.indent)
+        .wrap_tagged(runs, px, MEASURE - st.indent)
         .into_iter()
         .enumerate()
     {
         out.push(Line {
-            runs: l,
+            pieces: l.pieces,
+            src: block.map(|block| LineSrc {
+                block,
+                start: l.start,
+                end: l.end,
+            }),
             weight: st.weight,
             px,
             gray: st.gray,
@@ -737,54 +888,101 @@ fn push_lines(out: &mut Vec<Line>, f: &Fonts, runs: &[(&str, Weight)], st: &Styl
     }
 }
 
+/// Lines plus the per-block facts anchors and progress need.
+struct Built {
+    lines: Vec<Line>,
+    /// Note id of tag `n + 1`.
+    note_ids: Vec<String>,
+    /// Source chars of each block that was laid out (0 for images and skipped blocks).
+    block_chars: Vec<u32>,
+}
+
+fn plain(text: &str, w: Weight) -> Run<'_> {
+    Run {
+        text,
+        w,
+        src: 0,
+        tag: 0,
+    }
+}
+
+/// `lead`: an optional `(title, publication)` laid out before the blocks.
 fn build_lines<'a>(
     f: &Fonts,
-    item: &ReadingItem,
+    lead: Option<(&str, Option<&str>)>,
+    blocks: &[Block],
     k: f32,
     images: &dyn Fn(&str) -> Option<Gray<'a>>,
-) -> Vec<Line> {
+) -> Built {
     let mut out = Vec::new();
-    let title = Style {
-        weight: Weight::Bold,
-        px: 44.0,
-        gap: 0,
-        h: 58,
-        ..Style::BODY
-    };
-    push_lines(&mut out, f, &[(&item.title, Weight::Bold)], &title, k);
-    if let Some(p) = &item.publication {
-        let publ = Style {
-            weight: Weight::Medium,
-            px: 26.0,
-            gray: 0x60,
-            gap: 6,
-            h: 40,
+    let mut note_ids = Vec::new();
+    let mut block_chars = vec![0u32; blocks.len()];
+    if let Some((title, publication)) = lead {
+        let st = Style {
+            weight: Weight::Bold,
+            px: 44.0,
+            gap: 0,
+            h: 58,
             ..Style::BODY
         };
-        push_lines(&mut out, f, &[(p, Weight::Medium)], &publ, k);
+        push_lines(&mut out, f, &[plain(title, Weight::Bold)], &st, k, None);
+        if let Some(p) = publication {
+            let publ = Style {
+                weight: Weight::Medium,
+                px: 26.0,
+                gray: 0x60,
+                gap: 6,
+                h: 40,
+                ..Style::BODY
+            };
+            push_lines(&mut out, f, &[plain(p, Weight::Medium)], &publ, k, None);
+        }
     }
-    for b in &item.blocks {
+    for (bi, b) in blocks.iter().enumerate() {
         if b.kind == BlockKind::Image {
-            out.push(image_line(b, images));
+            out.push(image_line(b, bi as u32, images));
             continue;
         }
         let Some(st) = Style::of(b) else { continue };
         if b.text.trim().is_empty() {
             continue;
         }
-        // Headings are all bold; every other kind wraps its bold ranges over the style's weight.
-        let runs = match b.kind {
-            BlockKind::Heading => vec![(b.text.trim().to_string(), Weight::Bold)],
-            _ => block_runs(&b.text, &b.bold, st.weight),
+        block_chars[bi] = b.text.chars().count() as u32;
+        // Headings are all bold; every other kind wraps its bold and italic ranges over the
+        // style's weight. Note references apply to both.
+        let segs = match b.kind {
+            BlockKind::Heading => {
+                block_segs(&b.text, &[], &[], &b.notes, Weight::Bold, &mut note_ids)
+            }
+            _ => block_segs(
+                &b.text,
+                &b.bold,
+                &b.italic,
+                &b.notes,
+                st.weight,
+                &mut note_ids,
+            ),
         };
-        let refs: Vec<(&str, Weight)> = runs.iter().map(|(t, w)| (t.as_str(), *w)).collect();
-        push_lines(&mut out, f, &refs, &st, k);
+        let runs: Vec<Run> = segs
+            .iter()
+            .map(|g| Run {
+                text: &g.text,
+                w: g.w,
+                src: g.src,
+                tag: g.tag,
+            })
+            .collect();
+        push_lines(&mut out, f, &runs, &st, k, Some(bi as u32));
     }
-    out
+    Built {
+        lines: out,
+        note_ids,
+        block_chars,
+    }
 }
 
 /// One atomic image line: the supplied buffer when it matches the declared size, else a placeholder.
-fn image_line<'a>(b: &Block, images: &dyn Fn(&str) -> Option<Gray<'a>>) -> Line {
+fn image_line<'a>(b: &Block, block: u32, images: &dyn Fn(&str) -> Option<Gray<'a>>) -> Line {
     let alt = b
         .alt
         .as_deref()
@@ -807,7 +1005,12 @@ fn image_line<'a>(b: &Block, images: &dyn Fn(&str) -> Option<Gray<'a>>) -> Line 
         None => (PLACEHOLDER_H, None),
     };
     Line {
-        runs: Vec::new(),
+        pieces: Vec::new(),
+        src: Some(LineSrc {
+            block,
+            start: 0,
+            end: 0,
+        }),
         weight: Weight::Medium,
         px: 26.0,
         gray: 0x60,
@@ -847,13 +1050,19 @@ fn paginate(g: Geo, lines: &[Line]) -> Vec<Vec<(usize, i32)>> {
 
 /// An item laid out once for one orientation: wrapped lines, page breaks and decoded images.
 /// Draw any page from it with [`ItemLayout::page_frame`]; a different item or orientation needs
-/// a new layout.
+/// a new layout. Every text line knows its source range, so a position survives a re-layout at
+/// another size or orientation as an anchor (`block`, `char`): see [`ItemLayout::anchor_of`] and
+/// [`ItemLayout::page_of`].
 pub struct ItemLayout {
     g: Geo,
     preset: u8,
     title: String,
     lines: Vec<Line>,
     pages: Vec<Vec<(usize, i32)>>,
+    note_ids: Vec<String>,
+    /// Source chars of each block laid out; `prefix[i]` = sum over blocks before `i`.
+    prefix: Vec<u32>,
+    total_chars: u32,
 }
 
 impl ItemLayout {
@@ -866,17 +1075,68 @@ impl ItemLayout {
         preset: u8,
         images: &dyn Fn(&str) -> Option<Gray<'a>>,
     ) -> ItemLayout {
+        ItemLayout::from_blocks(
+            fonts,
+            &item.title,
+            Some((&item.title, item.publication.as_deref())),
+            &item.blocks,
+            orientation,
+            preset,
+            images,
+        )
+    }
+
+    /// Lay out `blocks` (a book section, a note, an item body). `header` is the chrome title;
+    /// `lead` is an optional `(title, publication)` drawn as heading lines before the blocks
+    /// (a book section or a note passes `None`). Block indices in anchors index `blocks`.
+    pub fn from_blocks<'a>(
+        fonts: &Fonts,
+        header: &str,
+        lead: Option<(&str, Option<&str>)>,
+        blocks: &[Block],
+        orientation: Orientation,
+        preset: u8,
+        images: &dyn Fn(&str) -> Option<Gray<'a>>,
+    ) -> ItemLayout {
         let g = Geo::new(orientation);
         let preset = preset.min(READER_SIZES.len() as u8 - 1);
-        let lines = build_lines(fonts, item, PRESET_SCALE[preset as usize], images);
-        let pages = paginate(g, &lines);
+        let built = build_lines(fonts, lead, blocks, PRESET_SCALE[preset as usize], images);
+        let pages = paginate(g, &built.lines);
+        let mut prefix = Vec::with_capacity(built.block_chars.len());
+        let mut acc = 0u32;
+        for c in &built.block_chars {
+            prefix.push(acc);
+            acc += c;
+        }
         ItemLayout {
             g,
             preset,
-            title: item.title.clone(),
-            lines,
+            title: header.to_string(),
+            lines: built.lines,
             pages,
+            note_ids: built.note_ids,
+            prefix,
+            total_chars: acc,
         }
+    }
+
+    /// A footnote body: the note's blocks, no title lines, chrome title `Note`.
+    pub fn for_note<'a>(
+        fonts: &Fonts,
+        note: &Note,
+        orientation: Orientation,
+        preset: u8,
+        images: &dyn Fn(&str) -> Option<Gray<'a>>,
+    ) -> ItemLayout {
+        ItemLayout::from_blocks(
+            fonts,
+            "Note",
+            None,
+            &note.blocks,
+            orientation,
+            preset,
+            images,
+        )
     }
 
     pub fn orientation(&self) -> Orientation {
@@ -893,25 +1153,125 @@ impl ItemLayout {
         self.pages.len()
     }
 
+    /// The page holding source char `char` of block `block` (indices into the laid-out blocks;
+    /// `char` is a Unicode scalar offset into `Block.text`). A char in collapsed whitespace or
+    /// between lines belongs to the next line; a position past the end is the last page.
+    pub fn page_of(&self, block: u32, char: u32) -> usize {
+        let hit = self.lines.iter().position(|l| {
+            l.src.is_some_and(|s| {
+                let end = if l.img.is_some() { 1 } else { s.end };
+                (s.block, end) > (block, char)
+            })
+        });
+        match hit {
+            Some(li) => self
+                .pages
+                .iter()
+                .position(|p| p.iter().any(|&(i, _)| i == li))
+                .unwrap_or(self.pages.len() - 1),
+            None => self.pages.len() - 1,
+        }
+    }
+
+    /// The first source position on `page` (clamped): `(block, char)`; an image line is char 0.
+    /// A page with no source line (only title lines) reports the end of the preceding source line,
+    /// or `(0, 0)` at the very start.
+    pub fn anchor_of(&self, page: usize) -> (u32, u32) {
+        let page = page.min(self.pages.len() - 1);
+        let first = self.pages[page].first().map_or(0, |&(i, _)| i);
+        for &(i, _) in &self.pages[page] {
+            if let Some(s) = self.lines[i].src {
+                return (s.block, s.start);
+            }
+        }
+        self.lines[..first]
+            .iter()
+            .rev()
+            .find_map(|l| l.src.map(|s| (s.block, s.end)))
+            .unwrap_or((0, 0))
+    }
+
+    /// Source chars of the laid-out blocks that precede the start of `page`.
+    pub fn chars_before(&self, page: usize) -> u32 {
+        let (b, c) = self.anchor_of(page);
+        self.prefix
+            .get(b as usize)
+            .copied()
+            .unwrap_or(self.total_chars)
+            + c
+    }
+
+    /// Source chars of all laid-out blocks (the progress denominator).
+    pub fn total_chars(&self) -> u32 {
+        self.total_chars
+    }
+
+    /// Fraction read when `page` opens: chars before its anchor over the total (0.0 when there
+    /// is no text).
+    pub fn progress(&self, page: usize) -> f32 {
+        if self.total_chars == 0 {
+            return 0.0;
+        }
+        (self.chars_before(page) as f32 / self.total_chars as f32).clamp(0.0, 1.0)
+    }
+
     /// One page (clamped to the last; title first on page 1). `marked` is the item's read mark:
     /// the chrome shows `Mark read` (false) or a checked `Read` (true) as `Target::MarkRead` on
-    /// every page; the bottom bar draws `nav` (a disabled end has no target). The frame carries
-    /// the page count.
+    /// every page; the bottom bar draws `nav` (a disabled end has no target; `nav.progress` adds
+    /// `NN%` to the header). Note-reference spans are `Target::Note(id)` targets, ahead of the
+    /// page zones. The frame carries the page count.
     pub fn page_frame(&self, fonts: &Fonts, page: usize, marked: bool, nav: &ItemNav) -> Frame {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some((n, total)) = nav.position {
+            parts.push(format!("item {n} of {total}"));
+        }
+        if let Some(p) = nav.progress {
+            parts.push(format!("{p}%"));
+        }
+        let sub = (!parts.is_empty()).then(|| parts.join(" · "));
+        self.render(fonts, page, Some(marked), Footer::Bar(nav), sub.as_deref())
+    }
+
+    /// A book page: like [`ItemLayout::page_frame`] with no read mark and the book bar
+    /// (`nav`: section flags, label, progress; the Contents button is `Target::Toc`).
+    pub fn book_frame(&self, fonts: &Fonts, page: usize, nav: &BookNav) -> Frame {
+        let mut sub = format!("section {}", nav.label);
+        if let Some(p) = nav.progress {
+            sub.push_str(&format!(" · {p}%"));
+        }
+        self.render(fonts, page, None, Footer::Book(nav), Some(&sub))
+    }
+
+    /// A footnote page: the pager footer (`n / N`, arrows) and Back; note spans inside it are
+    /// targets too.
+    pub fn note_frame(&self, fonts: &Fonts, page: usize) -> Frame {
+        self.render(fonts, page, None, Footer::Pager, None)
+    }
+
+    fn render(
+        &self,
+        fonts: &Fonts,
+        page: usize,
+        mark: Option<bool>,
+        footer: Footer,
+        sub: Option<&str>,
+    ) -> Frame {
         let g = self.g;
         let count = self.pages.len();
         let page = page.min(count - 1);
         let mut s = g.surface();
-        let targets = chrome(
+        let mut targets = chrome(
             g,
             fonts,
             &mut s,
             &self.title,
             page,
             count,
-            Some(marked),
-            Footer::Bar(nav),
+            mark,
+            footer,
+            sub,
         );
+        let mut notes: Vec<(Rect, Target)> = Vec::new();
         for &(i, y) in &self.pages[page] {
             let l = &self.lines[i];
             if let Some(img) = &l.img {
@@ -927,10 +1287,28 @@ impl ItemLayout {
                 s.fill_rect(Rect::new(g.tx + 6, y, 5, l.h as u32), 0x70);
             }
             let mut pen = x;
-            for (t, w) in &l.runs {
-                pen += fonts.draw(&mut s, *w, t, l.px, pen, baseline, l.gray);
+            for (t, w, tag) in &l.pieces {
+                let dw = fonts.draw(&mut s, *w, t, l.px, pen, baseline, l.gray);
+                if let Some(id) = (*tag as usize)
+                    .checked_sub(1)
+                    .and_then(|n| self.note_ids.get(n))
+                {
+                    // Underline the reference and widen its hit rect to a fingertip.
+                    s.fill_rect(Rect::new(pen, baseline + 4, dw.max(1) as u32, 2), l.gray);
+                    let pad = ((NOTE_MIN_W - dw) / 2).max(8);
+                    let x0 = (pen - pad).max(0);
+                    let x1 = (pen + dw + pad).min(g.w);
+                    notes.push((
+                        Rect::new(x0, y, (x1 - x0).max(1) as u32, l.h as u32),
+                        Target::Note(id.clone()),
+                    ));
+                }
+                pen += dw;
             }
         }
+        // Note targets come before the page zones (the last two entries; first match wins).
+        let at = targets.len() - 2;
+        targets.splice(at..at, notes);
         Frame {
             orientation: g.o,
             surface: s,
@@ -939,6 +1317,80 @@ impl ItemLayout {
             pages: count,
         }
     }
+}
+
+/// Minimum width of a note-reference hit rect.
+const NOTE_MIN_W: i32 = 64;
+
+/// A book's table of contents: a paged list of `toc` entries, each row `Target::TocEntry(n)` (its
+/// index in `toc`), indented by `level`, with Back. An empty list says `No contents`.
+pub fn toc_index(fonts: &Fonts, toc: &[TocEntry], page: usize, orientation: Orientation) -> Frame {
+    const TOC_ROW_H: i32 = 76;
+    let g = Geo::new(orientation);
+    let mut s = g.surface();
+    let heights = vec![TOC_ROW_H; toc.len()];
+    let starts = row_pages(g, &heights);
+    let count = starts.len();
+    let page = page.min(count - 1);
+    let end = starts.get(page + 1).copied().unwrap_or(toc.len());
+    let header = format!("Contents · {}", toc.len());
+    let mut targets = chrome(
+        g,
+        fonts,
+        &mut s,
+        &header,
+        page,
+        count,
+        None,
+        Footer::Pager,
+        None,
+    );
+    if toc.is_empty() {
+        let t = "No contents";
+        let w = fonts.measure(Weight::Medium, t, 36.0);
+        fonts.draw(&mut s, Weight::Medium, t, 36.0, (g.w - w) / 2, 600, 0x50);
+    }
+    let mut rows = Vec::new();
+    let mut y = BODY_TOP;
+    for (k, e) in toc.iter().enumerate().take(end).skip(starts[page]) {
+        let indent = 36 * e.level.min(4) as i32;
+        s.fill_rect(Rect::new(g.tx, y, MEASURE as u32, 2), 0xB0);
+        let w = if e.level == 0 {
+            Weight::Bold
+        } else {
+            Weight::Medium
+        };
+        let t = fonts.ellipsize(w, &e.title, 30.0, MEASURE - indent);
+        fonts.draw(&mut s, w, &t, 30.0, g.tx + indent, y + 48, 0);
+        let row = if orientation == Orientation::Landscape {
+            Rect::new(g.tx, y, MEASURE as u32, TOC_ROW_H as u32)
+        } else {
+            Rect::new(0, y, g.w as u32, TOC_ROW_H as u32)
+        };
+        rows.push((row, Target::TocEntry(k as u32)));
+        y += TOC_ROW_H;
+    }
+    rows.append(&mut targets);
+    Frame {
+        orientation: g.o,
+        surface: s,
+        dynamic: Vec::new(),
+        targets: rows,
+        pages: count,
+    }
+}
+
+/// A footnote page: `note`'s blocks laid out like an item page, paged when long, with Back.
+/// Convenience over [`ItemLayout::for_note`] + [`ItemLayout::note_frame`].
+pub fn note_page<'a>(
+    fonts: &Fonts,
+    note: &Note,
+    page: usize,
+    orientation: Orientation,
+    preset: u8,
+    images: &dyn Fn(&str) -> Option<Gray<'a>>,
+) -> Frame {
+    ItemLayout::for_note(fonts, note, orientation, preset, images).note_frame(fonts, page)
 }
 
 fn draw_image(g: Geo, f: &Fonts, s: &mut Surface, img: &Img, y: i32, h: i32) {
@@ -1049,5 +1501,92 @@ mod tests {
         assert_eq!(index_meta(Some("Pub"), Some(5), d), "Pub · 5 min · Nov 11");
         assert_eq!(index_meta(Some("Pub"), Some(5), Some("bad")), "Pub · 5 min");
         assert_eq!(index_meta(None, None, None), "");
+    }
+}
+
+#[cfg(test)]
+mod offset_tests {
+    use super::*;
+
+    fn lines_of(blocks: &[Block]) -> Vec<(u32, u32, u32, String)> {
+        let f = Fonts::embedded();
+        let b = build_lines(&f, None, blocks, 1.0, &|_| None);
+        b.lines
+            .iter()
+            .filter_map(|l| {
+                l.src.map(|s| {
+                    let t: String = l.pieces.iter().map(|(t, _, _)| t.as_str()).collect();
+                    (s.block, s.start, s.end, t)
+                })
+            })
+            .collect()
+    }
+
+    fn para(t: &str) -> Block {
+        Block {
+            kind: BlockKind::Paragraph,
+            text: t.into(),
+            ..Block::default()
+        }
+    }
+
+    /// The source chars `[s, e)` of `text`.
+    fn slice(text: &str, s: u32, e: u32) -> String {
+        text.chars()
+            .skip(s as usize)
+            .take((e - s) as usize)
+            .collect()
+    }
+
+    #[test]
+    fn line_ranges_come_from_the_source_not_the_wrapped_text() {
+        // collapsed spaces, a hard newline, multi-byte chars, leading/trailing space
+        let text = "  Zoë   wandered\ncafé    after  naïve   tired — the end of the long line that wraps and wraps again and again here, and then some more words to be sure of it  ";
+        let ls = lines_of(&[para(text)]);
+        assert!(ls.len() >= 3, "{ls:?}");
+        let mut prev_end = 0;
+        for (b, s, e, shown) in &ls {
+            assert_eq!(*b, 0);
+            assert!(*s >= prev_end && s < e, "{s}..{e} after {prev_end}");
+            prev_end = *e;
+            // the source slice, with whitespace runs collapsed, is exactly what was drawn
+            let collapsed = slice(text, *s, *e)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(&collapsed, shown, "{s}..{e}");
+        }
+        // starts at the first non-space char (offset 2), ends after the last (2 trailing spaces)
+        assert_eq!(ls[0].1, 2);
+        assert_eq!(ls.last().unwrap().2 as usize, text.chars().count() - 2);
+    }
+
+    #[test]
+    fn span_crossing_a_wrap_keeps_tag_weight_and_offsets() {
+        let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta";
+        let mut b = para(text);
+        b.notes = vec![(6, 120, "n".into())];
+        b.italic = vec![(6, 120)];
+        let f = Fonts::embedded();
+        let built = build_lines(&f, None, std::slice::from_ref(&b), 1.0, &|_| None);
+        assert_eq!(built.note_ids, ["n"]);
+        let tagged: Vec<_> = built
+            .lines
+            .iter()
+            .filter(|l| l.pieces.iter().any(|p| p.2 == 1))
+            .collect();
+        assert!(tagged.len() >= 2);
+        let got: Vec<&str> = tagged
+            .iter()
+            .flat_map(|l| l.pieces.iter().filter(|p| p.2 == 1).map(|p| p.0.as_str()))
+            .flat_map(str::split_whitespace)
+            .collect();
+        let want = slice(text, 6, 120);
+        assert_eq!(got, want.split_whitespace().collect::<Vec<_>>());
+        assert!(tagged.iter().all(|l| l
+            .pieces
+            .iter()
+            .filter(|p| p.2 == 1)
+            .all(|p| p.1 == Weight::Italic)));
     }
 }

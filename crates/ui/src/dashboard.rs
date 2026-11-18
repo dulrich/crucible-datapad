@@ -14,6 +14,7 @@ use feeds::models::{
     ReadingIndex,
 };
 use screen::{Rect, Surface};
+use std::collections::HashMap;
 use std::f64::consts::PI;
 
 const M: i32 = 40;
@@ -68,6 +69,9 @@ pub struct DashboardInput {
     pub reading: Feed<ReadingIndex>,
     /// Device-local books, in display order (the Bookshelf tab).
     pub bookshelf: Vec<BookEntry>,
+    /// Reading progress by item id, percent; a queue row with an entry ends its right-hand value
+    /// with `NN%`. Empty draws nothing extra.
+    pub progress: HashMap<String, u8>,
     /// The selected queue tab.
     pub queue_tab: QueueId,
     /// List density: 1 Comfortable (title, sub line), 0 Compact (one title line, more rows);
@@ -341,7 +345,7 @@ fn queue_rows(input: &DashboardInput, q: QueueId) -> Option<Vec<QRow>> {
                     title: b.title.clone(),
                     sub: b.author.clone(),
                     right: b.percent.map_or(String::new(), |p| format!("{p}%")),
-                    target: Some(Target::Book(b.path.clone())),
+                    target: Some(b.target()),
                 })
                 .collect(),
         );
@@ -353,7 +357,16 @@ fn queue_rows(input: &DashboardInput, q: QueueId) -> Option<Vec<QRow>> {
             .map(|e| QRow {
                 title: e.title.clone(),
                 sub: e.publication.clone(),
-                right: e.minutes.map_or(String::new(), |m| format!("{m} min")),
+                right: {
+                    let mut r = e.minutes.map_or(String::new(), |m| format!("{m} min"));
+                    if let Some(p) = input.progress.get(&e.id) {
+                        if !r.is_empty() {
+                            r.push_str(" · ");
+                        }
+                        r.push_str(&format!("{p}%"));
+                    }
+                    r
+                },
                 target: Some(Target::ReadingRow(e.id.clone())),
             })
             .collect(),

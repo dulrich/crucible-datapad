@@ -26,7 +26,10 @@ pub use feeds::models::{
     RateLimits, ReadingEntry, ReadingIndex, ReadingItem, Status,
 };
 pub use gauge::BurnStyle;
-pub use reader::{bookshelf_index, parse_pgm, reading_index, Gray, ItemLayout, ItemNav};
+pub use reader::{
+    bookshelf_index, note_page, parse_pgm, reading_index, toc_index, BookNav, Gray, ItemLayout,
+    ItemNav,
+};
 pub use settings::{settings, SettingsInput};
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
 
@@ -94,6 +97,20 @@ pub struct BookEntry {
     pub last_access: Option<i64>,
     /// Percent finished, 0..=100, if known.
     pub percent: Option<u8>,
+    /// The exporter's converted-book id when this book is in the books library; a tap then opens
+    /// it in the datapad reader (`Target::OpenBook`), else it hands off to the stock reader
+    /// (`Target::Book(path)`).
+    pub book: Option<String>,
+}
+
+impl BookEntry {
+    /// The tap target of this row.
+    pub(crate) fn target(&self) -> Target {
+        match &self.book {
+            Some(id) => Target::OpenBook(id.clone()),
+            None => Target::Book(self.path.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +140,14 @@ pub enum Target {
     MarkRead,
     /// A Bookshelf row: the book's absolute path.
     Book(String),
+    /// A Bookshelf row backed by a converted book: the exporter book id.
+    OpenBook(String),
+    /// A note-reference span in a reader page: the note id.
+    Note(String),
+    /// A TOC row: its index in the book's `toc`.
+    TocEntry(u32),
+    /// Book reader bar: open the table of contents.
+    Toc,
     /// Reader bar: the previous item of the open item's queue.
     PrevItem,
     /// Reader bar: the next item of the open item's queue.

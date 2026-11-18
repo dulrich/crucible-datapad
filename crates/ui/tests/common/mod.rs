@@ -5,9 +5,10 @@ use feeds::cache::Cached;
 use feeds::models::*;
 use std::collections::HashSet;
 use ui::{
-    away, away_with, bookshelf_index, dashboard, reading_index, settings, AwayContent, BookEntry,
-    BurnStyle, DashboardInput, DeviceStatus, Feed, Fonts, Frame, Gray, ItemLayout, ItemNav,
-    Orientation, QueueId, QuoteBox, ReadingEntry, ReadingIndex, SettingsInput, UsbControl,
+    away, away_with, bookshelf_index, dashboard, note_page, reading_index, settings, toc_index,
+    AwayContent, BookEntry, BookNav, BurnStyle, DashboardInput, DeviceStatus, Feed, Fonts, Frame,
+    Gray, ItemLayout, ItemNav, Orientation, QueueId, QuoteBox, ReadingEntry, ReadingIndex,
+    SettingsInput, UsbControl,
 };
 
 /// One page of an unmarked item without image buffers (every image draws its placeholder);
@@ -218,6 +219,7 @@ pub fn bookshelf() -> Vec<BookEntry> {
         path: format!("/mnt/us/documents/{t}.azw3"),
         last_access: Some(1_794_000_000),
         percent: p,
+        book: None,
     };
     vec![
         b("The Dispossessed", Some("Ursula K. Le Guin"), Some(64)),
@@ -302,6 +304,7 @@ pub fn dashboard_input(age: Option<u64>) -> DashboardInput {
         daily: feed(daily(), age),
         reading: feed(entries(40), age),
         bookshelf: bookshelf(),
+        progress: Default::default(),
         queue_tab: QueueId::Today,
         density: 1,
         light: 0,
@@ -427,6 +430,7 @@ pub fn nav(n: usize) -> ItemNav {
         prev: n > 1,
         next: n < 98,
         position: Some((n, 98)),
+        progress: None,
     }
 }
 
@@ -530,6 +534,101 @@ pub fn usb_input(usb: UsbControl) -> DashboardInput {
 }
 
 /// Every golden frame, by name: the single fixture list for the golden test and the preview.
+/// Blocks for the book fixtures: a heading, an italic span that crosses a line break, a note
+/// reference, a multi-byte line and a second block.
+pub fn book_blocks() -> Vec<Block> {
+    let para = |text: &str| Block {
+        kind: BlockKind::Paragraph,
+        text: text.to_string(),
+        ..Block::default()
+    };
+    let mut a = para("It was a bright cold day in April, and the clocks were striking thirteen, as Winston Smith slipped quickly through the glass doors of Victory Mansions.");
+    a.italic = vec![(40, 110)];
+    let mut b = para("The hallway smelt of boiled cabbage and old rag mats.1 At one end of it a coloured poster, too large for indoor display, had been tacked to the wall.");
+    b.notes = vec![(53, 54, "n1".to_string())];
+    b.italic = vec![(0, 11)];
+    let c = para("Zoë wandered café after café, naïve and tired — the end.");
+    vec![
+        Block {
+            kind: BlockKind::Heading,
+            text: "Chapter One".into(),
+            level: Some(1),
+            ..Block::default()
+        },
+        a,
+        b,
+        c,
+    ]
+}
+
+pub fn book_layout(f: &Fonts, o: Orientation) -> ItemLayout {
+    ItemLayout::from_blocks(
+        f,
+        "Nineteen Eighty-Four",
+        None,
+        &book_blocks(),
+        o,
+        1,
+        &|_| None,
+    )
+}
+
+pub fn book_nav() -> BookNav {
+    BookNav {
+        prev_section: true,
+        next_section: false,
+        label: "3/12".into(),
+        progress: Some(27),
+    }
+}
+
+pub fn toc() -> Vec<TocEntry> {
+    (0..24u32)
+        .map(|i| TocEntry {
+            title: if i == 5 {
+                "A rather long chapter title that has to be ellipsized so that it does not overflow the measure at all".into()
+            } else {
+                format!("Chapter {i}")
+            },
+            level: (i % 3) as u8,
+            anchor: Anchor {
+                section: i,
+                block: 0,
+                char: 0,
+            },
+        })
+        .collect()
+}
+
+pub fn note() -> Note {
+    let p = |t: &str| Block {
+        kind: BlockKind::Paragraph,
+        text: t.to_string(),
+        ..Block::default()
+    };
+    Note {
+        id: "n1".into(),
+        blocks: vec![
+            p("1. Winston's flat was on the seventh floor; the lift seldom worked, and the electric current was cut off during daylight hours."),
+            p("See also the discussion of Newspeak in the appendix."),
+        ],
+    }
+}
+
+pub fn converted_shelf() -> Vec<BookEntry> {
+    let mut v = bookshelf();
+    v[0].book = Some("b-7f3a".into());
+    v[2].book = Some("b-91cc".into());
+    v
+}
+
+pub fn progress_map() -> std::collections::HashMap<String, u8> {
+    [("item-0", 12u8), ("item-1", 100), ("item-5", 3)]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+}
+
 pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
     let long = item(
         "An extraordinarily long title that must wrap across several lines without ever overflowing the page width or colliding with anything else Supercalifragilisticexpialidocious",
@@ -567,11 +666,29 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ("reading-item-last", reading_item(f, &item, pages - 1, P)),
         (
             "reading-index",
-            reading_index(f, &idx_feed(12), None, 0, P, &none(), None),
+            reading_index(
+                f,
+                &idx_feed(12),
+                None,
+                0,
+                P,
+                &none(),
+                None,
+                &Default::default(),
+            ),
         ),
         (
             "reading-index-missing",
-            reading_index(f, &Feed::Missing(None), None, 0, P, &none(), None),
+            reading_index(
+                f,
+                &Feed::Missing(None),
+                None,
+                0,
+                P,
+                &none(),
+                None,
+                &Default::default(),
+            ),
         ),
         (
             "dashboard-fresh-landscape",
@@ -583,7 +700,16 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ),
         (
             "reading-index-landscape",
-            reading_index(f, &idx_feed(12), None, 0, L, &none(), None),
+            reading_index(
+                f,
+                &idx_feed(12),
+                None,
+                0,
+                L,
+                &none(),
+                None,
+                &Default::default(),
+            ),
         ),
         ("reading-item-p1-landscape", reading_item(f, &item, 0, L)),
         ("dashboard-busy", dashboard(f, &busy_input(), P)),
@@ -614,7 +740,16 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         ),
         (
             "reading-index-pending",
-            reading_index(f, &idx_feed(12), None, 0, P, &none(), Some("item-1")),
+            reading_index(
+                f,
+                &idx_feed(12),
+                None,
+                0,
+                P,
+                &none(),
+                Some("item-1"),
+                &Default::default(),
+            ),
         ),
         (
             "reading-index-read-filtered",
@@ -626,6 +761,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 P,
                 &ids(&["item-0", "item-2", "item-5"]),
                 None,
+                &Default::default(),
             ),
         ),
         (
@@ -763,15 +899,42 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         }),
         (
             "reading-index-today",
-            reading_index(f, &idx_feed(40), Some(QueueId::Today), 0, P, &none(), None),
+            reading_index(
+                f,
+                &idx_feed(40),
+                Some(QueueId::Today),
+                0,
+                P,
+                &none(),
+                None,
+                &Default::default(),
+            ),
         ),
         (
             "reading-index-works",
-            reading_index(f, &idx_feed(40), Some(QueueId::Works), 0, P, &none(), None),
+            reading_index(
+                f,
+                &idx_feed(40),
+                Some(QueueId::Works),
+                0,
+                P,
+                &none(),
+                None,
+                &Default::default(),
+            ),
         ),
         (
             "reading-index-today-landscape",
-            reading_index(f, &idx_feed(40), Some(QueueId::Today), 0, L, &none(), None),
+            reading_index(
+                f,
+                &idx_feed(40),
+                Some(QueueId::Today),
+                0,
+                L,
+                &none(),
+                None,
+                &Default::default(),
+            ),
         ),
         (
             "bookshelf-index",
@@ -782,6 +945,53 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
             bookshelf_index(f, &bookshelf(), 0, L, None),
         ),
         ("bookshelf-index-empty", bookshelf_index(f, &[], 0, P, None)),
+        (
+            "reading-item-italic",
+            ItemLayout::from_blocks(f, "Italics", None, &book_blocks(), P, 1, &|_| None)
+                .page_frame(f, 0, false, &ItemNav::default()),
+        ),
+        (
+            "reading-item-progress",
+            ItemLayout::new(f, &item, P, 1, &|_| None).page_frame(
+                f,
+                0,
+                false,
+                &ItemNav {
+                    progress: Some(42),
+                    ..nav(7)
+                },
+            ),
+        ),
+        (
+            "book-page-noteref",
+            book_layout(f, P).book_frame(f, 0, &book_nav()),
+        ),
+        (
+            "book-page-landscape",
+            book_layout(f, L).book_frame(f, 0, &BookNav::default()),
+        ),
+        ("toc-index", toc_index(f, &toc(), 0, P)),
+        ("toc-index-page2", toc_index(f, &toc(), 1, P)),
+        ("toc-index-empty", toc_index(f, &[], 0, P)),
+        ("note-page", note_page(f, &note(), 0, P, 1, &|_| None)),
+        (
+            "bookshelf-index-converted",
+            bookshelf_index(f, &converted_shelf(), 0, P, None),
+        ),
+        (
+            "reading-index-progress",
+            reading_index(f, &idx_feed(12), None, 0, P, &none(), None, &progress_map()),
+        ),
+        ("dashboard-bookshelf-converted", {
+            let mut i = tab_input(QueueId::Bookshelf);
+            i.bookshelf = converted_shelf();
+            dashboard(f, &i, P)
+        }),
+        ("dashboard-queue-progress", {
+            let mut i = dashboard_input(Some(30));
+            i.progress = progress_map();
+            dashboard(f, &i, P)
+        }),
         (
             "reading-item-bar-first",
             bar_frame(f, &item, P, 1, 0, nav(1)),
