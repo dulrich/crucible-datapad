@@ -1,0 +1,374 @@
+use super::*;
+
+/// One index row: a wrapped bold title, a meta line and the target a tap opens.
+pub(super) struct IdxRow {
+    pub(super) title: String,
+    pub(super) meta: String,
+    pub(super) target: Target,
+    /// Drawn busy (filled black, `loading…`).
+    pub(super) busy: bool,
+}
+
+/// What an empty page says.
+pub(super) enum Blank<'a> {
+    /// The feed itself is unavailable, with its reason.
+    Unavailable(Option<&'a str>),
+    /// Empty list, left-aligned note.
+    Left(&'a str),
+    /// Empty list, centred note.
+    Centre(&'a str),
+}
+
+/// The paginated list frame shared by the reading queues, the Bookshelf and the contents: the
+/// chrome, the empty-list note and the row loop. `heights` is each row's height; `row` draws row
+/// `k` at `y` and returns the target a tap on it opens.
+pub(super) fn paged_list(
+    fonts: &Fonts,
+    orientation: Orientation,
+    header: &str,
+    heights: &[i32],
+    page: usize,
+    blank: Blank,
+    mut row: impl FnMut(&mut Canvas, Geo, usize, i32) -> Target,
+) -> Frame {
+    let g = Geo::new(orientation);
+    let mut c = Canvas::new(fonts, orientation);
+    let starts = row_pages(g, heights);
+    let count = starts.len();
+    let page = page.min(count - 1);
+    let end = starts.get(page + 1).copied().unwrap_or(heights.len());
+    let chrome = chrome(
+        &mut c,
+        g,
+        page,
+        count,
+        Head {
+            title: header,
+            sub: None,
+            mark: None,
+        },
+        Footer::Pager,
+    );
+    // Row targets are checked before the page zones (first match wins).
+    match blank {
+        Blank::Unavailable(reason) => {
+            let t = "unavailable";
+            let w = fonts.measure(Weight::Bold, t, 44.0);
+            fonts.draw(&mut c.s, Weight::Bold, t, 44.0, (g.w - w) / 2, 600, 0x50);
+            if let Some(reason) = reason {
+                let r = fonts.ellipsize(Weight::Regular, reason, 26.0, MEASURE);
+                fonts.draw(&mut c.s, Weight::Regular, &r, 26.0, g.tx, 660, 0x70);
+            }
+        }
+        Blank::Left(t) if heights.is_empty() => {
+            fonts.draw(&mut c.s, Weight::Medium, t, 36.0, g.tx, 600, 0x50);
+        }
+        Blank::Centre(t) if heights.is_empty() => {
+            let t = fonts.ellipsize(Weight::Medium, t, 36.0, MEASURE);
+            let w = fonts.measure(Weight::Medium, &t, 36.0);
+            fonts.draw(&mut c.s, Weight::Medium, &t, 36.0, (g.w - w) / 2, 600, 0x50);
+        }
+        _ => {}
+    }
+    let mut y = BODY_TOP;
+    for (k, &row_h) in heights.iter().enumerate().take(end).skip(starts[page]) {
+        let target = row(&mut c, g, k, y);
+        // Landscape: only the text column opens a row; the margins page-turn.
+        let row_rect = if orientation == Orientation::Landscape {
+            Rect::new(g.tx, y, MEASURE as u32, row_h as u32)
+        } else {
+            Rect::new(0, y, g.w as u32, row_h as u32)
+        };
+        c.targets.push((row_rect, target));
+        y += row_h;
+    }
+    chrome.push_into(&mut c);
+    c.finish(Vec::new(), count)
+}
+
+/// The paginated index frame shared by the reading queues and the Bookshelf.
+pub(super) fn index_frame(
+    fonts: &Fonts,
+    orientation: Orientation,
+    header: &str,
+    rows_in: &[IdxRow],
+    page: usize,
+    blank: Blank,
+) -> Frame {
+    let g = Geo::new(orientation);
+    // Titles wrap once: their line count (1 or 2 shown) sets each row's height and the paging.
+    let titles: Vec<Vec<String>> = rows_in
+        .iter()
+        .map(|e| fonts.wrap(Weight::Bold, &e.title, 34.0, TITLE_W))
+        .collect();
+    let heights: Vec<i32> = titles
+        .iter()
+        .map(|l| g.row_h() - TITLE_LINE * (2 - l.len().clamp(1, 2) as i32))
+        .collect();
+    paged_list(
+        fonts,
+        orientation,
+        header,
+        &heights,
+        page,
+        blank,
+        |c, g, k, y| {
+            let (e, lines, row_h) = (&rows_in[k], &titles[k], heights[k]);
+            let busy = e.busy;
+            // A busy row is filled black and its text inset 16 px, so it stays inside the measure.
+            let (inset, ink, sub) = if busy { (16, 255, 0xD0) } else { (0, 0, 0x50) };
+            if busy {
+                c.s.fill_rect(Rect::new(g.tx, y + 2, MEASURE as u32, row_h as u32 - 6), 0);
+            } else {
+                c.s.fill_rect(Rect::new(g.tx, y, (MEASURE) as u32, 2), 0xB0);
+            }
+            let (tx, tw) = (g.tx + inset, MEASURE - 2 * inset);
+            for (i, l) in lines.iter().take(2).enumerate() {
+                let l = if i == 1 && lines.len() > 2 {
+                    fonts.ellipsize(Weight::Bold, &format!("{l} …"), 34.0, TITLE_W)
+                } else {
+                    l.clone()
+                };
+                fonts.draw(
+                    &mut c.s,
+                    Weight::Bold,
+                    &l,
+                    34.0,
+                    tx,
+                    y + 46 + 42 * i as i32,
+                    ink,
+                );
+            }
+            let meta_y = y + 46 + 42 * (lines.len().clamp(1, 2) as i32 - 1) + 40;
+            let meta_w = if busy { tw - 190 } else { tw };
+            let meta = fonts.ellipsize(Weight::Regular, &e.meta, 26.0, meta_w);
+            fonts.draw(&mut c.s, Weight::Regular, &meta, 26.0, tx, meta_y, sub);
+            if busy {
+                fonts.draw_right(
+                    &mut c.s,
+                    Weight::Bold,
+                    "loading…",
+                    26.0,
+                    g.tx + MEASURE - inset,
+                    meta_y,
+                    255,
+                );
+            }
+            e.target.clone()
+        },
+    )
+}
+
+/// What the session knows about the reading items beyond the feed.
+#[derive(Clone, Debug, Default)]
+pub struct IndexMarks {
+    /// Item ids marked read locally: omitted from the list, the count and the page count.
+    pub read: HashSet<String>,
+    /// The item whose open waits on a fetch: its row is drawn busy.
+    pub pending: Option<String>,
+    /// Item id to percent read: the row's meta line ends with `NN%`.
+    pub progress: HashMap<String, u8>,
+}
+
+/// The reading index: one paginated list of items (title, publication, minutes).
+/// `queue` `None` lists every entry under "Reading queue"; `Some(q)` lists that queue's entries
+/// ([`queue_entries`]) under "<Queue> · N" (the Bookshelf has no index entries, so it renders an
+/// empty list). Items whose id is in `marks.read` (locally marked read) are omitted from the list, the
+/// count and the page count.
+/// The row of `marks.pending` (an open waiting on a fetch) is drawn busy: filled black with inverted text
+/// and a `loading…` marker on its meta line. A row whose id is in `marks.progress` (item id → percent)
+/// ends its meta line with `NN%`.
+pub fn reading_index(
+    fonts: &Fonts,
+    feed: &Feed<ReadingIndex>,
+    queue: Option<QueueId>,
+    page: usize,
+    orientation: Orientation,
+    marks: &IndexMarks,
+) -> Frame {
+    let all: Vec<&ReadingEntry> = match (feed.value(), queue) {
+        (None, _) | (Some(_), Some(QueueId::Bookshelf)) => Vec::new(),
+        (Some(i), None) => i.items.iter().collect(),
+        (Some(i), Some(q)) => queue_entries(i, q),
+    };
+    let rows: Vec<IdxRow> = all
+        .into_iter()
+        .filter(|e| !marks.read.contains(&e.id))
+        .map(|e| {
+            let mut meta = index_meta(e.publication.as_deref(), e.minutes, e.date.as_deref());
+            if let Some(p) = marks.progress.get(&e.id) {
+                if !meta.is_empty() {
+                    meta.push_str(" · ");
+                }
+                meta.push_str(&format!("{p}%"));
+            }
+            IdxRow {
+                title: e.title.clone(),
+                meta,
+                target: Target::ReadingRow(e.id.clone()),
+                busy: marks.pending.as_deref() == Some(e.id.as_str()),
+            }
+        })
+        .collect();
+    let name = match queue {
+        None => "Reading queue".to_string(),
+        Some(q) => format!("{} · {}", q.label(), rows.len()),
+    };
+    let header = feed
+        .note()
+        .map_or(name.clone(), |n| format!("{name} · {n}"));
+    let blank = match feed {
+        Feed::Missing(_) => Blank::Unavailable(feed.reason()),
+        _ => Blank::Left("queue empty"),
+    };
+    index_frame(fonts, orientation, &header, &rows, page, blank)
+}
+
+/// The Bookshelf list: one paginated list of books (title, "author · NN%"), each row a
+/// `Target::OpenBook(id)` when the entry has a converted-book id, else `Target::Book(path)`. An empty list draws `note` (default "No books found") centred.
+pub fn bookshelf_index(
+    fonts: &Fonts,
+    books: &[BookEntry],
+    page: usize,
+    orientation: Orientation,
+    note: Option<&str>,
+) -> Frame {
+    let rows: Vec<IdxRow> = books
+        .iter()
+        .map(|b| {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(a) = &b.author {
+                parts.push(a.clone());
+            }
+            if let Some(p) = b.percent {
+                parts.push(format!("{p}%"));
+            }
+            IdxRow {
+                title: b.title.clone(),
+                meta: parts.join(" · "),
+                target: b.target(),
+                busy: false,
+            }
+        })
+        .collect();
+    let header = format!("{} · {}", QueueId::Bookshelf.label(), rows.len());
+    index_frame(
+        fonts,
+        orientation,
+        &header,
+        &rows,
+        page,
+        Blank::Centre(note.unwrap_or("No books found")),
+    )
+}
+
+/// `YYYY-MM-DD` as `Nov 11` (English 3-letter month, no leading zero, no year); `None` if malformed.
+pub(crate) fn short_date(d: &str) -> Option<String> {
+    let b = d.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let digits = |r: std::ops::Range<usize>| -> Option<u32> {
+        let t = &b[r];
+        t.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| t.iter().fold(0, |a, c| a * 10 + (c - b'0') as u32))
+    };
+    let (y, m, day) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let max = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + leap as u32,
+        _ => return None,
+    };
+    (1..=max)
+        .contains(&day)
+        .then(|| format!("{} {day}", &crate::MONTHS[m as usize - 1][..3]))
+}
+
+/// Index row meta line: `publication · N min · Nov 11`, each part only when present.
+pub(crate) fn index_meta(
+    publication: Option<&str>,
+    minutes: Option<u32>,
+    date: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(p) = publication {
+        parts.push(p.to_string());
+    }
+    if let Some(m) = minutes {
+        parts.push(format!("{m} min"));
+    }
+    if let Some(d) = date.and_then(short_date) {
+        parts.push(d);
+    }
+    parts.join(" · ")
+}
+
+/// A book's table of contents: a paged list of `toc` entries, each row `Target::TocEntry(n)` (its
+/// index in `toc`), indented by `level`, with Back. An empty list says `No contents`.
+pub fn toc_index(fonts: &Fonts, toc: &[TocEntry], page: usize, orientation: Orientation) -> Frame {
+    const TOC_ROW_H: i32 = 76;
+    let heights = vec![TOC_ROW_H; toc.len()];
+    let header = format!("Contents · {}", toc.len());
+    paged_list(
+        fonts,
+        orientation,
+        &header,
+        &heights,
+        page,
+        Blank::Centre("No contents"),
+        |c, g, k, y| {
+            let e = &toc[k];
+            let indent = 36 * e.level.min(4) as i32;
+            c.s.fill_rect(Rect::new(g.tx, y, MEASURE as u32, 2), 0xB0);
+            let w = if e.level == 0 {
+                Weight::Bold
+            } else {
+                Weight::Medium
+            };
+            let t = fonts.ellipsize(w, &e.title, 30.0, MEASURE - indent);
+            fonts.draw(&mut c.s, w, &t, 30.0, g.tx + indent, y + 48, 0);
+            Target::TocEntry(k as u32)
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_date_formats_and_rejects() {
+        assert_eq!(short_date("2026-11-11").as_deref(), Some("Nov 11"));
+        assert_eq!(short_date("2026-01-05").as_deref(), Some("Jan 5"));
+        assert_eq!(short_date("2024-02-29").as_deref(), Some("Feb 29"));
+        for bad in [
+            "",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-02-30",
+            "2025-02-29",
+            "2026-1-1",
+            "2026/11/11",
+            "2026-11-1x",
+            "Nov 11",
+            "２０２６-11-11",
+            "2026-11-11T00:00",
+        ] {
+            assert_eq!(short_date(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn index_meta_combinations() {
+        let d = Some("2026-11-11");
+        assert_eq!(index_meta(None, None, d), "Nov 11");
+        assert_eq!(index_meta(Some("Pub"), None, d), "Pub · Nov 11");
+        assert_eq!(index_meta(None, Some(5), d), "5 min · Nov 11");
+        assert_eq!(index_meta(Some("Pub"), Some(5), d), "Pub · 5 min · Nov 11");
+        assert_eq!(index_meta(Some("Pub"), Some(5), Some("bad")), "Pub · 5 min");
+        assert_eq!(index_meta(None, None, None), "");
+    }
+}

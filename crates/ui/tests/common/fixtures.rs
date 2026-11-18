@@ -1,0 +1,330 @@
+//! The fixture table: every golden frame by name, with the `-landscape` twins generated.
+
+use super::*;
+
+/// The orientations a fixture row renders. `Both` renders the builder in portrait under `name` and
+/// in landscape under `name-landscape`; `Portrait` and `Landscape` render one frame under `name`
+/// as written (a landscape-only name carries its own suffix).
+#[derive(Clone, Copy)]
+enum Os {
+    Portrait,
+    Landscape,
+    Both,
+}
+
+/// One fixture table row: the name, the orientations, and a builder taking the orientation.
+type Row<'a> = (&'static str, Os, Box<dyn Fn(Orientation) -> Frame + 'a>);
+
+fn row<'a>(name: &'static str, os: Os, build: impl Fn(Orientation) -> Frame + 'a) -> Row<'a> {
+    (name, os, Box::new(build))
+}
+
+fn expand(
+    name: &'static str,
+    os: Os,
+    build: Box<dyn Fn(Orientation) -> Frame + '_>,
+) -> Vec<(&'static str, Frame)> {
+    match os {
+        Os::Portrait => vec![(name, build(P))],
+        Os::Landscape => vec![(name, build(L))],
+        Os::Both => {
+            // Test-only: the derived names live for the process, like the literal ones.
+            let twin: &'static str = Box::leak(format!("{name}-landscape").into_boxed_str());
+            vec![(name, build(P)), (twin, build(L))]
+        }
+    }
+}
+
+pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
+    let long = item(
+        "An extraordinarily long title that must wrap across several lines without ever overflowing the page width or colliding with anything else Supercalifragilisticexpialidocious",
+        30,
+    );
+    let mut long_input = dashboard_input(Some(30));
+    long_input.reading = Feed::Fresh(Cached {
+        value: ReadingIndex {
+            items: vec![ReadingEntry {
+                title: "An extraordinarily long reading title that must wrap and be ellipsized in the small card without overflow at all".into(),
+                ..entries(1).items.remove(0)
+            }],
+        },
+        fetched_at: 0,
+        age_secs: 5,
+    });
+    long_input.date =
+        "Wednesday 30 September with a deliberately overlong date string for the header".into();
+    let item = item("Three page item", 30);
+    let pages = reading_item(f, &item, 0, P).pages;
+    assert!(pages >= 3, "fixture must span 3+ pages, got {pages}");
+    let rows = vec![
+        row("dashboard-fresh", Os::Both, |o| {
+            dashboard(f, &dashboard_input(Some(30)), o)
+        }),
+        row("dashboard-stale", Os::Portrait, |_| {
+            dashboard(f, &dashboard_input(Some(7200)), P)
+        }),
+        row("dashboard-missing", Os::Both, |o| {
+            dashboard(f, &dashboard_input(None), o)
+        }),
+        row("dashboard-long-title", Os::Portrait, |_| {
+            dashboard(f, &long_input, P)
+        }),
+        row("reading-item-long-title", Os::Portrait, |_| {
+            reading_item(f, &long, 0, P)
+        }),
+        row("reading-item-p1", Os::Both, |o| {
+            reading_item(f, &item, 0, o)
+        }),
+        row("reading-item-last", Os::Portrait, |_| {
+            reading_item(f, &item, pages - 1, P)
+        }),
+        row("reading-index", Os::Both, |o| {
+            reading_index(f, &idx_feed(12), None, 0, o, &IndexMarks::default())
+        }),
+        row("reading-index-missing", Os::Portrait, |_| {
+            reading_index(f, &Feed::Missing(None), None, 0, P, &IndexMarks::default())
+        }),
+        row("dashboard-busy", Os::Both, |o| {
+            dashboard(f, &busy_input(), o)
+        }),
+        row("dashboard-usb-hint", Os::Both, |o| {
+            dashboard(f, &usb_input(UsbControl::ReplugHint), o)
+        }),
+        row("dashboard-usb-button", Os::Both, |o| {
+            dashboard(f, &usb_input(UsbControl::Button), o)
+        }),
+        row("reading-item-marked", Os::Both, |o| {
+            ItemLayout::new(f, &item, o, 1, &|_| None).page_frame(f, 0, true, &BarNav::default())
+        }),
+        row("reading-index-pending", Os::Portrait, |_| {
+            reading_index(
+                f,
+                &idx_feed(12),
+                None,
+                0,
+                P,
+                &IndexMarks {
+                    pending: Some("item-1".to_string()),
+                    ..Default::default()
+                },
+            )
+        }),
+        row("reading-index-read-filtered", Os::Portrait, |_| {
+            reading_index(
+                f,
+                &idx_feed(12),
+                None,
+                0,
+                P,
+                &IndexMarks {
+                    read: ids(&["item-0", "item-2", "item-5"]),
+                    ..Default::default()
+                },
+            )
+        }),
+        row("dashboard-tab-works", Os::Portrait, |_| {
+            dashboard(f, &tab_input(QueueId::Works), P)
+        }),
+        row("dashboard-tab-backlog-landscape", Os::Landscape, |_| {
+            dashboard(f, &tab_input(QueueId::Backlog), L)
+        }),
+        row("dashboard-bookshelf", Os::Both, |o| {
+            dashboard(f, &tab_input(QueueId::Bookshelf), o)
+        }),
+        row("dashboard-queue-empty", Os::Both, |o| {
+            dashboard(f, &empty_queue_input(), o)
+        }),
+        row("dashboard-astro-missing", Os::Both, |o| {
+            dashboard(f, &astro_missing_input(), o)
+        }),
+        row("dashboard-moon-waning", Os::Both, |o| {
+            dashboard(f, &moon_input(astro_waning(), "20:40"), o)
+        }),
+        row("dashboard-before-sunrise", Os::Portrait, |_| {
+            dashboard(f, &moon_input(astro(), "05:30"), P)
+        }),
+        row("dashboard-astro-partial", Os::Portrait, |_| {
+            dashboard(f, &astro_partial_input(), P)
+        }),
+        row("away-portrait", Os::Portrait, |_| away(f, P, "14:05")),
+        row("away-landscape", Os::Landscape, |_| away(f, L, "14:05")),
+        row("away-gallery", Os::Portrait, |_| {
+            away_with(f, P, "14:05", &away_content(P, false))
+        }),
+        row("away-quote", Os::Portrait, |_| {
+            away_with(f, P, "14:05", &away_content(P, true).no_image())
+        }),
+        row("away-gallery-quote", Os::Both, |o| {
+            away_with(f, o, "14:05", &away_content(o, true))
+        }),
+        row("away-gallery-quote-top", Os::Both, |o| {
+            away_with(f, o, "14:05", &in_region(o, TOP_BAND))
+        }),
+        row("away-gallery-quote-bottom", Os::Both, |o| {
+            away_with(f, o, "14:05", &in_region(o, BOTTOM_BAND))
+        }),
+        row("away-gallery-quote-column", Os::Both, |o| {
+            away_with(f, o, "14:05", &in_region(o, COLUMN))
+        }),
+        row("reading-item-callout", Os::Portrait, |_| {
+            reading_item(f, &callout_item(), 0, P)
+        }),
+        row("reading-item-nested-list", Os::Portrait, |_| {
+            reading_item(f, &nested_list_item(), 0, P)
+        }),
+        row("reading-item-image", Os::Portrait, |_| {
+            let buf = gradient(600, 300);
+            let it = image_item(Some("item-0/img/0.pgm"), 600, 300, "gradient");
+            let look = |_: &str| {
+                Some(Gray {
+                    w: 600,
+                    h: 300,
+                    data: &buf[..],
+                })
+            };
+            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, false, &BarNav::default())
+        }),
+        row("reading-item-image-placeholder", Os::Portrait, |_| {
+            let buf = gradient(100, 50);
+            let mut it = image_item(None, 600, 300, "A missing picture");
+            it.blocks.insert(
+                2,
+                Block {
+                    kind: BlockKind::Image,
+                    src: Some("item-0/img/1.pgm".into()),
+                    w: Some(600),
+                    h: Some(300),
+                    alt: Some("wrong-size buffer".into()),
+                    ..Default::default()
+                },
+            );
+            let look = |_: &str| {
+                Some(Gray {
+                    w: 100,
+                    h: 50,
+                    data: &buf[..],
+                })
+            };
+            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, false, &BarNav::default())
+        }),
+        row("reading-index-today", Os::Both, |o| {
+            reading_index(
+                f,
+                &idx_feed(40),
+                Some(QueueId::Today),
+                0,
+                o,
+                &IndexMarks::default(),
+            )
+        }),
+        row("reading-index-works", Os::Portrait, |_| {
+            reading_index(
+                f,
+                &idx_feed(40),
+                Some(QueueId::Works),
+                0,
+                P,
+                &IndexMarks::default(),
+            )
+        }),
+        row("bookshelf-index", Os::Both, |o| {
+            bookshelf_index(f, &bookshelf(), 0, o, None)
+        }),
+        row("bookshelf-index-empty", Os::Portrait, |_| {
+            bookshelf_index(f, &[], 0, P, None)
+        }),
+        row("reading-item-italic", Os::Portrait, |_| {
+            ItemLayout::from_blocks(f, "Italics", None, &book_blocks(), P, 1, &|_| None).page_frame(
+                f,
+                0,
+                false,
+                &BarNav::default(),
+            )
+        }),
+        row("reading-item-progress", Os::Portrait, |_| {
+            ItemLayout::new(f, &item, P, 1, &|_| None).page_frame(
+                f,
+                0,
+                false,
+                &BarNav {
+                    progress: Some(42),
+                    ..nav(7)
+                },
+            )
+        }),
+        row("book-page-noteref", Os::Portrait, |_| {
+            book_layout(f, P).book_frame(f, 0, &book_nav())
+        }),
+        row("book-page-landscape", Os::Landscape, |_| {
+            book_layout(f, L).book_frame(f, 0, &BarNav::default())
+        }),
+        row("toc-index", Os::Portrait, |_| toc_index(f, &toc(), 0, P)),
+        row("toc-index-page2", Os::Portrait, |_| {
+            toc_index(f, &toc(), 1, P)
+        }),
+        row("toc-index-empty", Os::Portrait, |_| toc_index(f, &[], 0, P)),
+        row("note-page", Os::Portrait, |_| {
+            note_page(f, &note(), 0, P, 1, &|_| None)
+        }),
+        row("bookshelf-index-converted", Os::Portrait, |_| {
+            bookshelf_index(f, &converted_shelf(), 0, P, None)
+        }),
+        row("reading-index-progress", Os::Portrait, |_| {
+            reading_index(
+                f,
+                &idx_feed(12),
+                None,
+                0,
+                P,
+                &IndexMarks {
+                    progress: progress_map(),
+                    ..Default::default()
+                },
+            )
+        }),
+        row("dashboard-bookshelf-converted", Os::Portrait, |_| {
+            let mut i = tab_input(QueueId::Bookshelf);
+            i.bookshelf = converted_shelf();
+            dashboard(f, &i, P)
+        }),
+        row("dashboard-queue-progress", Os::Portrait, |_| {
+            let mut i = dashboard_input(Some(30));
+            i.progress = progress_map();
+            dashboard(f, &i, P)
+        }),
+        row("reading-item-bar-first", Os::Portrait, |_| {
+            bar_frame(f, &item, P, 1, 0, nav(1))
+        }),
+        row("reading-item-bar-middle", Os::Portrait, |_| {
+            bar_frame(f, &item, P, 1, 1, nav(50))
+        }),
+        row("reading-item-bar-last", Os::Portrait, |_| {
+            bar_frame(f, &item, P, 1, 1, nav(98))
+        }),
+        row("reading-item-bar-landscape", Os::Landscape, |_| {
+            bar_frame(f, &item, L, 1, 1, nav(50))
+        }),
+        row("reading-item-small", Os::Both, |o| {
+            bar_frame(f, &item, o, 0, 1, nav(50))
+        }),
+        row("reading-item-large", Os::Both, |o| {
+            bar_frame(f, &item, o, 2, 1, nav(50))
+        }),
+        row("dashboard-burn-arc", Os::Both, |o| {
+            dashboard(f, &burn_input(BurnStyle::Arc), o)
+        }),
+        row("dashboard-burn-ring", Os::Both, |o| {
+            dashboard(f, &burn_input(BurnStyle::Ring), o)
+        }),
+        row("dashboard-burn-bars", Os::Both, |o| {
+            dashboard(f, &burn_input(BurnStyle::Bars), o)
+        }),
+        row("settings", Os::Both, |o| settings(f, &settings_input(), o)),
+        row("dashboard-compact", Os::Both, |o| {
+            dashboard(f, &compact_input(), o)
+        }),
+    ];
+    rows.into_iter()
+        .flat_map(|(name, os, build)| expand(name, os, build))
+        .collect()
+}
