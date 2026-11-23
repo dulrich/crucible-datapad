@@ -1,5 +1,5 @@
 //! Throwaway WP-1 mocks of the reader chrome (deleted in WP-2): immersive page, shown-controls
-//! arrangements, light labelling and tap zones, as PGM files in `runs/spike/datapad-reader-chrome/`.
+//! arrangements, light labelling and tap zones, as PGM files in `target/ui-mocks/` (never into the tree).
 //! Pictures only: the page text is drawn directly from the golden fixtures' text and the chrome is
 //! drawn here from the public `Fonts` and `screen::Surface` API (no hit targets, no behaviour).
 #[path = "../tests/common/mod.rs"]
@@ -608,8 +608,7 @@ fn zones(f: &Fonts, o: Orientation) -> Surface {
 }
 
 fn main() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../runs/spike/datapad-reader-chrome");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ui-mocks");
     std::fs::create_dir_all(&dir).expect("create output dir");
     let f = Fonts::embedded();
     let save = |name: String, s: Surface| {
