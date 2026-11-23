@@ -41,6 +41,8 @@ enum In {
     Net(NetDone),
     /// A UDC link edge (`online` true, `offline` false).
     UsbLink(bool),
+    /// A charger edge (present true, absent false).
+    PowerSource(bool),
 }
 
 fn input_thread(tx: mpsc::Sender<(Instant, In)>) {
@@ -69,12 +71,13 @@ fn input_thread(tx: mpsc::Sender<(Instant, In)>) {
 /// The power key node: opened read-only and never grabbed, so powerd keeps seeing the key too.
 const POWER_KEY: &str = "/dev/input/event0";
 
-fn power_thread(tx: mpsc::Sender<(Instant, In)>) {
+/// Start the power key reader; `true` when it is live (the node opened). Auto-away runs only then.
+fn power_thread(tx: mpsc::Sender<(Instant, In)>) -> bool {
     let mut f = match File::open(POWER_KEY) {
         Ok(f) => f,
         Err(e) => {
             logf!("power key: open {POWER_KEY}: {e}; no away screen this session");
-            return;
+            return false;
         }
     };
     logf!("power key: reading {POWER_KEY} (no grab)");
@@ -90,6 +93,7 @@ fn power_thread(tx: mpsc::Sender<(Instant, In)>) {
             }
         }
     });
+    true
 }
 
 /// A semantic event set aside by the page-turn drain, processed first on the next loop iteration.
@@ -98,6 +102,7 @@ enum Held {
     Power(Instant),
     Net(NetDone),
     UsbLink(bool),
+    PowerSource(bool),
 }
 
 /// A power press made before the last power-caused whole-frame redraw (away entry or exit) finished
@@ -156,12 +161,16 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                     disp.update(&f.surface, button, Waveform::Du, UpdateMode::Partial);
                 }
             }
-            Draw::Away { hhmm, content } => {
+            Draw::Away {
+                hhmm,
+                content,
+                by_press,
+            } => {
                 let f = ui::away_with(&s.fonts, s.orientation, &hhmm, &content);
                 let (w, m) = s.policy.away();
                 disp.whole(&f, w, m);
                 s.highlighted = None;
-                s.drawn_away(Instant::now());
+                s.away_drawn(by_press, Instant::now());
             }
             Draw::Whole {
                 wave,
@@ -309,11 +318,17 @@ fn usb_hand_back(s: &mut Session, net: &mut NetHandle) -> i32 {
 pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> (i32, After) {
     let (tx, rx) = mpsc::channel();
     input_thread(tx.clone());
-    power_thread(tx.clone());
+    let power_key_live = power_thread(tx.clone());
     {
         // A stale marker was cleared at the start of run(), before this thread exists.
         let utx = tx.clone();
-        uevent::spawn(move |online| utx.send((Instant::now(), In::UsbLink(online))).is_ok());
+        uevent::spawn(move |e| {
+            let m = match e {
+                uevent::Edge::Udc(online) => In::UsbLink(online),
+                uevent::Edge::Charger(present) => In::PowerSource(present),
+            };
+            utx.send((Instant::now(), m)).is_ok()
+        });
     }
     let (outbox, err) = Outbox::load(Path::new(config::OUTBOX_PATH));
     if let Some(e) = err {
@@ -339,6 +354,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
     );
     let t0 = Instant::now();
     let ms = |t: Instant| t.duration_since(t0).as_millis() as u64;
+    let secs = |t: Instant| t.duration_since(t0).as_secs_f64();
     // B6: the recogniser works in the opened panel's (portrait) pixels.
     let g = disp.fb.inner().geometry();
     let mut rec = Recogniser::new(g.width, g.height, ui::EXIT_SIZE, state.orientation);
@@ -352,6 +368,15 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         Box::new(ops),
         outbox,
         state_path(),
+    );
+    s.power_key_live = power_key_live;
+    let powered = usb::charger_present();
+    s.seed_power(powered, 0.0);
+    logf!(
+        "power: charger {} (start), auto-away {} min, power key {}",
+        if powered { "present" } else { "absent" },
+        s.auto_away_min(),
+        if power_key_live { "live" } else { "not live" }
     );
     s.light.apply(s.ops.as_mut());
     // First paint from the file cache, before the scheduler's first tick brings Wi-Fi up for the
@@ -383,6 +408,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         let mut power = false;
         let mut net_done = None;
         let mut usb_edge = None;
+        let mut power_edge = None;
         let mut ev_at = Instant::now();
         // The receive timed out with nothing pending: the only state the suspend point accepts.
         let mut timed_out = false;
@@ -392,20 +418,28 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                     ev_at = t;
                     gesture = Some(g);
                 }
+                // Its idle reset was taken when the drain set it aside.
                 Held::Power(t) => power = fresh_power(&s, t),
                 Held::Net(d) => net_done = Some(d),
                 Held::UsbLink(o) => usb_edge = Some(o),
+                Held::PowerSource(p) => power_edge = Some(p),
             }
         } else if input_alive {
             match rx.recv_timeout(timeout) {
                 Ok((t, In::Touch(ev))) => {
+                    // Any touch resets the idle clock: contact down and the exit hold included.
+                    s.note_input(secs(t));
                     ev_at = t;
                     gesture = rec.event(ev, ms(t));
                 }
-                Ok((t, In::Power)) => power = fresh_power(&s, t),
+                Ok((t, In::Power)) => {
+                    s.note_input(secs(t));
+                    power = fresh_power(&s, t);
+                }
                 Ok((_, In::Net(d))) => net_done = Some(d),
                 // Returns below before the suspend point, so it also pre-empts a re-suspend.
                 Ok((_, In::UsbLink(o))) => usb_edge = Some(o),
+                Ok((_, In::PowerSource(p))) => power_edge = Some(p),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     timed_out = true;
                 }
@@ -418,6 +452,8 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
             std::thread::sleep(timeout);
         }
         if let Some(online) = usb_edge {
+            // Logged before the hand-back return, so a recurrence of the button question leaves evidence.
+            logf!("usb: udc {}", if online { "online" } else { "offline" });
             match usb::edge_action(s.cfg.usb, online) {
                 usb::EdgeAction::HandBack => return (usb_hand_back(&mut s, &mut net), After::None),
                 usb::EdgeAction::Ignore => {}
@@ -440,6 +476,14 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         }
         let gesture = gesture.or_else(|| rec.poll(ms(Instant::now())));
         let now = now_secs();
+        if let Some(present) = power_edge {
+            logf!(
+                "power: charger {}",
+                if present { "present" } else { "absent" }
+            );
+            let req = s.on_power_source(present, now, t0.elapsed().as_secs_f64());
+            apply(&mut s, &mut disp, &net, req);
+        }
         if power {
             let req = s.on_power(now);
             apply(&mut s, &mut disp, &net, req);
@@ -471,28 +515,40 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                 };
                 let target = resolve(&s.view, s.frame.as_ref(), s.controls_shown(), g);
                 let orientation = s.orientation;
+                // Touches and presses the drain consumes still count as input (idle reset).
+                let mut drained_input: Option<Instant> = None;
                 let req = s.on_tap(target.as_ref(), t_down, now, |s, first| {
                     let dr = coalesce::drain(
                         first,
                         || rx.try_recv().ok(),
                         |(at, item)| match item {
-                            In::Touch(ev) => drain_step(
-                                &s.view,
-                                s.frame.as_ref(),
-                                s.controls_shown(),
-                                s.turn_quiet,
-                                rec.event(ev, ms(at)),
-                                at,
-                                |g| Held::Gesture(g, at),
-                            ),
-                            In::Power => coalesce::Step::Barrier(Held::Power(at)),
+                            In::Touch(ev) => {
+                                drained_input = Some(at);
+                                drain_step(
+                                    &s.view,
+                                    s.frame.as_ref(),
+                                    s.controls_shown(),
+                                    s.turn_quiet,
+                                    rec.event(ev, ms(at)),
+                                    at,
+                                    |g| Held::Gesture(g, at),
+                                )
+                            }
+                            In::Power => {
+                                drained_input = Some(at);
+                                coalesce::Step::Barrier(Held::Power(at))
+                            }
                             In::Net(d) => coalesce::Step::Barrier(Held::Net(d)),
                             In::UsbLink(o) => coalesce::Step::Barrier(Held::UsbLink(o)),
+                            In::PowerSource(p) => coalesce::Step::Barrier(Held::PowerSource(p)),
                         },
                     );
                     held = dr.barrier;
                     (dr.delta, dr.turns)
                 });
+                if let Some(at) = drained_input {
+                    s.note_input(secs(at));
+                }
                 if s.orientation != orientation {
                     rec.set_orientation(s.orientation);
                 }

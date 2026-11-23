@@ -73,6 +73,11 @@ impl Scheduler {
         self.refresh_secs = refresh_secs;
     }
 
+    /// Seconds since the last refresh start (scheduled, manual or power-triggered), `None` before the first.
+    pub fn refresh_age(&self, wall: u64) -> Option<u64> {
+        self.last_refresh.map(|r| wall.saturating_sub(r))
+    }
+
     fn pend(&mut self, due: Due) {
         self.pending.get_or_insert(due);
     }
@@ -309,6 +314,32 @@ mod tests {
         /// The full was caused only by the refresh start (nav policy applies).
         refresh_full: bool,
         resumed: bool,
+    }
+
+    #[test]
+    fn refresh_age_follows_refreshed_and_the_first_tick() {
+        let mut s = super::Scheduler::new(1800);
+        assert_eq!(s.refresh_age(100), None);
+        s.refreshed(1000);
+        assert_eq!(s.refresh_age(1050), Some(50));
+        assert_eq!(s.refresh_age(900), Some(0), "never negative");
+    }
+
+    #[test]
+    fn powered_interval_switches_both_ways_from_the_last_refresh() {
+        let at = |wall: u64| Tick {
+            mono: wall as f64,
+            wall,
+            screensaver: false,
+        };
+        let mut s = super::Scheduler::new(1800);
+        assert!(s.tick(at(1000)).refresh_feeds);
+        s.set_refresh_secs(300);
+        assert!(!s.tick(at(1299)).refresh_feeds);
+        assert!(s.tick(at(1300)).refresh_feeds, "5 min after the last");
+        s.set_refresh_secs(1800);
+        assert!(!s.tick(at(1600)).refresh_feeds);
+        assert!(s.tick(at(3100)).refresh_feeds);
     }
 
     #[test]

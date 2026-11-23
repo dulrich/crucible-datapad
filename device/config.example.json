@@ -14,7 +14,7 @@
   "prefetch_top": 10,
   "net_linger_secs": 20,
   "unsupported_glyphs": "strip",
-  "away": { "mode": "none", "suspend": true },
+  "away": { "mode": "none", "suspend": true, "auto_minutes": 10 },
   "usb": { "mode": "button" },
   "waveforms": {
     "nav": "REAGL",

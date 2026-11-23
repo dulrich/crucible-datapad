@@ -46,6 +46,7 @@ impl Session {
             Some(Target::PrevPage | Target::NextPage) if self.controls_shown() => Some(&hide),
             t => t,
         };
+        let home = matches!(target, Some(Target::Home)) && !matches!(self.view, View::Dashboard);
         let mut draw = match target {
             Some(t) => match self.tap_any(t, now, &mut req) {
                 Some(d) => d,
@@ -76,6 +77,14 @@ impl Session {
                 turned,
                 prefetch_index: true,
             });
+        }
+        // Home onto the dashboard (a list, an item or a book: every path lands here): on power, refresh
+        // when stale. The dashboard is redrawn whole anyway, so the Busy partial is dropped.
+        if home && matches!(self.view, View::Dashboard) {
+            self.home_landed(now, &mut req);
+            if req.draws.iter().any(|d| matches!(d, Draw::Whole { .. })) {
+                req.draws.retain(|d| *d != Draw::Busy);
+            }
         }
         req
     }
@@ -158,7 +167,7 @@ impl Session {
             }
             Setting::Refresh(i) if usize::from(i) < REFRESH_CHOICES_MIN.len() => {
                 self.prefs.refresh_min = Some(REFRESH_CHOICES_MIN[usize::from(i)]);
-                self.sched.set_refresh_secs(self.refresh_secs());
+                self.sched.set_refresh_secs(self.sched_refresh_secs());
             }
             Setting::Suspend(on) => self.prefs.suspend = Some(on),
             Setting::BurnStyle(i) if ui::BurnStyle::from_index(i).is_some() => {

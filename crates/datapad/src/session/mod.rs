@@ -86,7 +86,13 @@ pub enum Draw {
     /// Render, then partials of the busy rects only (status GL16, refresh segment DU).
     Busy,
     /// The away screen with this clock, GC16 full; clears the highlight.
-    Away { hhmm: String, content: AwayContent },
+    /// `by_press`: a power press caused it (only that draw stamps `power_quiet`; the idle timer's does not,
+    /// or the first wake press would be dropped as stale).
+    Away {
+        hhmm: String,
+        content: AwayContent,
+        by_press: bool,
+    },
     /// Render and draw the whole frame; then `drawn_full`, clear the highlight, start the
     /// page-turn quiet window if `turned`, and prefetch a shown index page if `prefetch_index`.
     Whole {
@@ -195,6 +201,14 @@ pub struct Session {
     /// The Settings overrides and reading positions as loaded and changed (orientation, light
     /// and the away fields are the session's own fields above; `persist` joins the two).
     pub prefs: Prefs,
+    /// The charger is present (a cable with power is in): seeded at start, then by the uevent edges.
+    pub powered: bool,
+    /// A plug was seen while away: the first active tick refreshes if still powered.
+    plug_pending: bool,
+    /// The `/dev/input/event0` reader is running: auto-away needs it (it is the only way back from away).
+    pub power_key_live: bool,
+    /// Monotonic seconds of the last touch or power press (or the last unplug / the start).
+    last_input: f64,
 }
 
 /// The config state path (a constant on the device; tests use a temp file).
@@ -256,6 +270,10 @@ impl Session {
             list_top: Vec::new(),
             shelf_page: 0,
             prefs: state.prefs.clone(),
+            powered: false,
+            plug_pending: false,
+            power_key_live: false,
+            last_input: 0.0,
         };
         s.load_books();
         s

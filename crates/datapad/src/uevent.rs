@@ -79,30 +79,68 @@ pub fn udc_edge(buf: &[u8]) -> Option<bool> {
     }
 }
 
+/// The charger power-supply devpath suffix whose `change` carries `POWER_SUPPLY_PRESENT`.
+const CHARGER_SUFFIX: &str = "/power_supply/max77696-charger";
+
+/// The charger-present edge in a uevent datagram: a `change@<devpath>` whose devpath ends with
+/// `/power_supply/max77696-charger` and that carries `POWER_SUPPLY_PRESENT=1|0` among its NUL-separated
+/// fields is `Some(present)`. The battery's periodic `change`, the UIC, the platform `add`/`remove` of
+/// `max77696-charger.0`, a missing or garbled `PRESENT` and garbage are `None`.
+pub fn charger_edge(buf: &[u8]) -> Option<bool> {
+    let mut fields = buf.split(|&b| b == 0);
+    let header = std::str::from_utf8(fields.next()?).ok()?;
+    match header.split_once('@')? {
+        ("change", d) if d.ends_with(CHARGER_SUFFIX) => {}
+        _ => return None,
+    }
+    fields.find_map(|f| match f {
+        b"POWER_SUPPLY_PRESENT=1" => Some(true),
+        b"POWER_SUPPLY_PRESENT=0" => Some(false),
+        _ => None,
+    })
+}
+
+/// One edge the listener reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    /// The UDC link: `online` true, `offline` false.
+    Udc(bool),
+    /// The charger: present (a cable with power) true, absent false.
+    Charger(bool),
+}
+
+/// The edge a datagram carries, if any.
+pub fn edge(buf: &[u8]) -> Option<Edge> {
+    udc_edge(buf)
+        .map(Edge::Udc)
+        .or_else(|| charger_edge(buf).map(Edge::Charger))
+}
+
 /// True for exactly the host-connection uevent (`online`).
 #[cfg(test)]
 pub fn is_usb_host_online(buf: &[u8]) -> bool {
     udc_edge(buf) == Some(true)
 }
 
-/// Bind the socket and call `on_edge(online)` for every UDC `online`/`offline` event until it returns `false` or the
-/// socket fails. A bind failure is logged once and the thread ends (no USB hand-back this session).
-pub fn spawn(on_edge: impl Fn(bool) -> bool + Send + 'static) {
+/// Bind the socket and call `on_edge` for every UDC `online`/`offline` and charger present/absent event until it
+/// returns `false` or the socket fails. A bind failure is logged once and the thread ends (no USB hand-back and no
+/// power-source edges this session).
+pub fn spawn(on_edge: impl Fn(Edge) -> bool + Send + 'static) {
     let mut sock = match uevent_socket() {
         Ok(s) => s,
         Err(e) => {
-            crate::logf!("uevent: {e}; no USB hand-back this session");
+            crate::logf!("uevent: {e}; no USB hand-back or power edges this session");
             return;
         }
     };
-    crate::logf!("uevent: listening for {UDC_DEVPATH} online/offline");
+    crate::logf!("uevent: listening for {UDC_DEVPATH} online/offline and charger present/absent");
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
             match sock.read(&mut buf) {
                 Ok(n) => {
-                    if let Some(online) = udc_edge(&buf[..n]) {
-                        if !on_edge(online) {
+                    if let Some(e) = edge(&buf[..n]) {
+                        if !on_edge(e) {
                             return;
                         }
                     }
@@ -119,7 +157,7 @@ pub fn spawn(on_edge: impl Fn(bool) -> bool + Send + 'static) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_usb_host_online, udc_edge};
+    use super::{charger_edge, edge, is_usb_host_online, udc_edge, Edge};
 
     const ONLINE: &[u8] = b"online@/devices/platform/fsl-usb2-udc\0ACTION=online\0DEVPATH=/devices/platform/fsl-usb2-udc\0SUBSYSTEM=platform\0DRIVER=fsl-usb2-udc\0";
 
@@ -145,6 +183,57 @@ mod tests {
         assert!(!is_usb_host_online(psy));
         for g in [&b""[..], b"\0", b"garbage", b"online@", b"\xff\xfe@x\0"] {
             assert!(!is_usb_host_online(g));
+        }
+    }
+
+    // Captured on device (power spike, 2026-11-23): kernel netlink payloads, NUL-separated.
+    const CHARGER_ON: &[u8] = b"change@/devices/platform/imx-i2c.0/i2c-0/0-003c/max77696-charger.0/power_supply/max77696-charger\0ACTION=change\0DEVPATH=/devices/platform/imx-i2c.0/i2c-0/0-003c/max77696-charger.0/power_supply/max77696-charger\0SUBSYSTEM=power_supply\0POWER_SUPPLY_NAME=max77696-charger\0POWER_SUPPLY_PRESENT=1\0POWER_SUPPLY_ONLINE=1\0SEQNUM=114380\0";
+    const CHARGER_OFF: &[u8] = b"change@/devices/platform/imx-i2c.0/i2c-0/0-003c/max77696-charger.0/power_supply/max77696-charger\0ACTION=change\0DEVPATH=/devices/platform/imx-i2c.0/i2c-0/0-003c/max77696-charger.0/power_supply/max77696-charger\0SUBSYSTEM=power_supply\0POWER_SUPPLY_NAME=max77696-charger\0POWER_SUPPLY_PRESENT=0\0POWER_SUPPLY_ONLINE=0\0SEQNUM=114391\0";
+    const BATTERY: &[u8] = b"change@/devices/platform/imx-i2c.0/i2c-0/0-003c/max77696-battery.0/power_supply/max77696-battery\0ACTION=change\0DEVPATH=/devices/platform/imx-i2c.0/i2c-0/0-003c/max77696-battery.0/power_supply/max77696-battery\0SUBSYSTEM=power_supply\0POWER_SUPPLY_NAME=max77696-battery\0POWER_SUPPLY_PRESENT=1\0POWER_SUPPLY_CAPACITY=87\0SEQNUM=114381\0";
+
+    #[test]
+    fn charger_present_and_absent() {
+        assert_eq!(charger_edge(CHARGER_ON), Some(true));
+        assert_eq!(charger_edge(CHARGER_OFF), Some(false));
+        assert_eq!(edge(CHARGER_ON), Some(Edge::Charger(true)));
+        assert_eq!(edge(CHARGER_OFF), Some(Edge::Charger(false)));
+        assert_eq!(edge(ONLINE), Some(Edge::Udc(true)));
+        assert_eq!(charger_edge(ONLINE), None);
+    }
+
+    #[test]
+    fn charger_ignores_battery_uic_and_platform_events() {
+        // The battery reports PRESENT=1 too, every ~30 s: its devpath decides.
+        assert_eq!(charger_edge(BATTERY), None);
+        let uic = b"change@/devices/platform/imx-i2c.0/i2c-0/0-003c/max77696-uic.0/power_supply/max77696-uic\0POWER_SUPPLY_PRESENT=1\0";
+        assert_eq!(charger_edge(uic), None);
+        let remove = b"remove@/devices/platform/imx-i2c.0/i2c-0/0-003c/max77696-charger.0\0ACTION=remove\0DEVPATH=/devices/platform/imx-i2c.0/i2c-0/0-003c/max77696-charger.0\0SUBSYSTEM=platform\0POWER_SUPPLY_PRESENT=0\0";
+        assert_eq!(charger_edge(remove), None);
+        let add = b"add@/devices/platform/imx-i2c.0/i2c-0/0-003c/max77696-charger.0\0ACTION=add\0";
+        assert_eq!(charger_edge(add), None);
+        // The right devpath with another action is not an edge either.
+        let added = b"add@/devices/x/power_supply/max77696-charger\0POWER_SUPPLY_PRESENT=1\0";
+        assert_eq!(charger_edge(added), None);
+    }
+
+    #[test]
+    fn charger_truncated_and_garbage_are_nothing() {
+        let hdr = b"change@/devices/x/max77696-charger.0/power_supply/max77696-charger\0";
+        assert_eq!(charger_edge(hdr), None, "no PRESENT field");
+        let junk = b"change@/devices/x/power_supply/max77696-charger\0POWER_SUPPLY_PRESENT=2\0";
+        assert_eq!(charger_edge(junk), None);
+        let empty = b"change@/devices/x/power_supply/max77696-charger\0POWER_SUPPLY_PRESENT=\0";
+        assert_eq!(charger_edge(empty), None);
+        // A payload cut inside the PRESENT value (no 0/1 yet) or inside the header.
+        assert_eq!(
+            charger_edge(&CHARGER_ON[..CHARGER_ON.len() - 40]),
+            None,
+            "cut before PRESENT"
+        );
+        assert_eq!(charger_edge(&CHARGER_ON[..30]), None, "cut in the header");
+        for g in [&b""[..], b"\0", b"garbage", b"change@", b"\xff\xfe@x\0"] {
+            assert_eq!(charger_edge(g), None);
+            assert_eq!(edge(g), None);
         }
     }
 }

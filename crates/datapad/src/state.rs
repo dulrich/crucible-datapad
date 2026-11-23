@@ -57,6 +57,9 @@ pub struct Prefs {
         serialize_with = "ser_usb_mode"
     )]
     pub usb_mode: Option<UsbMode>,
+    /// Auto-away minutes on battery (`0` = off); beats `config.json` `away.auto_minutes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_away_min: Option<u8>,
     /// Token-burn style, an index into `ui::BurnStyle::ALL` (default 0, Arc).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burn_style: Option<u8>,
@@ -192,6 +195,8 @@ struct StateFile {
     #[serde(default)]
     usb_mode: serde_json::Value,
     #[serde(default)]
+    auto_away_min: serde_json::Value,
+    #[serde(default)]
     burn_style: serde_json::Value,
     #[serde(default)]
     after_nav: serde_json::Value,
@@ -290,6 +295,7 @@ impl State {
                 .and_then(|m| u32::try_from(m).ok())
                 .filter(|m| ui::REFRESH_CHOICES_MIN.contains(m)),
             suspend: f.suspend.as_bool(),
+            auto_away_min: f.auto_away_min.as_u64().and_then(|m| u8::try_from(m).ok()),
             // An unknown name drops (the config value applies), like an unknown `away_mode`.
             usb_mode: f.usb_mode.as_str().and_then(UsbMode::parse),
             burn_style: small_index(&f.burn_style, ui::BurnStyle::ALL.len()),
@@ -419,6 +425,11 @@ impl Prefs {
             .map_or(cfg.refresh_secs, |m| u64::from(m) * 60)
     }
 
+    /// Auto-away minutes in force (`0` = off): the override, else `config.json`.
+    pub fn auto_away_min(&self, cfg: &Config) -> u8 {
+        self.auto_away_min.unwrap_or(cfg.away.auto_minutes)
+    }
+
     /// Suspend-while-away in force.
     pub fn suspend_enabled(&self, cfg: &Config) -> bool {
         self.suspend.unwrap_or(cfg.away.suspend)
@@ -473,6 +484,7 @@ mod tests {
                 density: Some(0),
                 refresh_min: Some(15),
                 suspend: Some(false),
+                auto_away_min: Some(5),
                 usb_mode: Some(UsbMode::Handback),
                 burn_style: Some(2),
                 after_nav: Some(1),
@@ -881,6 +893,7 @@ mod tests {
                 density: Some(0),
                 refresh_min: Some(15),
                 suspend: Some(false),
+                auto_away_min: None,
                 usb_mode: Some(UsbMode::Handback),
                 burn_style: Some(1),
                 after_nav: None,
@@ -920,6 +933,33 @@ mod tests {
         let st = pinned_full_state();
         assert_eq!(st.to_json(), want);
         assert_eq!(State::parse(want), Some(st));
+    }
+
+    #[test]
+    fn auto_away_pref_round_trips_and_resolves() {
+        let cfg = Config::default();
+        let mut p = Prefs::default();
+        assert_eq!(p.auto_away_min(&cfg), 10, "config default");
+        p.auto_away_min = Some(0);
+        assert_eq!(p.auto_away_min(&cfg), 0, "override beats config; 0 is off");
+        let st = State {
+            prefs: Prefs {
+                auto_away_min: Some(15),
+                ..Prefs::default()
+            },
+            ..State::default()
+        };
+        let json = st.to_json();
+        assert!(json.contains(r#""auto_away_min":15"#));
+        assert_eq!(State::parse(&json), Some(st));
+        // An old file without the key loads as None; garbage drops only the field.
+        let old = State::parse(r#"{"orientation":"portrait","light":0}"#).unwrap();
+        assert_eq!(old.prefs.auto_away_min, None);
+        for bad in ["\"x\"", "-1", "300", "2.5", "true"] {
+            let t = format!(r#"{{"orientation":"portrait","light":1,"auto_away_min":{bad}}}"#);
+            let s = State::parse(&t).unwrap();
+            assert_eq!((s.light, s.prefs.auto_away_min), (1, None), "{bad}");
+        }
     }
 
     #[test]

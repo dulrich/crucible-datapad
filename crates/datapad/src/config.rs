@@ -109,13 +109,20 @@ pub struct Away {
     pub mode: AwayMode,
     /// Suspend to RAM while away and quiescent (radio off, net idle).
     pub suspend: bool,
+    /// Minutes without a touch or power press (on battery) before the session enters away itself
+    /// (`0` = off).
+    pub auto_minutes: u8,
 }
+
+/// The `away.auto_minutes` default.
+pub const AUTO_AWAY_DEFAULT_MIN: u8 = 10;
 
 impl Default for Away {
     fn default() -> Self {
         Away {
             mode: AwayMode::None,
             suspend: true,
+            auto_minutes: AUTO_AWAY_DEFAULT_MIN,
         }
     }
 }
@@ -125,6 +132,7 @@ impl Default for Away {
 struct RawAway {
     mode: String,
     suspend: serde_json::Value,
+    auto_minutes: serde_json::Value,
 }
 
 impl Default for RawAway {
@@ -132,6 +140,7 @@ impl Default for RawAway {
         RawAway {
             mode: "none".into(),
             suspend: serde_json::Value::Bool(true),
+            auto_minutes: serde_json::Value::from(AUTO_AWAY_DEFAULT_MIN),
         }
     }
 }
@@ -375,6 +384,16 @@ impl RawConfig {
                 v => {
                     warnings.push(format!("away.suspend: not a bool {v}, using true"));
                     true
+                }
+            },
+            auto_minutes: match self.away.auto_minutes.as_u64().map(u8::try_from) {
+                Some(Ok(m)) => m,
+                _ => {
+                    warnings.push(format!(
+                        "away.auto_minutes: not a minute count 0..=255 {}, using {AUTO_AWAY_DEFAULT_MIN}",
+                        self.away.auto_minutes
+                    ));
+                    AUTO_AWAY_DEFAULT_MIN
                 }
             },
         };
@@ -628,6 +647,22 @@ mod tests {
         assert_eq!(sus(r#"{"away":{"mode":"none"}}"#), (true, 0));
         assert_eq!(sus(r#"{"away":{"suspend":false}}"#), (false, 0));
         assert_eq!(sus(r#"{"away":{"suspend":"no"}}"#), (true, 1));
+    }
+
+    #[test]
+    fn away_auto_minutes_default_and_malformed() {
+        let auto = |j: &str| {
+            let c = Config::parse(j).0;
+            (c.away.auto_minutes, c.warnings.len())
+        };
+        assert_eq!(Config::default().away.auto_minutes, 10);
+        assert_eq!(auto("{}"), (10, 0));
+        assert_eq!(auto(r#"{"away":{"auto_minutes":0}}"#), (0, 0));
+        assert_eq!(auto(r#"{"away":{"auto_minutes":15}}"#), (15, 0));
+        assert_eq!(auto(r#"{"away":{"auto_minutes":"5"}}"#), (10, 1));
+        assert_eq!(auto(r#"{"away":{"auto_minutes":-1}}"#), (10, 1));
+        assert_eq!(auto(r#"{"away":{"auto_minutes":300}}"#), (10, 1));
+        assert_eq!(auto(r#"{"away":{"auto_minutes":2.5}}"#), (10, 1));
     }
 
     #[test]
