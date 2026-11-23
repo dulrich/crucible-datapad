@@ -229,9 +229,11 @@ pub fn book_turn(
 
 /// The one gesture→target resolution: a tap hits the frame's targets; a swipe maps to a page turn
 /// (index and item views only) and never activates the target under its start.
-pub fn resolve(view: &View, frame: Option<&Frame>, g: Gesture) -> Option<Target> {
+/// While the reader `shown` controls are up, a swipe only hides them (it turns no page).
+pub fn resolve(view: &View, frame: Option<&Frame>, shown: bool, g: Gesture) -> Option<Target> {
     match g {
         Gesture::Tap(x, y) => frame.and_then(|f| ui::hit_test(f, x, y)),
+        Gesture::Swipe(_) if shown && view.paged() => Some(Target::HideControls),
         Gesture::Swipe(Dir::Left) if view.paged() => Some(Target::NextPage),
         Gesture::Swipe(Dir::Right) if view.paged() => Some(Target::PrevPage),
         _ => None,
@@ -249,6 +251,7 @@ pub fn is_stale(quiet: Option<Instant>, at: Instant) -> bool {
 pub fn drain_step<T>(
     view: &View,
     frame: Option<&Frame>,
+    shown: bool,
     quiet: Option<Instant>,
     g: Option<Gesture>,
     at: Instant,
@@ -257,7 +260,10 @@ pub fn drain_step<T>(
     match g {
         None | Some(Gesture::Down(..)) => coalesce::Step::Skip,
         Some(g @ Gesture::Exit) => coalesce::Step::Barrier(hold(g)),
-        Some(g) => match resolve(view, frame, g).as_ref().and_then(coalesce::turn_of) {
+        Some(g) => match resolve(view, frame, shown, g)
+            .as_ref()
+            .and_then(coalesce::turn_of)
+        {
             Some(_) if is_stale(quiet, at) => coalesce::Step::Skip,
             Some(n) => coalesce::Step::Turn(n),
             None => coalesce::Step::Barrier(hold(g)),
@@ -540,15 +546,15 @@ pub(crate) mod tests {
             page: 0,
         };
         assert_eq!(
-            resolve(&i, None, Gesture::Swipe(Dir::Left)),
+            resolve(&i, None, false, Gesture::Swipe(Dir::Left)),
             Some(Target::NextPage)
         );
         assert_eq!(
-            resolve(&i, None, Gesture::Swipe(Dir::Right)),
+            resolve(&i, None, false, Gesture::Swipe(Dir::Right)),
             Some(Target::PrevPage)
         );
         assert_eq!(
-            resolve(&View::Dashboard, None, Gesture::Swipe(Dir::Left)),
+            resolve(&View::Dashboard, None, false, Gesture::Swipe(Dir::Left)),
             None
         );
         let t0 = Instant::now();
@@ -559,20 +565,41 @@ pub(crate) mod tests {
         let hold = |g: Gesture| g;
         let left = Some(Gesture::Swipe(Dir::Left));
         assert_eq!(
-            drain_step(&i, None, q, left, t0, hold),
+            drain_step(&i, None, false, q, left, t0, hold),
             coalesce::Step::Skip
         );
         assert_eq!(
-            drain_step(&i, None, None, left, t0, hold),
+            drain_step(&i, None, false, None, left, t0, hold),
             coalesce::Step::Turn(1)
         );
         assert_eq!(
-            drain_step(&i, None, q, Some(Gesture::Exit), t0, hold),
+            drain_step(&i, None, false, q, Some(Gesture::Exit), t0, hold),
             coalesce::Step::Barrier(Gesture::Exit)
         );
         assert_eq!(
-            drain_step(&i, None, None, Some(Gesture::Tap(1, 1)), t0, hold),
+            drain_step(&i, None, false, None, Some(Gesture::Tap(1, 1)), t0, hold),
             coalesce::Step::Barrier(Gesture::Tap(1, 1))
+        );
+    }
+
+    #[test]
+    fn shown_controls_turn_a_swipe_into_hide_and_the_drain_never_folds_it() {
+        let it = View::Item {
+            item: item(),
+            page: 1,
+            origin: Origin::Dashboard,
+            queue: QueueId::Today,
+        };
+        for d in [Dir::Left, Dir::Right] {
+            let g = Gesture::Swipe(d);
+            assert_eq!(resolve(&it, None, true, g), Some(Target::HideControls));
+            let step = drain_step(&it, None, true, None, Some(g), Instant::now(), |g| g);
+            assert_eq!(step, coalesce::Step::Barrier(g), "not a turn");
+        }
+        // Hidden, or on a list, a swipe still turns.
+        assert_eq!(
+            resolve(&it, None, false, Gesture::Swipe(Dir::Left)),
+            Some(Target::NextPage)
         );
     }
 

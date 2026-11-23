@@ -102,6 +102,33 @@ pub fn invert_outline(s: &mut screen::Surface, r: Rect, border: u32) {
     }
 }
 
+/// The bounding box of the pixels that differ between two equal-sized surfaces (`None` when they
+/// are the same, or differ in size: the caller then redraws the whole frame).
+pub fn diff_rect(a: &screen::Surface, b: &screen::Surface) -> Option<Rect> {
+    if (a.width(), a.height()) != (b.width(), b.height()) {
+        return Some(Rect::new(0, 0, b.width(), b.height()));
+    }
+    let w = a.width() as usize;
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+    for (i, (p, q)) in a.data().iter().zip(b.data()).enumerate() {
+        if p != q {
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+    }
+    (x0 != usize::MAX).then(|| {
+        Rect::new(
+            x0 as i32,
+            y0 as i32,
+            (x1 - x0 + 1) as u32,
+            (y1 - y0 + 1) as u32,
+        )
+    })
+}
+
 /// The highlightable target rect under a logical touch-down. The page-turn zones are never
 /// highlighted (a page-turn zone is a whole side; the turn is its own feedback); a target in the
 /// top-left exit zone (the `home` icon) highlights like any other.
@@ -125,6 +152,18 @@ pub const HIGHLIGHT_PX: u32 = 4;
 mod tests {
     use super::*;
     use screen::Orientation;
+
+    #[test]
+    fn diff_rect_is_the_changed_bounding_box() {
+        let a = screen::Surface::new(20, 10, 255);
+        assert_eq!(diff_rect(&a, &a.clone()), None);
+        let mut b = a.clone();
+        b.blit(&[0, 0], 2, 1, 3, 2);
+        b.blit(&[0], 1, 1, 15, 7);
+        assert_eq!(diff_rect(&a, &b), Some(Rect::new(3, 2, 13, 6)));
+        let c = screen::Surface::new(8, 8, 255);
+        assert_eq!(diff_rect(&a, &c), Some(Rect::new(0, 0, 8, 8)));
+    }
 
     #[test]
     fn highlight_target_and_outline() {

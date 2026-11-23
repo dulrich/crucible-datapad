@@ -28,9 +28,24 @@ impl Session {
         drain: impl FnOnce(&Session, i32) -> (i32, usize),
     ) -> Req {
         let mut req = Req::default();
+        // A touch that went down before a show or hide redraw finished never reaches a target: it
+        // could land on a control that was not on screen when the finger came down. This runs
+        // before `tap_any`; the exit hold is not a tap and never comes here.
+        if is_stale(self.overlay_quiet, t_down) {
+            logf!("tap: dropped (touched during the controls redraw)");
+            return req;
+        }
+        self.overlay_draw = false;
         // Any tap abandons a pending uncached open (a row tap below may set a new one).
         let abandoned = self.pending.take();
+        self.pending_nav = None;
         self.pending_book = None;
+        // While the reader controls are shown a page turn is unreachable: it only hides them.
+        let hide = Target::HideControls;
+        let target = match target {
+            Some(Target::PrevPage | Target::NextPage) if self.controls_shown() => Some(&hide),
+            t => t,
+        };
         let mut draw = match target {
             Some(t) => match self.tap_any(t, now, &mut req) {
                 Some(d) => d,
@@ -53,7 +68,9 @@ impl Session {
         if matches!(self.view, View::Book { .. }) {
             self.book_hints(&mut req);
         }
-        if let Some((wave, turned)) = draw {
+        if let (Some(_), true) = (draw, self.overlay_draw) {
+            req.draws.push(Draw::Overlay);
+        } else if let Some((wave, turned)) = draw {
             req.draws.push(Draw::Whole {
                 wave,
                 turned,
@@ -148,7 +165,7 @@ impl Session {
                 self.prefs.burn_style = Some(i);
             }
             // Persisted only: the running session keeps the mode it launched with.
-            // Stored and shown; nothing consults it until the reader wiring lands.
+            // Stored and shown; a prev/next step on an item or book follows it.
             Setting::AfterNav(i) if usize::from(i) < ui::AFTER_NAV.len() => {
                 self.prefs.after_nav = Some(i);
             }
@@ -220,6 +237,25 @@ impl Session {
             return None;
         };
         match t {
+            Target::ShowControls | Target::HideControls => return self.set_controls(t),
+            Target::Home => {
+                self.leave_reading();
+                self.view = View::Dashboard;
+                self.policy.view_changed();
+            }
+            Target::List => {
+                let (id, origin, queue) = (item.id.clone(), *origin, *queue);
+                let from = match origin {
+                    Origin::Dashboard => 0,
+                    Origin::Index(p) => p,
+                };
+                self.leave_reading();
+                self.view = View::Index {
+                    queue,
+                    page: self.list_page_of(queue, &id, from, now),
+                };
+                self.policy.view_changed();
+            }
             Target::MarkRead => {
                 let mut o = net::lock(&self.outbox);
                 let m = o.toggle(&item.id);
@@ -257,11 +293,48 @@ impl Session {
         t_down: Instant,
         drain: impl FnOnce(&Session, i32) -> (i32, usize),
     ) -> Redraw {
-        let View::Book { section, .. } = &self.view else {
+        let View::Book {
+            section,
+            id,
+            origin,
+            ..
+        } = &self.view
+        else {
             return None;
         };
-        let section = *section;
+        let (section, book_id, origin) = (*section, id.clone(), *origin);
         match t {
+            Target::ShowControls | Target::HideControls => return self.set_controls(t),
+            Target::Home => {
+                self.leave_reading();
+                self.close_book();
+                self.rejoin();
+                self.view = View::Dashboard;
+                self.policy.view_changed();
+            }
+            Target::List => {
+                self.leave_reading();
+                self.close_book();
+                // Opening moved the book to the top of the shelf: resolve its row now.
+                self.rejoin();
+                let page = ui::bookshelf_index_page_of(
+                    &self.fonts,
+                    &self.books,
+                    self.orientation,
+                    &book_id,
+                )
+                .unwrap_or_else(|| match origin {
+                    Origin::Dashboard => 0,
+                    Origin::Index(p) => {
+                        p.min(self.index_frame(QueueId::Bookshelf, 0, 0).pages.max(1) - 1)
+                    }
+                });
+                self.view = View::Index {
+                    queue: QueueId::Bookshelf,
+                    page,
+                };
+                self.policy.view_changed();
+            }
             Target::PrevItem | Target::NextItem => {
                 let n = self
                     .open_book_src()
@@ -272,7 +345,10 @@ impl Session {
                     (section + 1 < n).then_some(section + 1)
                 };
                 match to {
-                    Some(sec) if self.set_section(sec, None, 0) => self.policy.view_changed(),
+                    Some(sec) if self.set_section(sec, None, 0) => {
+                        self.policy.view_changed();
+                        self.controls = self.prefs.after_nav_preset() == 0;
+                    }
                     _ => {
                         logf!("book nav: no such section");
                         return None;
@@ -280,6 +356,7 @@ impl Session {
                 }
             }
             Target::Toc => {
+                self.controls = false;
                 self.view = View::Toc {
                     page: 0,
                     from: Box::new(self.view.clone()),
@@ -346,6 +423,7 @@ impl Session {
             logf!("toc: no entry {n}");
             return None;
         };
+        self.controls = false;
         self.view = v;
         self.resume = Some(Resume::Anchor {
             section,
@@ -389,6 +467,17 @@ impl Session {
         Some((Wave::Nav, false))
     }
 
+    /// Show or hide the reader controls (a partial overlay redraw, not a navigation).
+    fn set_controls(&mut self, t: &Target) -> Redraw {
+        let show = *t == Target::ShowControls;
+        if self.controls == show {
+            return None;
+        }
+        self.controls = show;
+        self.overlay_draw = true;
+        Some((Wave::Nav, false))
+    }
+
     /// What every view but a book does with the rest: next/prev item (the queue's neighbour),
     /// then page turns (the queued ones folded in, then one render) and navigation.
     fn tap_paged(
@@ -402,7 +491,19 @@ impl Session {
         if let Target::PrevItem | Target::NextItem = t {
             let step = if *t == Target::PrevItem { -1 } else { 1 };
             return match self.neighbour(step, now) {
-                Some(id) => self.open_row(&id, req).map(|w| (w, false)),
+                Some(id) => {
+                    let w = self.open_row(&id, req);
+                    if w.is_some() {
+                        // Opened now: follow the setting. Pending a fetch: keep the cause until
+                        // that open lands (`on_net`) or is abandoned (the next tap).
+                        if self.pending.as_deref() == Some(id.as_str()) {
+                            self.pending_nav = Some(id);
+                        } else {
+                            self.controls = self.prefs.after_nav_preset() == 0;
+                        }
+                    }
+                    w.map(|w| (w, false))
+                }
                 None => {
                     logf!("item nav: no neighbour");
                     None
@@ -436,6 +537,8 @@ impl Session {
     /// Settings leaves the reading position held.
     fn tap_navigate(&mut self, t: &Target) -> Redraw {
         let v = self.view.navigate(t, self.pages())?;
+        // Settings, the contents and footnotes return to a hidden page.
+        self.controls = false;
         if matches!(v, View::Settings { .. }) {
             self.leave_reading();
             self.hold();

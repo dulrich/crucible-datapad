@@ -76,6 +76,7 @@ impl Session {
             images: HashMap::new(),
             images_for: None,
         });
+        self.controls = false;
         self.view = View::Book {
             id,
             rev,
@@ -535,6 +536,7 @@ mod tests {
         s.rejoin();
         assert_eq!(s.books[0].percent, None, "unread");
         open_bk(s, "bk1");
+        s.prefs.after_nav = Some(1); // hide after a step: the frame is the plain hidden page
         tap(s, Target::NextItem);
         assert_eq!(at(s), (1, 0));
         // Book-wide: the whole first section over the total.

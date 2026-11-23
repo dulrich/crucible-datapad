@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use ui::{AwayContent, Fonts, Frame, QueueId};
+use ui::{AwayContent, Fonts, Frame, QueueId, Target};
 
 /// Consecutive wedge-kind failed windows before the status line turns into a restart hint.
 pub const WEDGE_RUN: u32 = 3;
@@ -62,12 +62,10 @@ pub enum NetCmd {
     },
 }
 
-/// Where the next layout of the open item or book lands: a text anchor, or a legacy page memo's
-/// page (converted to an anchor once the layout exists).
+/// Where the next layout of the open item or book lands: a text anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Resume {
     Anchor { section: u32, block: u32, char: u32 },
-    Page(usize),
 }
 
 /// Whole percent of `done` over `total`, rounded and clamped to 0..=100 (0 when `total` is 0).
@@ -98,6 +96,9 @@ pub enum Draw {
     },
     /// Flash the touch-down highlight of the target under this logical point.
     Highlight(i32, i32),
+    /// A show or hide of the reader controls: render, then a partial of only the pixels that
+    /// differ (no whole-page flash), then the touch quiet window (see `Session::overlay_quiet`).
+    Overlay,
     /// The scheduler's tick redraw, as the policy decided it: the whole frame, or (`dynamic`) only
     /// the frame's dynamic rects (the minute clock partial).
     Tick { wave: Wave, dynamic: bool },
@@ -159,6 +160,17 @@ pub struct Session {
     /// A page turn redraw blocks the loop; page input touched down before it finished is stale
     /// (hammering the zone) and dropped rather than queued into more turns.
     pub turn_quiet: Option<Instant>,
+    /// A show or hide redraw blocks the loop; any touch that went down before it finished is
+    /// dropped before it is resolved (it could land on a control that was not there when the
+    /// finger came down). The exit hold never consults it.
+    pub overlay_quiet: Option<Instant>,
+    /// The reader controls of the open item or book are shown (session state, not a `View`).
+    pub controls: bool,
+    /// The tap being handled changed `controls`: its redraw is a [`Draw::Overlay`].
+    overlay_draw: bool,
+    /// The id of an uncached prev/next open waiting on its fetch: the deferred open follows the
+    /// after-nav setting (a list tap or a cancelled fetch clears it, then the open starts hidden).
+    pending_nav: Option<String>,
     /// A whole-frame redraw that a power press caused blocks the loop; power presses made before it
     /// finished queue up and would replay as a burst of away toggles, so they are dropped instead.
     /// Other whole-frame redraws (refresh results, ticks, navigation) do not stamp it.
@@ -227,6 +239,10 @@ impl Session {
             books_err_logged: false,
             highlighted: None,
             turn_quiet: None,
+            overlay_quiet: None,
+            controls: false,
+            overlay_draw: false,
+            pending_nav: None,
             power_quiet: None,
             power_redraw: false,
             away_next: state.away_next,
@@ -427,7 +443,14 @@ impl Session {
     /// A touch-down at `at`: highlight its target unless it is stale page input.
     pub fn on_down(&mut self, x: i32, y: i32, at: Instant) -> Req {
         let mut req = Req::default();
-        if !is_stale(self.turn_quiet, at) {
+        // A page turn in the quiet window is dropped, and the show and hide zones never highlight.
+        let plain = !self.frame.as_ref().is_some_and(|f| {
+            matches!(
+                ui::hit(f, x, y),
+                Some((Target::ShowControls | Target::HideControls, _))
+            )
+        });
+        if plain && !is_stale(self.turn_quiet, at) {
             req.draws.push(Draw::Highlight(x, y));
         }
         req

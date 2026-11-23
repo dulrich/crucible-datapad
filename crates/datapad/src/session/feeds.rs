@@ -163,6 +163,43 @@ impl Session {
             })
     }
 
+    /// The index page `list` opens for the open note `id`: the page that lists it, also when it is
+    /// marked read meanwhile (the lookup ignores the read mark for this one id); an id the feed no
+    /// longer lists gives `fallback` (the page it was opened from, 0 from the dashboard) clamped.
+    pub(super) fn list_page_of(
+        &self,
+        queue: QueueId,
+        id: &str,
+        fallback: usize,
+        now: u64,
+    ) -> usize {
+        if queue == QueueId::Bookshelf {
+            return self.index_page_of(queue, id, fallback, now);
+        }
+        let feed = self.reading_feed(now);
+        let read = self.read_set();
+        let mut unread = read.clone();
+        unread.remove(id);
+        ui::reading_index_page_of(
+            &self.fonts,
+            &feed,
+            Some(queue),
+            self.orientation,
+            &unread,
+            id,
+        )
+        .unwrap_or_else(|| {
+            ui::reading_index_clamp_page(
+                &self.fonts,
+                &feed,
+                Some(queue),
+                self.orientation,
+                &read,
+                fallback,
+            )
+        })
+    }
+
     pub(super) fn settings_input(&self) -> SettingsInput {
         let mins = self.refresh_secs() / 60;
         let refresh = (0..REFRESH_CHOICES_MIN.len())

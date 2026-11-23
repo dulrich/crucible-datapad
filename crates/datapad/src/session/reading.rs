@@ -11,7 +11,7 @@ use crate::view::{Origin, View};
 use feeds::models::{item_key, Book};
 use screen::Orientation;
 use std::collections::{HashMap, HashSet};
-use ui::{BarNav, Frame, ItemLayout, ReadingItem};
+use ui::{BarNav, Frame, ItemLayout, ReaderControls, ReadingItem};
 
 /// Raw PGM bytes of images, keyed by wire `src`.
 type Images = HashMap<String, Vec<u8>>;
@@ -83,15 +83,42 @@ impl Reading {
     }
 }
 
+/// The title of `section`: the first contents entry that lands in it, else the book's title.
+fn section_title(book: &Book, section: u32) -> &str {
+    book.toc
+        .iter()
+        .find(|e| e.anchor.section == section && !e.title.trim().is_empty())
+        .map_or(book.title.as_str(), |e| e.title.as_str())
+}
+
+/// An index date `YYYY-MM-DD` as the short form `Nov 18`; `None` when it does not parse.
+fn short_date(d: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut it = d.trim().splitn(3, '-');
+    let (y, m, day) = (it.next()?, it.next()?, it.next()?);
+    let ok = y.len() == 4 && m.len() == 2 && day.len() == 2;
+    let (m, day): (usize, u32) = (m.parse().ok()?, day.parse().ok()?);
+    let _: u32 = y.parse().ok().filter(|_| ok)?;
+    ((1..=12).contains(&m) && (1..=31).contains(&day)).then(|| format!("{} {day}", MONTHS[m - 1]))
+}
+
 impl Session {
     /// The open book's manifest and rev, if a book is open.
     pub(super) fn open_book_src(&self) -> Option<&BookSrc> {
         self.read.as_ref().and_then(|r| r.book.as_ref())
     }
 
+    /// The reader controls are up: only on an item or book page.
+    pub fn controls_shown(&self) -> bool {
+        self.controls && matches!(self.view, View::Item { .. } | View::Book { .. })
+    }
+
     /// The frame of the open item or book view, its section laid out by [`Session::settle`].
     pub(super) fn reading_frame(&self, now: u64) -> Option<Frame> {
         let r = self.read.as_ref()?;
+        let shown = self.controls;
         match (&self.view, &r.book) {
             (
                 View::Item {
@@ -103,7 +130,25 @@ impl Session {
                 let marked = net::lock(&self.outbox).marked(&item.id);
                 let progress = Some(r.percent(0, l, *page));
                 let nav = self.item_nav(*queue, &item.id, now, progress);
-                Some(l.page_frame(&self.fonts, *page, marked, &nav, None))
+                // The index is read from the cache only when the controls are drawn.
+                let date = shown
+                    .then(|| {
+                        self.reading_feed(now)
+                            .value()
+                            .and_then(|i| i.items.iter().find(|e| e.id == item.id))
+                            .and_then(|e| e.date.as_deref())
+                            .and_then(short_date)
+                    })
+                    .flatten();
+                let c = shown.then(|| ReaderControls {
+                    light: self.light.selected(),
+                    title: &item.title,
+                    queue: Some(queue.label()),
+                    publication: item.publication.as_deref(),
+                    date: date.as_deref(),
+                    author: None,
+                });
+                Some(l.page_frame(&self.fonts, *page, marked, &nav, c.as_ref()))
             }
             (View::Book { section, page, .. }, Some(b)) => {
                 let l = r.fresh(*section, self.orientation, self.prefs.reader_preset())?;
@@ -114,15 +159,22 @@ impl Session {
                     position: Some((*section as usize + 1, n)),
                     progress: Some(r.percent(*section, l, *page)),
                 };
-                Some(l.book_frame(&self.fonts, *page, &nav, None))
+                let c = shown.then(|| ReaderControls {
+                    light: self.light.selected(),
+                    title: section_title(&b.book, *section),
+                    queue: None,
+                    publication: None,
+                    date: None,
+                    author: b.book.author.as_deref(),
+                });
+                Some(l.book_frame(&self.fonts, *page, &nav, c.as_ref()))
             }
             _ => None,
         }
     }
 
     /// Lay out the open item's or book's section on screen (reusing a fresh layout), apply a
-    /// pending resume to the view's page (a legacy page memo is converted to an anchor and saved
-    /// at once) and clamp it. The page count; `None` when the section cannot be read.
+    /// pending resume to the view's page and clamp it. The page count; `None` when the section cannot be read.
     pub(super) fn settle(&mut self) -> Option<usize> {
         let (section, mut page) = match &self.view {
             View::Item { page, .. } => (0, *page),
@@ -173,7 +225,6 @@ impl Session {
             r.sec = Some(SecLayout { section, layout });
         }
         let layout = &r.sec.as_ref()?.layout;
-        let mut convert = false;
         match self.resume {
             Some(Resume::Anchor {
                 section: s,
@@ -183,19 +234,10 @@ impl Session {
                 page = layout.page_of(block, char);
                 self.resume = None;
             }
-            Some(Resume::Page(p)) => {
-                page = p;
-                self.resume = None;
-                convert = true;
-            }
             _ => {}
         }
         let count = layout.page_count();
         self.view.set_page(page.min(count - 1));
-        if convert {
-            self.record_position();
-            self.persist();
-        }
         Some(count)
     }
 
@@ -306,21 +348,19 @@ impl Session {
         // Next/prev leaves the open item (a book cannot be open under an item view).
         self.leave_reading();
         self.close_book();
-        // The anchor wins; a legacy page memo is consumed on its item's first open (kept as the
-        // page only under the same orientation and preset, else dropped).
+        // The anchor wins. A legacy page-only memo is dropped on its item's first open (its page
+        // belongs to an older pagination, so converting it would save a wrong anchor).
         self.resume = None;
-        let memo = self.prefs.take_page_memo(&item.id);
+        let _ = self.prefs.take_page_memo(&item.id);
         if let Some(a) = self.prefs.note_anchor(&item.id) {
             self.resume = Some(Resume::Anchor {
                 section: 0,
                 block: a.block,
                 char: a.char,
             });
-        } else if let Some(m) = memo {
-            if m.orientation == self.orientation && m.preset == self.prefs.reader_preset() {
-                self.resume = Some(Resume::Page(m.page));
-            }
         }
+        // Every open starts hidden; a prev/next step under the stay-shown setting shows them after.
+        self.controls = false;
         self.read = Some(Reading::note(images));
         self.view = View::Item {
             item: Box::new(item),
@@ -369,6 +409,42 @@ mod tests {
     use serde_json::json;
     use std::time::Instant;
     use ui::{BarNav, QueueId, Setting, Target};
+
+    #[test]
+    fn short_dates_and_section_titles() {
+        use super::{section_title, short_date};
+        assert_eq!(short_date("2026-11-18").as_deref(), Some("Nov 18"));
+        assert_eq!(short_date("2026-01-05").as_deref(), Some("Jan 5"));
+        for bad in [
+            "",
+            "2026-13-01",
+            "2026-11",
+            "x-11-18",
+            "2026-11-00",
+            "26-11-18",
+        ] {
+            assert_eq!(short_date(bad), None, "{bad:?}");
+        }
+        let book: feeds::models::Book = serde_json::from_value(serde_json::json!({
+            "id": "b", "rev": "r", "title": "The Book",
+            "toc": [
+                {"title": "Part", "anchor": {"section": 1, "block": 0, "char": 0}},
+                {"title": "  ", "anchor": {"section": 2, "block": 0, "char": 0}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(section_title(&book, 1), "Part");
+        assert_eq!(
+            section_title(&book, 0),
+            "The Book",
+            "no entry: the book title"
+        );
+        assert_eq!(
+            section_title(&book, 2),
+            "The Book",
+            "blank title: the book title"
+        );
+    }
 
     #[test]
     fn item_layout_is_per_orientation_and_dropped_on_open() {
@@ -569,29 +645,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_memo_clamps_and_converts_on_first_open() {
-        let mut t = session("pageclamp");
-        let s = &mut t.s;
-        cache_long_item(s, "short", 60);
-        s.prefs.remember_page(state::PageMemo {
-            id: "short".into(),
-            page: 500,
-            orientation: Orientation::Portrait,
-            preset: s.prefs.reader_preset(),
-        });
-        open(s, "short");
-        assert_eq!(item_page(s), 0, "applied when the layout exists");
-        s.render(now_secs());
-        let last = s.pages() - 1;
-        assert!(last > 0 && last < 500);
-        assert_eq!(item_page(s), last, "clamped to the last page");
-        assert!(s.prefs.pages.is_empty(), "memo converted");
-        assert_eq!(note_anchor_of(s, "short"), anchor_at(s, last));
-    }
-
-    #[test]
-    fn legacy_memo_mismatch_is_dropped_and_match_restores() {
-        let mut t = session("pagemismatch");
+    fn legacy_memo_is_dropped_on_first_open_whatever_it_says() {
+        let mut t = session("pagedrop");
         let s = &mut t.s;
         let wall = now_secs();
         cache_long_item(s, "long", 60);
@@ -601,77 +656,26 @@ mod tests {
             orientation: o,
             preset,
         };
-        // Left in landscape; reopened in portrait: dropped, page 0.
-        s.prefs.remember_page(memo(Orientation::Landscape, 1));
-        open(s, "long");
-        s.render(wall);
-        assert_eq!(item_page(s), 0, "orientation differs");
-        assert!(s.prefs.pages.is_empty(), "dropped on that first open");
-        // Left under another preset.
-        s.view = View::Dashboard;
-        s.prefs.remember_page(memo(Orientation::Portrait, 2));
-        open(s, "long");
-        s.render(wall);
-        assert_eq!(item_page(s), 0, "preset differs");
-        // Same orientation and preset restores.
-        s.view = View::Dashboard;
-        s.prefs.remember_page(memo(Orientation::Portrait, 1));
-        open(s, "long");
-        s.render(wall);
-        assert_eq!(item_page(s), 3);
-        let a3 = anchor_at(s, 3);
-        assert_eq!(note_anchor_of(s, "long"), a3, "converted to an anchor");
-        // The anchor now restores whatever the preset.
-        s.view = View::Dashboard;
-        s.prefs.reader_size = Some(2);
-        open(s, "long");
-        s.render(wall);
-        let l = s.layout().unwrap();
-        assert_eq!(item_page(s), l.page_of(a3.0, a3.1));
-    }
-
-    #[test]
-    fn old_state_with_pages_survives_an_unrelated_save_until_first_open() {
-        let t = session("legacy");
-        let (now, wall) = (Instant::now(), now_secs());
-        let path = t.dir.join("state.json");
-        std::fs::write(
-            &path,
-            r#"{"orientation":"portrait","light":0,"pages":[{"id":"long","page":3,"o":"portrait","preset":1},{"id":"x","page":1,"o":"landscape","preset":1}]}"#,
-        )
-        .unwrap();
-        cache_long_item(&t.s, "long", 60);
-        let mut s2 = relaunch(&t);
-        assert_eq!(s2.prefs.pages.len(), 2);
-        // An unrelated save writes the memos back unchanged.
-        s2.on_tap(Some(&Target::Light(1)), now, wall, no_drain);
-        let (st, _) = State::load(&path);
-        assert_eq!(
-            st.prefs.pages.len(),
-            2,
-            "memos intact after an unrelated save"
-        );
-        assert!(st.prefs.note_anchors.is_empty());
-        // Restart: still intact until that item's first open.
-        let mut s3 = relaunch(&t);
-        assert_eq!(s3.prefs.pages.len(), 2);
-        open(&mut s3, "long");
-        s3.render(wall);
-        assert_eq!(item_page(&s3), 3);
-        let (st, _) = State::load(&path);
-        assert_eq!(
-            st.prefs
-                .pages
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect::<Vec<_>>(),
-            ["x"]
-        );
-        assert_eq!(
-            st.prefs.note_anchors.len(),
-            1,
-            "converted and saved at once"
-        );
+        // Matching orientation and preset, a mismatch and an out-of-range page: all dropped.
+        for m in [
+            memo(Orientation::Portrait, s.prefs.reader_preset()),
+            memo(Orientation::Landscape, s.prefs.reader_preset()),
+            state::PageMemo {
+                page: 500,
+                ..memo(Orientation::Portrait, s.prefs.reader_preset())
+            },
+        ] {
+            s.view = View::Dashboard;
+            s.prefs.remember_page(m);
+            open(s, "long");
+            s.render(wall);
+            assert_eq!(item_page(s), 0, "opens at page 1");
+            assert!(s.prefs.pages.is_empty(), "the memo is gone");
+            assert_eq!(s.prefs.note_anchor("long"), None, "no anchor from the memo");
+            // Leaving saves the real position (page 1); clear it so the next round starts clean.
+            s.on_tap(Some(&Target::Back), Instant::now(), wall, no_drain);
+            s.prefs.note_anchors.clear();
+        }
     }
 
     /// The one freshness test clamps the preset: a layout built for an out-of-range preset (built

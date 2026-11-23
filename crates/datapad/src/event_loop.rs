@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use feeds::cache::{now_secs, Cache};
-use screen::{Screen, UpdateMode, Waveform};
+use screen::{Rect, Screen, UpdateMode, Waveform};
 
 use crate::coalesce;
 use crate::config::{self, Config};
-use crate::display::{invert_outline, ms_since, target_rect, Display, Timing, HIGHLIGHT_PX};
+use crate::display::{self, invert_outline, ms_since, target_rect, Display, Timing, HIGHLIGHT_PX};
 use crate::input::{is_power_press, Gesture, Recogniser};
 use crate::lifecycle::{self, beat, STOP};
 use crate::light::Light;
@@ -194,6 +194,27 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         net::prefetch_ids(ids, &s.read_set(), n, s.light.away()),
                     );
                 }
+            }
+            Draw::Overlay => {
+                // Waveform and region: the `page_turn` partial (`RedrawPolicy::overlay`) over the
+                // bounding box of the pixels that changed (the strip and the panel), never a
+                // whole-page full refresh, so showing or hiding does not flash the page.
+                let before = s.frame.as_ref().map(|f| f.surface.clone());
+                s.render(now_secs());
+                if let Some(f) = &s.frame {
+                    let (w, m) = s.policy.overlay();
+                    let (fw, fh) = f.size();
+                    let rect = before
+                        .as_ref()
+                        .and_then(|b| display::diff_rect(b, &f.surface))
+                        .or_else(|| before.is_none().then(|| Rect::new(0, 0, fw, fh)));
+                    if let Some(r) = rect {
+                        shown.timing = disp.update(&f.surface, r, w, m);
+                    }
+                }
+                s.highlighted = None;
+                s.drawn_whole(Instant::now(), false);
+                s.overlay_quiet = Some(Instant::now());
             }
             Draw::Highlight(x, y) => {
                 if let Some(f) = s.frame.as_mut() {
@@ -448,7 +469,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                     Gesture::Tap(x, y) => (x, y),
                     _ => (0, 0),
                 };
-                let target = resolve(&s.view, s.frame.as_ref(), g);
+                let target = resolve(&s.view, s.frame.as_ref(), s.controls_shown(), g);
                 let orientation = s.orientation;
                 let req = s.on_tap(target.as_ref(), t_down, now, |s, first| {
                     let dr = coalesce::drain(
@@ -458,6 +479,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                             In::Touch(ev) => drain_step(
                                 &s.view,
                                 s.frame.as_ref(),
+                                s.controls_shown(),
                                 s.turn_quiet,
                                 rec.event(ev, ms(at)),
                                 at,

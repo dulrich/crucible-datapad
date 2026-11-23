@@ -74,6 +74,8 @@ impl Session {
             NetDone::Fetched { id, ok } => {
                 if self.pending.as_deref() == Some(id.as_str()) {
                     self.pending = None;
+                    // The navigation cause lives until this open succeeds or is abandoned.
+                    let nav = self.pending_nav.take().as_deref() == Some(id.as_str());
                     let item = if ok { self.open_cached(&id) } else { None };
                     if item.is_none() {
                         logf!("item {id}: fetch failed; open abandoned");
@@ -85,6 +87,7 @@ impl Session {
                     ) = (item, &self.view)
                     {
                         self.open_item(item, images);
+                        self.controls = nav && self.prefs.after_nav_preset() == 0;
                     }
                     if !away {
                         req.draws.push(whole);

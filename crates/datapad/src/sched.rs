@@ -203,6 +203,13 @@ impl RedrawPolicy {
         }
     }
 
+    /// Showing or hiding the reader controls: a `page_turn` partial (the quick no-flash page
+    /// waveform, never a full-flash) over only the pixels that changed; it neither counts toward
+    /// nor resets the page-turn cadence.
+    pub fn overlay(&self) -> (Waveform, UpdateMode) {
+        (self.wf.page_turn, UpdateMode::Partial)
+    }
+
     /// A view change (a full nav redraw happens anyway): restart the page-turn count.
     pub fn view_changed(&mut self) {
         self.turns = 0;

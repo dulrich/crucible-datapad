@@ -66,6 +66,8 @@ impl Session {
                 content,
             });
         } else {
+            // A wake always returns to the reader with the controls hidden.
+            self.controls = false;
             // The scheduler's first tick out of the pause is the single full redraw.
             self.sched.screen_changed();
             self.power_redraw = true;
