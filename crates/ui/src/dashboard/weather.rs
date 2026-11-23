@@ -38,6 +38,16 @@ pub(super) fn weather(c: &mut Canvas, input: &DashboardInput, r: Rect, wide: boo
     if let Some(s) = sub {
         c.fit(Weight::Regular, &s, 22.0, lx, y + 84, lmax, MID);
     }
+    // The attribution stays with the forecast, under the temperature.
+    c.fit(
+        Weight::Regular,
+        "Weather data by Open-Meteo.com",
+        18.0,
+        x,
+        y + 106,
+        if wide { w } else { 388 },
+        0x70,
+    );
     // Multi-day row: today and the next four days.
     let (dx, dy, dw) = if wide {
         (x, y + 112, w)

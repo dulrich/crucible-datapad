@@ -198,8 +198,8 @@ fn feed_notes() {
 }
 
 /// No ink in the 4 px just below a section's rect (the weather and token-burn sections must not
-/// spill into the gap above the next section), nor between the queue column and the bottom row.
-fn assert_sections_clear(name: &str, fr: &Frame, o: ui::Orientation) {
+/// spill into the gap above the next section).
+fn assert_sections_clear(name: &str, fr: &Frame) {
     let blank = |x0: i32, x1: i32, y0: i32, y1: i32, what: &str| {
         for y in y0..y1 {
             for x in x0..x1 {
@@ -223,14 +223,6 @@ fn assert_sections_clear(name: &str, fr: &Frame, o: ui::Orientation) {
             );
         }
     }
-    let row_y = busy_rects(o)[1].y;
-    blank(
-        40,
-        fr.size().0 as i32 - 40,
-        row_y - 26,
-        row_y - 14,
-        "band above the bottom row",
-    );
 }
 
 #[test]
@@ -238,7 +230,7 @@ fn sections_clear_of_overflow() {
     let f = Fonts::embedded();
     for (n, fr) in fixtures(&f) {
         if n.starts_with("dashboard") {
-            assert_sections_clear(n, &fr, fr.orientation);
+            assert_sections_clear(n, &fr);
         }
     }
     // An overlong reading title and a long book title wrap and ellipsize inside the column.
@@ -249,7 +241,7 @@ fn sections_clear_of_overflow() {
     input.bookshelf[0].author =
         Some("An author whose name is far too long to fit on the line at all".into());
     for o in [P, L] {
-        assert_sections_clear("long-book", &dashboard(&f, &input, o), o);
+        assert_sections_clear("long-book", &dashboard(&f, &input, o));
     }
 }
 
@@ -306,7 +298,7 @@ fn usb_target_only_in_button_state_both_orientations() {
             .iter()
             .find(|(_, t)| *t == Target::Usb)
             .expect("usb target");
-        assert!(r.h >= 96, "{o:?} usb too short");
+        assert!(r.h >= 80 && r.w >= 80, "{o:?} usb too small");
         assert!(!r.intersects(&exit), "{o:?} usb in the exit zone");
         for (cr, ct) in &fr.targets {
             if *ct != Target::Usb && *ct != Target::Card(CardId::Clock) {
@@ -343,8 +335,9 @@ fn usb_control_only_changes_pixels_in_its_column() {
                 for x in 0..w {
                     if base.surface.pixel(x, y) != other.surface.pixel(x, y) {
                         changed += 1;
+                        // The control's rect, or the strip's date text that re-fits beside it.
                         assert!(
-                            r.contains(x as i32, y as i32),
+                            r.contains(x as i32, y as i32) || (y < 60 && (x as i32) < r.x),
                             "{o:?} pixel ({x},{y}) outside usb rect"
                         );
                     }
@@ -371,7 +364,7 @@ fn landscape_dashboard_cards_clear_and_hit() {
     let f = Fonts::embedded();
     for age in [Some(30), Some(7200), None] {
         let fr = dashboard(&f, &common::dashboard_input(age), L);
-        assert_sections_clear("landscape", &fr, L);
+        assert_sections_clear("landscape", &fr);
         let cards: Vec<_> = fr
             .targets
             .iter()
@@ -798,4 +791,37 @@ fn sun_marker_follows_the_clock() {
     // the (marker-free) arc but not the clock text.
     let (night, day, late) = (at("05:30"), at("14:05"), at("23:10"));
     assert!(night != day && day != late && night != late);
+}
+
+/// The date is drawn only by whole-frame redraws: none of its pixels lies in a `dynamic` rect
+/// (the minute tick redraws those with the fast clock waveform, which garbles small grey text).
+#[test]
+fn date_pixels_lie_outside_every_dynamic_rect() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        for usb in [UsbControl::Hidden, UsbControl::Button] {
+            for date in ["Tuesday 17 November", "Wednesday 30 September"] {
+                let mut with = common::usb_input(usb);
+                with.date = date.into();
+                let mut without = with.clone();
+                without.date = String::new();
+                let (a, b) = (dashboard(&f, &with, o), dashboard(&f, &without, o));
+                let (w, h) = a.size();
+                let mut date_px = 0;
+                for y in 0..h {
+                    for x in 0..w {
+                        if a.surface.pixel(x, y) != b.surface.pixel(x, y) {
+                            date_px += 1;
+                            let (xi, yi) = (x as i32, y as i32);
+                            assert!(
+                                !a.dynamic.iter().any(|d| d.contains(xi, yi)),
+                                "{o:?} {usb:?} {date}: date pixel ({x},{y}) in a dynamic rect"
+                            );
+                        }
+                    }
+                }
+                assert!(date_px > 0, "{o:?} {usb:?} {date}: the date draws");
+            }
+        }
+    }
 }

@@ -173,7 +173,8 @@ fn bookshelf_page_of_agrees_with_the_rendered_paging() {
     }
 }
 
-/// A minute tick (clock) or a status / date change moves strip pixels only inside the dynamic rects.
+/// A minute tick (clock) or a status change moves strip pixels only inside the dynamic rects (the
+/// date is static: see `date_pixels_lie_outside_every_dynamic_rect` in `render.rs`).
 #[test]
 fn dashboard_strip_text_changes_stay_inside_dynamic_rects() {
     let f = Fonts::embedded();
@@ -181,7 +182,6 @@ fn dashboard_strip_text_changes_stay_inside_dynamic_rects() {
         let base_in = dashboard_input(Some(30));
         let mut other = base_in.clone();
         other.clock = "23:59".into();
-        other.date = "Wednesday 30 September".into();
         other.device.battery_pct = Some(9);
         other.device.last_refresh = Some("23:58".into());
         let (a, b) = (dashboard(&f, &base_in, o), dashboard(&f, &other, o));
@@ -203,7 +203,11 @@ fn dashboard_strip_text_changes_stay_inside_dynamic_rects() {
         // The dynamic rects stay inside the strip and clear of its controls.
         for d in &a.dynamic {
             assert!(d.y + d.h as i32 <= 93, "{o:?} {d:?}");
-            for (r, t) in a.targets.iter().filter(|(_, t)| is_cluster(t)) {
+            for (r, t) in a
+                .targets
+                .iter()
+                .filter(|(_, t)| is_cluster(t) || *t == Target::Refresh)
+            {
                 assert!(!d.intersects(r), "{o:?} {d:?} overlaps {t:?}");
             }
         }

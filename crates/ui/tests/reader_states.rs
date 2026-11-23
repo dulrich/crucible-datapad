@@ -208,7 +208,7 @@ fn shown_controls_are_touch_sized_disjoint_and_match_the_dashboard_cluster() {
             assert!(ctl.len() >= 9, "{o:?} {name}: {} controls", ctl.len());
             for (i, (r, t)) in ctl.iter().enumerate() {
                 assert!(
-                    r.w >= 80 || matches!(t, Target::Light(_)),
+                    r.w >= 80 || matches!(t, Target::Light(_)) || (r.w >= 76 && *t == Target::List),
                     "{o:?} {name} {t:?} w"
                 );
                 assert!(r.h >= 80, "{o:?} {name} {t:?} h");

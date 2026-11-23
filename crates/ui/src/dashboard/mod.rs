@@ -3,8 +3,8 @@
 
 use crate::canvas::Canvas;
 use crate::controls::{
-    cluster_x, refresh_button, refresh_rect, seg_cells, top_strip, usb_control, StripLeft, STRIP_H,
-    TOP_STRIP_H, USB_W,
+    refresh_button, refresh_rect, refresh_x, seg_cells, top_strip, usb_control, usb_x, StripLeft,
+    TOP_STRIP_H,
 };
 use crate::gauge::{draw_gauge, ARC_BAND, ARC_R, FILL_5H, FILL_WEEK, RING_BAND, RING_R};
 use crate::text::{Fonts, Weight};
@@ -23,8 +23,12 @@ const M: i32 = 40;
 /// Header height: the top strip (date, time and status at its left) and a gap, above the first section.
 const HDR_H: i32 = TOP_STRIP_H + 12;
 const GAP: i32 = 12;
-/// Distance of the bottom row's bottom edge from the frame bottom (the attribution line lives there).
-const ROW_BOTTOM: i32 = 34;
+/// Distance of the content's bottom edge from the frame bottom.
+const BOTTOM_MARGIN: i32 = 40;
+/// Width of the strip's clock: holds any `HH:MM` at the clock's size (see the unit test).
+const CLOCK_W: i32 = 150;
+const CLOCK_PX: f32 = 48.0;
+const DATE_PX: f32 = 30.0;
 const SECTION_TITLE_H: i32 = 38;
 const SUN_MOON_H: i32 = 288;
 const BURN_ROW_H: i32 = 42;
@@ -87,7 +91,7 @@ pub struct DashboardInput {
     /// A refresh is running: the refresh segment is drawn filled and the status line reads
     /// `Wi-Fi on · refreshing…`. Only pixels inside [`busy_rects`] differ from the idle frame.
     pub busy: bool,
-    /// USB control at the bottom row's right end (hidden, replug hint or button).
+    /// USB control in the strip, left of Refresh (hidden, replug hint or button).
     pub usb: UsbControl,
     /// Local time's offset from UTC in seconds (positive east); reset times are shown in it.
     pub utc_offset: i64,
@@ -95,9 +99,19 @@ pub struct DashboardInput {
     pub burn_style: BurnStyle,
 }
 
-/// Right edge of the strip's left text area in a `width`-wide frame.
+/// Right edge of the strip's status text area in a `width`-wide frame: it stops before the USB
+/// slot whether or not the control is drawn, so the status rect (redrawn by the minute tick and
+/// the busy update) never touches the USB control.
 fn header_end(width: i32) -> i32 {
-    cluster_x(width) - 16
+    usb_x(width) - 16
+}
+
+/// Right edge of the date's area: before the USB control when it is drawn, else before Refresh.
+fn date_end(width: i32, usb: UsbControl) -> i32 {
+    match usb {
+        UsbControl::Hidden => refresh_x(width) - 16,
+        _ => header_end(width),
+    }
 }
 
 /// The strip's status line (second line): the only strip text that changes with `busy`.
@@ -105,23 +119,34 @@ fn status_rect(width: i32) -> Rect {
     Rect::new(M - 4, 60, (header_end(width) - M + 4) as u32, 30)
 }
 
-/// The strip's first line: the clock and the date.
-fn time_rect(width: i32) -> Rect {
-    Rect::new(M - 4, 4, (header_end(width) - M + 4) as u32, 54)
-}
-
-fn bottom_row_y(height: i32) -> i32 {
-    height - ROW_BOTTOM - STRIP_H
+/// The strip's clock digits (first line, left): the only first-line text in a `dynamic` rect. The
+/// date starts to its right and is drawn only by whole-frame redraws (the minute tick's fast
+/// waveform degrades small grey text).
+fn time_rect() -> Rect {
+    Rect::new(M - 4, 4, (CLOCK_W + 8) as u32, 54)
 }
 
 /// The rects of a dashboard frame in `orientation` whose pixels change with `DashboardInput::busy`:
-/// `[status line, refresh segment]`. A device partial (DU) update of exactly these shows the busy state.
+/// `[status line, refresh button]`. A device partial (DU) update of exactly these shows the busy state.
 pub fn busy_rects(orientation: Orientation) -> [Rect; 2] {
-    let (fw, fh) = size(orientation);
-    [
-        status_rect(fw as i32),
-        refresh_rect(M, bottom_row_y(fh as i32)),
-    ]
+    let (fw, _) = size(orientation);
+    [status_rect(fw as i32), refresh_rect(fw as i32)]
+}
+
+/// The date as `weekday day month` fitted to `max_w`: whole when it fits, else with the weekday
+/// and month cut to three letters (`Wed 30 Sep`), else ellipsized.
+fn fit_date(fonts: &Fonts, date: &str, px: f32, max_w: i32) -> String {
+    if fonts.measure(Weight::Medium, date, px) <= max_w {
+        return date.to_string();
+    }
+    let parts: Vec<&str> = date.split_whitespace().collect();
+    let short = if let [wd, day, mon] = parts[..] {
+        let cut = |w: &str| w.chars().take(3).collect::<String>();
+        format!("{} {day} {}", cut(wd), cut(mon))
+    } else {
+        date.to_string()
+    };
+    fonts.ellipsize(Weight::Medium, &short, px, max_w)
 }
 
 fn n0(v: Option<f64>) -> String {
@@ -290,61 +315,55 @@ impl Canvas<'_> {
     }
 }
 
-fn status_line(d: &DeviceStatus, busy: bool) -> String {
+fn status_line(d: &DeviceStatus, busy: bool, compact: bool) -> String {
     if busy {
         return "Wi-Fi on · refreshing…".to_string();
     }
-    let batt = d
-        .battery_pct
-        .map_or("Battery ?".to_string(), |b| format!("Battery {b}%"));
-    let last = d
-        .last_refresh
-        .as_deref()
-        .map_or("never refreshed".to_string(), |t| format!("refreshed {t}"));
+    let batt = match (d.battery_pct, compact) {
+        (Some(b), false) => format!("Battery {b}%"),
+        (Some(b), true) => format!("{b}%"),
+        (None, _) => "Battery ?".to_string(),
+    };
+    let last = match (d.last_refresh.as_deref(), compact) {
+        (Some(t), false) => format!("refreshed {t}"),
+        (Some(t), true) => t.to_string(),
+        (None, _) => "never refreshed".to_string(),
+    };
     format!("{batt} · Wi-Fi {} · {last}", d.wifi)
 }
 
 /// The dashboard in `orientation`. Portrait stacks weather, sun & moon, token burn and the queues;
-/// landscape puts the first three in a left column and the queues in a right one. The control row
-/// (refresh, USB) sits along the bottom in both; the top strip carries the light, rotate and Settings.
+/// landscape puts the first three in a left column and the queues in a right one. The top strip
+/// carries Refresh and the USB control beside the light, rotate and Settings cluster.
 pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation) -> Frame {
     let (fw, fh) = size(orientation);
     let (wi, hi) = (fw as i32, fh as i32);
     let mut c = Canvas::new(fonts, orientation);
     let mut dynamic = Vec::new();
-    let row_y = bottom_row_y(hi);
-    let content_bottom = row_y - 26;
+    let content_bottom = hi - BOTTOM_MARGIN;
 
-    // The strip and the bottom row first: their targets win over everything between.
+    // The strip first: its targets win over everything below.
     let strip = top_strip(&mut c.s, wi, input.light, StripLeft::Text);
     c.targets.extend(strip.targets);
-    c.fill(M, row_y - 14, wi - 2 * M, 2, SOFT);
+    c.targets.extend(refresh_button(&mut c.s, wi, input.busy));
     c.targets
-        .extend(refresh_button(&mut c.s, M, row_y, input.busy));
-    c.targets.extend(usb_control(
-        &mut c.s,
-        fonts,
-        wi - M - USB_W,
-        row_y,
-        input.usb,
-    ));
+        .extend(usb_control(&mut c.s, fonts, wi, input.usb));
 
-    // Strip text: the clock and date (first line), the device status (second line); both lines
-    // are dynamic. The strip's whole left is the clock card.
+    // Strip text: the clock (dynamic) and date (static) on the first line, the device status
+    // (dynamic) on the second. The strip's whole left is the clock card.
     let end = header_end(wi);
-    let cw = c.text(Weight::Bold, &input.clock, 48.0, M, 48, INK);
-    let dx = M + cw + 24;
-    c.fit(Weight::Medium, &input.date, 30.0, dx, 46, end - dx, 0x20);
-    c.fit(
-        Weight::Regular,
-        &status_line(&input.device, input.busy),
-        22.0,
-        M,
-        82,
-        end - M,
-        0x50,
-    );
-    dynamic.push(time_rect(wi));
+    c.text(Weight::Bold, &input.clock, CLOCK_PX, M, 48, INK);
+    let dx = M + CLOCK_W + 24;
+    let date_w = date_end(wi, input.usb) - dx;
+    let date = fit_date(fonts, &input.date, DATE_PX, date_w);
+    c.text(Weight::Medium, &date, DATE_PX, dx, 46, 0x20);
+    // The status line drops its two labels (`87% · Wi-Fi off · 14:02`) when the full form is too wide.
+    let mut status = status_line(&input.device, input.busy, false);
+    if fonts.measure(Weight::Regular, &status, 22.0) > end - M {
+        status = status_line(&input.device, input.busy, true);
+    }
+    c.fit(Weight::Regular, &status, 22.0, M, 82, end - M, 0x50);
+    dynamic.push(time_rect());
     dynamic.push(status_rect(wi));
     c.targets.push((
         Rect::new(0, 0, end as u32, (TOP_STRIP_H - 3) as u32),
@@ -408,14 +427,6 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
         }
     }
 
-    c.text(
-        Weight::Regular,
-        "Weather data by Open-Meteo.com",
-        20.0,
-        M,
-        hi - 10,
-        0x50,
-    );
     c.finish(dynamic, 1)
 }
 
@@ -443,6 +454,26 @@ mod tests {
         assert_eq!(weekday("nope"), None);
         assert_eq!(fmt_reset("2026-11-21T15:59:00Z", 0), "Sat 15:59");
         assert_eq!(fmt_reset("15:59", 0), "15:59");
+    }
+
+    #[test]
+    fn clock_digits_fit_the_clock_rect_and_dates_fit_abbreviated() {
+        let f = Fonts::embedded();
+        for h in 0..24 {
+            for m in 0..60 {
+                let t = format!("{h:02}:{m:02}");
+                assert!(f.measure(Weight::Bold, &t, CLOCK_PX) <= CLOCK_W, "{t}");
+            }
+        }
+        let full = "Wednesday 30 September";
+        let fw = f.measure(Weight::Medium, full, DATE_PX);
+        assert_eq!(fit_date(&f, full, DATE_PX, fw), full);
+        let short = fit_date(&f, full, DATE_PX, fw - 1);
+        assert_eq!(short, "Wed 30 Sep");
+        let sw = f.measure(Weight::Medium, "Wed 30 Sep", DATE_PX);
+        assert_eq!(fit_date(&f, full, DATE_PX, sw), "Wed 30 Sep");
+        let tiny = fit_date(&f, full, DATE_PX, sw - 20);
+        assert!(tiny.ends_with('…') && f.measure(Weight::Medium, &tiny, DATE_PX) <= sw - 20);
     }
 
     const CST: i64 = -6 * 3600;

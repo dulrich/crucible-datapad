@@ -10,14 +10,28 @@ use screen::{Rect, Surface};
 pub const LIGHT_SEGMENTS: u8 = 3;
 /// Width of one light segment of the top strip's cluster.
 const SEG_W: i32 = 84;
-const REF_W: i32 = 84;
-/// Height of the bottom control row's controls (refresh, USB, away mode).
+/// Height of the away-mode control.
 pub(crate) const STRIP_H: i32 = 100;
 
-/// The refresh button of a row whose left edge is `x` and top is `y`: the only row pixels that
-/// change with `busy`.
-pub(crate) fn refresh_rect(x: i32, y: i32) -> Rect {
-    Rect::new(x, y, REF_W as u32, STRIP_H as u32)
+/// The dashboard strip's Refresh button in a `width`-wide frame: one strip button left of the
+/// light cluster, the only button pixels that change with `busy`.
+pub(crate) fn refresh_rect(width: i32) -> Rect {
+    Rect::new(
+        refresh_x(width),
+        STRIP_BTN_Y,
+        STRIP_BTN as u32,
+        STRIP_BTN as u32,
+    )
+}
+
+/// Left edge of the dashboard strip's Refresh button.
+pub(crate) fn refresh_x(width: i32) -> i32 {
+    cluster_x(width) - STRIP_GAP - STRIP_BTN
+}
+
+/// Left edge of the dashboard strip's USB control (left of Refresh).
+pub(crate) fn usb_x(width: i32) -> i32 {
+    refresh_x(width) - STRIP_GAP - USB_W
 }
 
 /// Horizontal span fill of a disk centred at (cx, cy); `min_x` clips spans on the left.
@@ -107,16 +121,16 @@ fn refresh_icon(s: &mut Surface, cx: i32, cy: i32, fg: u8, bg: u8) {
     tri(s, [(ex - 2, ey - 11), (ex - 2, ey + 11), (ex + 14, ey)], fg);
 }
 
-/// The Refresh button with its top-left at (x, y), `REF_W` x `STRIP_H`; `busy` draws it filled
+/// The dashboard strip's Refresh button in a `width`-wide frame; `busy` draws it filled
 /// (inverted). Returns the `Refresh` target.
-pub(crate) fn refresh_button(s: &mut Surface, x: i32, y: i32, busy: bool) -> Vec<(Rect, Target)> {
-    let rf = refresh_rect(x, y);
+pub(crate) fn refresh_button(s: &mut Surface, width: i32, busy: bool) -> Vec<(Rect, Target)> {
+    let rf = refresh_rect(width);
     let (fg, bg) = if busy { (255, 0) } else { (0, 255) };
     if busy {
         s.fill_rect(rf, 0);
     }
     frame_rect(s, rf, 3, 0);
-    refresh_icon(s, rf.x + REF_W / 2, y + STRIP_H / 2, fg, bg);
+    refresh_icon(s, rf.x + STRIP_BTN / 2, rf.y + STRIP_BTN / 2, fg, bg);
     vec![(rf, Target::Refresh)]
 }
 
@@ -161,6 +175,21 @@ pub(crate) fn cluster_x(width: i32) -> i32 {
 
 fn outlined(s: &mut Surface, r: Rect) {
     s.fill_rect(r, 255);
+    frame_rect(s, r, 3, 0);
+}
+
+/// An outlined button laid over a neighbour's border: white fill inside the border only, so the
+/// shared edge stays one border wide.
+fn outlined_over(s: &mut Surface, r: Rect) {
+    s.fill_rect(
+        Rect::new(
+            r.x + 3,
+            r.y + 3,
+            r.w.saturating_sub(6),
+            r.h.saturating_sub(6),
+        ),
+        255,
+    );
     frame_rect(s, r, 3, 0);
 }
 
@@ -227,34 +256,42 @@ fn icon_gear(s: &mut Surface, cx: i32, cy: i32) {
     disk(s, cx, cy, 7, i32::MIN, 255);
 }
 
-/// A clockwise circular arrow.
+/// Screen rotation: a portrait device outline with a short quarter-arc arrow around its upper
+/// right corner (clockwise), so it never reads as "reload".
 fn icon_rotate(s: &mut Surface, cx: i32, cy: i32) {
-    for dy in -21..=21i32 {
-        for dx in -21..=21i32 {
-            let r2 = dx * dx + dy * dy;
-            if !(169..=361).contains(&r2) {
+    // The device: a portrait outline with a small "home" bar at its foot.
+    frame_rect(s, Rect::new(cx - 11, cy - 17, 22, 34), 4, 0);
+    s.fill_rect(Rect::new(cx - 4, cy + 10, 8, 3), 0);
+    // The arc: a thin band around the centre, from -85 to -10 degrees (upper right).
+    const R_IN: f64 = 24.0;
+    const R_OUT: f64 = 28.5;
+    for dy in -29..=29i32 {
+        for dx in -29..=29i32 {
+            let r = ((dx * dx + dy * dy) as f64).sqrt();
+            if !(R_IN..=R_OUT).contains(&r) {
                 continue;
             }
             let a = (dy as f64).atan2(dx as f64).to_degrees();
-            if (-80.0..-12.0).contains(&a) {
-                continue;
+            if (-85.0..=-14.0).contains(&a) {
+                s.fill_rect(Rect::new(cx + dx, cy + dy, 1, 1), 0);
             }
-            s.fill_rect(Rect::new(cx + dx, cy + dy, 1, 1), 0);
         }
     }
-    let ang = (-80.0f64).to_radians();
+    // Arrowhead at the clockwise end, pointing along the tangent (downwards at the right).
+    let ang = (-14.0f64).to_radians();
+    let rm = (R_IN + R_OUT) / 2.0;
     let p = (
-        cx as f32 + 16.0 * ang.cos() as f32,
-        cy as f32 + 16.0 * ang.sin() as f32,
+        cx as f32 + rm as f32 * ang.cos() as f32,
+        cy as f32 + rm as f32 * ang.sin() as f32,
     );
     let t = (-ang.sin() as f32, ang.cos() as f32);
     let n = (t.1, -t.0);
     tri_f(
         s,
         [
-            (p.0 + t.0 * 12.0, p.1 + t.1 * 12.0),
-            (p.0 - n.0 * 10.0, p.1 - n.1 * 10.0),
-            (p.0 + n.0 * 10.0, p.1 + n.1 * 10.0),
+            (p.0 + t.0 * 13.0, p.1 + t.1 * 13.0),
+            (p.0 - n.0 * 9.0, p.1 - n.1 * 9.0),
+            (p.0 + n.0 * 9.0, p.1 + n.1 * 9.0),
         ],
         0,
     );
@@ -320,9 +357,23 @@ pub(crate) fn top_strip(s: &mut Surface, width: i32, active: u8, left: StripLeft
         }
         StripLeft::HomeList => {
             icon(s, STRIP_EDGE, Target::Home, icon_home);
-            // The list button abuts the home button; their target rects share no pixel.
-            icon(s, STRIP_EDGE + STRIP_BTN, Target::List, icon_list);
-            text_x = STRIP_EDGE + 2 * STRIP_BTN + 18;
+            // One shared border: the list outline overlaps the home outline by the border width,
+            // while the target rects (home 80 wide, list 77) share no pixel.
+            const BORDER: i32 = 3;
+            let lx = STRIP_EDGE + STRIP_BTN - BORDER;
+            let r = Rect::new(lx, y, STRIP_BTN as u32, STRIP_BTN as u32);
+            outlined_over(s, r);
+            icon_list(s, lx + STRIP_BTN / 2, cy);
+            targets.push((
+                Rect::new(
+                    STRIP_EDGE + STRIP_BTN,
+                    y,
+                    (STRIP_BTN - BORDER) as u32,
+                    STRIP_BTN as u32,
+                ),
+                Target::List,
+            ));
+            text_x = lx + STRIP_BTN + 18;
         }
     }
     StripDrawn {
@@ -460,25 +511,26 @@ pub fn mode_strip(
     )
 }
 
-/// Touch width of the USB control (a narrow column, so it fits beside the clock on a portrait frame).
-pub(crate) const USB_W: i32 = 62;
+/// Width of the USB control (a strip button wide).
+pub(crate) const USB_W: i32 = STRIP_BTN;
 const USB_PX: f32 = 18.0;
 const USB_BTN_PX: f32 = 20.0;
 const USB_BTN_HINT_PX: f32 = 16.0;
 /// Under the button's "USB": tap, then replug only if the drive did not mount.
 const USB_BTN_HINT: [&str; 2] = ["then", "replug"];
 
-/// The USB control with its top-left at (x, y), `STRIP_H` tall and `USB_W` wide. The hint is plain
-/// grey text (`replug / for / USB`) with no target; the button is a framed "USB" label that returns
-/// a single `Target::Usb`. Hidden draws nothing and returns no target.
+/// The USB control in the strip of a `width`-wide frame, `STRIP_BTN` tall and `USB_W` wide, left
+/// of Refresh. The hint is plain grey text (`replug / for / USB`) with no target; the button is a
+/// framed "USB" label that returns a single `Target::Usb`. Hidden draws nothing and returns no
+/// target.
 pub(crate) fn usb_control(
     s: &mut Surface,
     fonts: &Fonts,
-    x: i32,
-    y: i32,
+    width: i32,
     state: UsbControl,
 ) -> Vec<(Rect, Target)> {
-    let r = Rect::new(x, y, USB_W as u32, STRIP_H as u32);
+    let (x, y) = (usb_x(width), STRIP_BTN_Y);
+    let r = Rect::new(x, y, USB_W as u32, STRIP_BTN as u32);
     match state {
         UsbControl::Hidden => Vec::new(),
         UsbControl::ReplugHint => {
@@ -490,7 +542,7 @@ pub(crate) fn usb_control(
                     line,
                     USB_PX,
                     x + (USB_W - tw) / 2,
-                    y + 30 + i as i32 * 22,
+                    y + 24 + i as i32 * 21,
                     0x50,
                 );
             }
@@ -505,7 +557,7 @@ pub(crate) fn usb_control(
                 "USB",
                 USB_BTN_PX,
                 x + (USB_W - tw) / 2,
-                y + 22,
+                y + 24,
                 0,
             );
             for (i, line) in USB_BTN_HINT.into_iter().enumerate() {
@@ -516,7 +568,7 @@ pub(crate) fn usb_control(
                     line,
                     USB_BTN_HINT_PX,
                     x + (USB_W - tw) / 2,
-                    y + 50 + i as i32 * 20,
+                    y + 45 + i as i32 * 18,
                     0x50,
                 );
             }

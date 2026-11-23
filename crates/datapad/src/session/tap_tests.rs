@@ -745,7 +745,7 @@ fn list_reopens_at_last_page_and_each_queue_keeps_its_own() {
 }
 
 #[test]
-fn list_memo_of_an_unlisted_item_opens_page_one_and_bookshelf_always_does() {
+fn list_memo_of_an_unlisted_item_opens_page_one_and_a_stale_row_id_never_moves_the_shelf() {
     let mut t = session("listgone");
     let s = &mut t.s;
     let (now, wall) = (Instant::now(), now_secs());
@@ -780,6 +780,51 @@ fn list_memo_of_an_unlisted_item_opens_page_one_and_bookshelf_always_does() {
             page: 0
         }
     );
+}
+
+#[test]
+fn bookshelf_reopens_on_its_last_viewed_page_clamped_to_the_page_count() {
+    let (mut t, root) = book_session("shelf-memo");
+    let s = &mut t.s;
+    let (now, wall) = (Instant::now(), now_secs());
+    shelf_of(&root, s, 40);
+    let pages = s.index_frame(QueueId::Bookshelf, 0, wall).pages;
+    assert!(pages > 3, "multi-page shelf");
+    // First open: page 1; two page turns; the dashboard and back reopen on page 3.
+    list_forward(s, QueueId::Bookshelf, 2, now, wall);
+    assert_eq!(s.view.page(), 2);
+    s.on_tap(Some(&Target::Home), now, wall, no_drain);
+    assert_eq!(s.view, View::Dashboard);
+    s.on_tap(
+        Some(&Target::Queue(QueueId::Bookshelf)),
+        now,
+        wall,
+        no_drain,
+    );
+    assert_eq!(
+        s.view,
+        View::Index {
+            queue: QueueId::Bookshelf,
+            page: 2
+        }
+    );
+    // The memo is the page, so a shorter shelf clamps it on the render.
+    s.shelf_page = 900;
+    s.view = View::Dashboard;
+    s.on_tap(
+        Some(&Target::Queue(QueueId::Bookshelf)),
+        now,
+        wall,
+        no_drain,
+    );
+    s.render(wall);
+    assert_eq!(s.view.page(), pages - 1);
+    assert_eq!(s.shelf_page, pages - 1);
+    // A reading queue's memo is unaffected: Today still opens on page 1.
+    s.view = View::Dashboard;
+    s.queue_tab = QueueId::Today;
+    s.on_tap(Some(&Target::Queue(QueueId::Today)), now, wall, no_drain);
+    assert_eq!(s.view.page(), 0);
 }
 
 #[test]

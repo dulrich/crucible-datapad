@@ -48,13 +48,18 @@ pub const MIMES: [&str; 4] = [
     "application/pdf",
 ];
 
+/// The `p_type` of a dictionary row (a device capture: 7 of 7 dictionaries, no other row).
+#[cfg(test)]
+pub const DICTIONARY_TYPE: &str = "Entry:Item:Dictionary";
+
 /// The fixed list query: hex text fields (see the module doc), handled mimes under
-/// `/mnt/us/documents/`, most recently opened first.
+/// `/mnt/us/documents/`, dictionaries (`p_type` [`DICTIONARY_TYPE`]) left out, most recently
+/// opened first.
 pub const QUERY: &str = "SELECT hex(p_location), hex(coalesce(p_titles_0_nominal,'')), \
 hex(coalesce(j_credits,'')), coalesce(p_lastAccess,''), coalesce(p_percentFinished,''), p_mimeType \
 FROM Entries WHERE p_mimeType IN ('application/x-kfx-ebook','application/x-mobipocket-ebook',\
 'application/x-mobi8-ebook','application/pdf') AND p_location LIKE '/mnt/us/documents/%' \
-ORDER BY p_lastAccess DESC;";
+AND coalesce(p_type,'') <> 'Entry:Item:Dictionary' ORDER BY p_lastAccess DESC;";
 
 mod ccdb;
 mod join;

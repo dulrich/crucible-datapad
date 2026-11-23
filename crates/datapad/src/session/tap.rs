@@ -200,7 +200,8 @@ impl Session {
                 self.load_books();
             }
             // A reading queue reopens on the page of its last-viewed top row (layout only);
-            // an unlisted or absent memo lands on page 1.
+            // an unlisted or absent memo lands on page 1. The Bookshelf reopens on its
+            // last-viewed page number (the render clamps it to the page count).
             let memo = self
                 .list_top
                 .iter()
@@ -208,6 +209,7 @@ impl Session {
                 .map(|(_, id)| id.clone());
             let page = match memo {
                 Some(id) if *q != QueueId::Bookshelf => self.index_page_of(*q, &id, 0, now),
+                _ if *q == QueueId::Bookshelf => self.shelf_page,
                 _ => 0,
             };
             self.view = View::Index { queue: *q, page };
