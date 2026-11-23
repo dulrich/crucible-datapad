@@ -1,44 +1,49 @@
-//! The Settings frame: one segmented control per setting. Pure drawing + hit targets; each
-//! segment's target carries its index, and the device applies it.
+//! The Settings frame: one segmented control per setting, an `Exit Datapad` button and the version
+//! line. Pure drawing + hit targets; each segment's target carries its index, and the device
+//! applies it.
 
 use crate::canvas::Canvas;
-use crate::controls::seg_control;
+use crate::controls::{outline_button, seg_control};
 use crate::text::{Fonts, Weight};
 use crate::{
-    BurnStyle, Frame, Orientation, Setting, Target, DENSITIES, READER_SIZES, REFRESH_CHOICES_MIN,
+    BurnStyle, Frame, Orientation, Setting, Target, AFTER_NAV, DENSITIES, READER_SIZES,
+    REFRESH_CHOICES_MIN,
 };
 use screen::Rect;
 
 const M: i32 = 40;
 const TOP: i32 = 176;
-/// Vertical pitch of one setting (label line + 72 px control, 14 px apart).
-const PITCH: i32 = 128;
-const CTL_H: i32 = 72;
+/// Vertical pitch of one setting (label line + 80 px control, 10 px apart).
+const PITCH: i32 = 132;
+/// Control height: a fingertip target (at least 80 px).
+const CTL_H: i32 = 80;
 /// Offset of a control's top from its label baseline row.
 const CTL_DY: i32 = 42;
-/// Controls in the first landscape column (the rest go in the second).
-const LANDSCAPE_PER_COL: usize = 5;
+/// Controls in the first column (the rest go in the second): two columns in both orientations,
+/// since ten 80 px controls do not stack in the 1448 px portrait frame.
+const PER_COL: usize = 5;
+/// Exit button size and the gap below the footer note.
+const EXIT_W: i32 = 360;
+const EXIT_H: i32 = 80;
+const EXIT_GAP: i32 = 24;
 /// Gap from the last control row's pitch cell to the footer baseline.
 const FOOT_GAP: i32 = 24;
 
 /// Number of controls Settings lays out.
-const CONTROLS: usize = 9;
-
-/// Controls per column: one column in portrait, two in landscape.
-fn per_col(orientation: Orientation) -> usize {
-    match orientation {
-        Orientation::Portrait => CONTROLS,
-        Orientation::Landscape => LANDSCAPE_PER_COL,
-    }
-}
+const CONTROLS: usize = 10;
 
 /// Baseline of the footer note.
-fn foot_y(orientation: Orientation) -> i32 {
-    TOP + per_col(orientation) as i32 * PITCH + FOOT_GAP
+fn foot_y() -> i32 {
+    TOP + PER_COL as i32 * PITCH + FOOT_GAP
+}
+
+/// The `Exit Datapad` button's top.
+fn exit_y() -> i32 {
+    foot_y() + EXIT_GAP
 }
 
 /// The values Settings shows as selected (indices as in the matching `Target`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsInput {
     /// Away mode 0..=4.
     pub away_mode: u8,
@@ -57,10 +62,13 @@ pub struct SettingsInput {
     pub usb_mode: u8,
     /// Index into [`BurnStyle::ALL`] (0 Arc, 1 Ring, 2 Bars).
     pub burn_style: u8,
+    /// Index into [`AFTER_NAV`] (0 stay shown, 1 hide).
+    pub after_nav: u8,
+    /// The version line, e.g. `datapad 0.9.0 (abc1234)`.
+    pub version: String,
 }
 
-/// Draw Settings for `orientation`: portrait stacks the nine controls in one column, landscape
-/// in two. A value outside a control's range leaves every segment of it unselected.
+/// Draw Settings for `orientation`: both orientations lay the ten controls out in two columns of five. A value outside a control's range leaves every segment of it unselected.
 pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) -> Frame {
     let mut c = Canvas::new(fonts, orientation);
     let wi = c.s.width() as i32;
@@ -83,7 +91,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             "Away mode",
             "",
             vec!["None", "Gallery", "Quote", "Both", "Mixed"],
-            vec![26.0; 5],
+            vec![22.0; 5],
             sel(input.away_mode),
             Box::new(Target::AwayMode),
         ),
@@ -110,6 +118,14 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             vec![24.0, 30.0, 38.0],
             sel(input.reader_size),
             Box::new(|i| Target::Set(Setting::ReaderSize(i))),
+        ),
+        (
+            "After prev / next",
+            "reader controls",
+            AFTER_NAV.to_vec(),
+            vec![28.0; 2],
+            sel(input.after_nav),
+            Box::new(|i| Target::Set(Setting::AfterNav(i))),
         ),
         (
             "Dashboard list density",
@@ -153,14 +169,9 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
         ),
     ];
 
-    let landscape = orientation == Orientation::Landscape;
     debug_assert_eq!(rows.len(), CONTROLS);
-    let per_col = per_col(orientation);
-    let col_w = if landscape {
-        (wi - 3 * M) / 2
-    } else {
-        wi - 2 * M
-    };
+    let per_col = PER_COL;
+    let col_w = (wi - 3 * M) / 2;
     for (n, (label, note, labels, px, selected, mk)) in rows.iter().enumerate() {
         let (col, row) = (n / per_col, n % per_col);
         let x = M + col as i32 * (col_w + M);
@@ -179,14 +190,31 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             mk,
         ));
     }
-    let foot_y = foot_y(orientation);
     c.text(
         Weight::Regular,
         "Changes save at once; USB mode applies at the next launch.",
         22.0,
         M,
-        foot_y,
+        foot_y(),
         0x70,
+    );
+    let exit = Rect::new(M, exit_y(), EXIT_W as u32, EXIT_H as u32);
+    c.targets.extend(outline_button(
+        &mut c.s,
+        fonts,
+        exit,
+        "Exit Datapad",
+        30.0,
+        Some(Target::Exit),
+    ));
+    c.fit(
+        Weight::Regular,
+        &input.version,
+        24.0,
+        M + EXIT_W + 32,
+        exit_y() + EXIT_H / 2 + 8,
+        wi - 2 * M - EXIT_W - 32,
+        0x50,
     );
     c.finish(Vec::new(), 1)
 }
@@ -195,12 +223,8 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
 mod tests {
     use super::*;
 
-    /// All nine controls and the footer sit inside the frame with a 32 px margin, in both
-    /// orientations, and every segment hit-tests to its own target.
-    #[test]
-    fn nine_controls_and_footer_fit_both_orientations() {
-        let f = Fonts::embedded();
-        let input = SettingsInput {
+    pub(super) fn input() -> SettingsInput {
+        SettingsInput {
             away_mode: 0,
             light: 0,
             orientation: 0,
@@ -210,18 +234,35 @@ mod tests {
             suspend: true,
             usb_mode: 0,
             burn_style: 0,
-        };
+            after_nav: 0,
+            version: "datapad 0.9.0 (abc1234)".to_string(),
+        }
+    }
+
+    /// All ten controls, the Exit button and the footer sit inside the frame with a 32 px margin,
+    /// in both orientations; every target is at least 80 px both ways, none overlap, and every
+    /// segment hit-tests to its own target.
+    #[test]
+    fn ten_controls_exit_and_footer_fit_both_orientations() {
+        let f = Fonts::embedded();
         for o in [Orientation::Portrait, Orientation::Landscape] {
-            let fr = settings(&f, &input, o);
+            let fr = settings(&f, &input(), o);
             let (w, h) = fr.size();
             let (w, h) = (w as i32, h as i32);
-            let mut burn = 0;
-            for (r, t) in &fr.targets {
+            let (mut burn, mut after, mut exit) = (0, 0, 0);
+            for (i, (r, t)) in fr.targets.iter().enumerate() {
                 assert!(r.x >= 32 && r.y >= 32, "{o:?} {t:?} {r:?}");
                 assert!(r.x + r.w as i32 <= w - 32, "{o:?} {t:?} {r:?}");
                 assert!(r.y + r.h as i32 <= h - 32, "{o:?} {t:?} {r:?}");
-                if matches!(t, Target::Set(Setting::BurnStyle(_))) {
-                    burn += 1;
+                assert!(r.w >= 80 && r.h >= 80, "{o:?} {t:?} {r:?} below 80 px");
+                for (r2, t2) in &fr.targets[i + 1..] {
+                    assert!(!r.intersects(r2), "{o:?} {t:?} overlaps {t2:?}");
+                }
+                match t {
+                    Target::Set(Setting::BurnStyle(_)) => burn += 1,
+                    Target::Set(Setting::AfterNav(_)) => after += 1,
+                    Target::Exit => exit += 1,
+                    _ => {}
                 }
                 let (cx, cy) = (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
                 assert_eq!(
@@ -230,28 +271,39 @@ mod tests {
                     "{o:?} {t:?}"
                 );
             }
-            assert_eq!(burn, 3, "{o:?}");
+            assert_eq!((burn, after, exit), (3, 2, 1), "{o:?}");
             let last_bottom = fr
                 .targets
                 .iter()
                 .map(|(r, _)| r.y + r.h as i32)
                 .max()
                 .unwrap();
-            let foot = foot_y(o);
-            assert!(
-                foot > last_bottom,
-                "{o:?} footer {foot} under controls {last_bottom}"
-            );
-            assert!(
-                foot + 8 <= h - 32,
-                "{o:?} footer baseline {foot} in frame {h}"
-            );
-            // 9 controls: 5+3+2+3+2+3+3+2+2 segments, plus Back
+            assert_eq!(last_bottom, exit_y() + EXIT_H, "{o:?} exit is the lowest");
+            assert!(last_bottom <= h - 32, "{o:?} exit in frame");
+            // 10 controls: 5+3+2+3+2+2+3+3+2+2 segments, plus Back and Exit
             assert_eq!(
                 fr.targets.len(),
-                5 + 3 + 2 + 3 + 2 + 3 + 3 + 2 + 2 + 1,
+                5 + 3 + 2 + 3 + 2 + 2 + 3 + 3 + 2 + 2 + 1 + 1,
                 "{o:?}"
             );
+        }
+    }
+
+    /// The narrowest column's segment labels fit their segments.
+    #[test]
+    fn segment_labels_fit_the_column() {
+        let f = Fonts::embedded();
+        let col_w = (crate::WIDTH as i32 - 3 * M) / 2;
+        let seg = col_w / 5;
+        for l in ["None", "Gallery", "Quote", "Both", "Mixed"] {
+            assert!(f.measure(Weight::Bold, l, 22.0) <= seg - 12, "{l}");
+        }
+        let seg3 = col_w / 3;
+        for l in ["Contrast", "Handback", "Medium", "Large", "Compact"] {
+            assert!(f.measure(Weight::Bold, l, 28.0) <= seg3 + seg3 - 12, "{l}");
+        }
+        for l in AFTER_NAV {
+            assert!(f.measure(Weight::Bold, l, 28.0) <= col_w / 2 - 12, "{l}");
         }
     }
 }

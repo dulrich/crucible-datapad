@@ -116,6 +116,7 @@ impl Session {
                 page,
                 self.orientation,
                 self.books_note.as_deref(),
+                self.light.selected(),
             );
         }
         ui::reading_index(
@@ -129,6 +130,7 @@ impl Session {
                 pending: self.pending.clone(),
                 progress: self.note_progress(),
             },
+            self.light.selected(),
         )
     }
 
@@ -178,6 +180,8 @@ impl Session {
             suspend: self.suspend_enabled(),
             usb_mode: u8::from(usb == UsbMode::Handback),
             burn_style: self.prefs.burn_style().index(),
+            after_nav: self.prefs.after_nav_preset(),
+            version: version_label(env!("CARGO_PKG_VERSION"), env!("FLEET_BUILD_ID")),
         }
     }
 
@@ -239,5 +243,27 @@ impl Session {
                 _ => None,
             })
             .collect()
+    }
+}
+
+/// The Settings version line: `datapad <semver> (<first 7 characters of the build id>)`.
+pub(super) fn version_label(version: &str, build_id: &str) -> String {
+    let short: String = build_id.chars().take(7).collect();
+    format!("datapad {version} ({short})")
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::version_label;
+
+    #[test]
+    fn version_label_shortens_the_build_id() {
+        let id = "0e6b320aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(version_label("0.9.0", id), "datapad 0.9.0 (0e6b320)");
+        assert_eq!(
+            version_label("0.9.0", "0e6b320aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-dirty"),
+            "datapad 0.9.0 (0e6b320)"
+        );
+        assert_eq!(version_label("1.0.0", "abc"), "datapad 1.0.0 (abc)");
     }
 }

@@ -3,13 +3,12 @@
 
 use crate::canvas::Canvas;
 use crate::controls::{
-    refresh_rect, seg_cells, settings_button, strip, usb_control, SETTINGS_W, STRIP_H, STRIP_W,
-    USB_W,
+    cluster_x, refresh_button, refresh_rect, seg_cells, top_strip, usb_control, StripLeft, STRIP_H,
+    TOP_STRIP_H, USB_W,
 };
 use crate::gauge::{draw_gauge, ARC_BAND, ARC_R, FILL_5H, FILL_WEEK, RING_BAND, RING_R};
 use crate::text::{Fonts, Weight};
 use crate::BurnStyle;
-use crate::EXIT_SIZE;
 use crate::{size, BookEntry, CardId, Feed, Frame, Orientation, QueueId, Target};
 use feeds::models::{
     clock_minutes, Astro, Astronomy, Daily, Forecast, MoonEvent, RateLimits, ReadingEntry,
@@ -21,8 +20,8 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
 const M: i32 = 40;
-/// Header height: status line, clock and date, above the first section.
-const HDR_H: i32 = 168;
+/// Header height: the top strip (date, time and status at its left) and a gap, above the first section.
+const HDR_H: i32 = TOP_STRIP_H + 12;
 const GAP: i32 = 12;
 /// Distance of the bottom row's bottom edge from the frame bottom (the attribution line lives there).
 const ROW_BOTTOM: i32 = 34;
@@ -96,8 +95,19 @@ pub struct DashboardInput {
     pub burn_style: BurnStyle,
 }
 
-fn status_rect() -> Rect {
-    Rect::new(M, 14, 850, 40)
+/// Right edge of the strip's left text area in a `width`-wide frame.
+fn header_end(width: i32) -> i32 {
+    cluster_x(width) - 16
+}
+
+/// The strip's status line (second line): the only strip text that changes with `busy`.
+fn status_rect(width: i32) -> Rect {
+    Rect::new(M - 4, 60, (header_end(width) - M + 4) as u32, 30)
+}
+
+/// The strip's first line: the clock and the date.
+fn time_rect(width: i32) -> Rect {
+    Rect::new(M - 4, 4, (header_end(width) - M + 4) as u32, 54)
 }
 
 fn bottom_row_y(height: i32) -> i32 {
@@ -107,8 +117,11 @@ fn bottom_row_y(height: i32) -> i32 {
 /// The rects of a dashboard frame in `orientation` whose pixels change with `DashboardInput::busy`:
 /// `[status line, refresh segment]`. A device partial (DU) update of exactly these shows the busy state.
 pub fn busy_rects(orientation: Orientation) -> [Rect; 2] {
-    let (_, fh) = size(orientation);
-    [status_rect(), refresh_rect(M, bottom_row_y(fh as i32))]
+    let (fw, fh) = size(orientation);
+    [
+        status_rect(fw as i32),
+        refresh_rect(M, bottom_row_y(fh as i32)),
+    ]
 }
 
 fn n0(v: Option<f64>) -> String {
@@ -293,7 +306,7 @@ fn status_line(d: &DeviceStatus, busy: bool) -> String {
 
 /// The dashboard in `orientation`. Portrait stacks weather, sun & moon, token burn and the queues;
 /// landscape puts the first three in a left column and the queues in a right one. The control row
-/// (light, refresh, rotate, Settings, USB) sits along the bottom in both.
+/// (refresh, USB) sits along the bottom in both; the top strip carries the light, rotate and Settings.
 pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation) -> Frame {
     let (fw, fh) = size(orientation);
     let (wi, hi) = (fw as i32, fh as i32);
@@ -302,12 +315,12 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
     let row_y = bottom_row_y(hi);
     let content_bottom = row_y - 26;
 
-    // Bottom row first: its targets win over everything above.
+    // The strip and the bottom row first: their targets win over everything between.
+    let strip = top_strip(&mut c.s, wi, input.light, StripLeft::Text);
+    c.targets.extend(strip.targets);
     c.fill(M, row_y - 14, wi - 2 * M, 2, SOFT);
     c.targets
-        .extend(strip(&mut c.s, M, row_y, input.light, input.busy));
-    c.targets
-        .extend(settings_button(&mut c.s, fonts, M + STRIP_W + 14, row_y));
+        .extend(refresh_button(&mut c.s, M, row_y, input.busy));
     c.targets.extend(usb_control(
         &mut c.s,
         fonts,
@@ -315,33 +328,26 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
         row_y,
         input.usb,
     ));
-    debug_assert!(M + STRIP_W + 14 + SETTINGS_W < wi - M - USB_W);
 
-    // Header: device status line (dynamic), clock (dynamic), date. Stays clear of the exit corner.
+    // Strip text: the clock and date (first line), the device status (second line); both lines
+    // are dynamic. The strip's whole left is the clock card.
+    let end = header_end(wi);
+    let cw = c.text(Weight::Bold, &input.clock, 48.0, M, 48, INK);
+    let dx = M + cw + 24;
+    c.fit(Weight::Medium, &input.date, 30.0, dx, 46, end - dx, 0x20);
     c.fit(
         Weight::Regular,
         &status_line(&input.device, input.busy),
-        24.0,
+        22.0,
         M,
-        44,
-        850,
+        82,
+        end - M,
         0x50,
     );
-    dynamic.push(status_rect());
-    c.text(Weight::Bold, &input.clock, 104.0, M, 150, INK);
-    dynamic.push(Rect::new(M - 4, 66, 330, 100));
-    let dx = M + 336;
-    c.fit(
-        Weight::Medium,
-        &input.date,
-        34.0,
-        dx,
-        118,
-        wi - EXIT_SIZE as i32 - 16 - dx,
-        0x20,
-    );
+    dynamic.push(time_rect(wi));
+    dynamic.push(status_rect(wi));
     c.targets.push((
-        Rect::new(0, 0, (wi - EXIT_SIZE as i32) as u32, HDR_H as u32),
+        Rect::new(0, 0, end as u32, (TOP_STRIP_H - 3) as u32),
         Target::Card(CardId::Clock),
     ));
 

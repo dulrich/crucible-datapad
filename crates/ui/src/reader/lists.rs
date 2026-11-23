@@ -1,4 +1,5 @@
 use super::*;
+use crate::controls::{top_strip, StripLeft};
 
 /// One index row: a wrapped bold title, a meta line and the target a tap opens.
 pub(super) struct IdxRow {
@@ -21,13 +22,17 @@ pub(super) enum Blank<'a> {
 
 /// The paginated list frame shared by the reading queues, the Bookshelf and the contents: the
 /// chrome, the empty-list note and the row loop. `heights` is each row's height; `row` draws row
-/// `k` at `y` and returns the target a tap on it opens.
+/// `k` at `y` and returns the target a tap on it opens. `light` `Some(segment)` replaces the
+/// chrome's Back and heading with the shared top strip (`home`, the title with page n / N, and the
+/// light / rotate / Settings cluster); `None` keeps them (the contents).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paged_list(
     fonts: &Fonts,
     orientation: Orientation,
     header: &str,
     heights: &[i32],
     page: usize,
+    light: Option<u8>,
     blank: Blank,
     mut row: impl FnMut(&mut Canvas, Geo, usize, i32) -> Target,
 ) -> Frame {
@@ -37,7 +42,7 @@ pub(super) fn paged_list(
     let count = starts.len();
     let page = page.min(count - 1);
     let end = starts.get(page + 1).copied().unwrap_or(heights.len());
-    let chrome = chrome(
+    let mut chrome = chrome(
         &mut c,
         g,
         page,
@@ -49,6 +54,25 @@ pub(super) fn paged_list(
         },
         Footer::Pager,
     );
+    let mut strip_targets = Vec::new();
+    if let Some(light) = light {
+        // The strip replaces the chrome's Back button and heading (both sit above `BODY_TOP`).
+        c.fill(0, 0, g.w, BODY_TOP, 255);
+        chrome.controls.clear();
+        let d = top_strip(&mut c.s, g.w, light, StripLeft::Home);
+        let w = d.text_end - d.text_x;
+        c.fit(Weight::Bold, header, 28.0, d.text_x, 42, w, 0);
+        c.fit(
+            Weight::Regular,
+            &format!("page {} / {}", page + 1, count),
+            24.0,
+            d.text_x,
+            76,
+            w,
+            0x50,
+        );
+        strip_targets = d.targets;
+    }
     // Row targets are checked before the page zones (first match wins).
     match blank {
         Blank::Unavailable(reason) => {
@@ -82,6 +106,10 @@ pub(super) fn paged_list(
         c.targets.push((row_rect, target));
         y += row_h;
     }
+    // The strip's controls win over the rows and the zones.
+    let mut targets = strip_targets;
+    targets.append(&mut c.targets);
+    c.targets = targets;
     chrome.push_into(&mut c);
     c.finish(Vec::new(), count)
 }
@@ -103,6 +131,7 @@ pub(super) fn index_frame(
     header: &str,
     rows_in: &[IdxRow],
     page: usize,
+    light: u8,
     blank: Blank,
 ) -> Frame {
     let g = Geo::new(orientation);
@@ -118,6 +147,7 @@ pub(super) fn index_frame(
         header,
         &heights,
         page,
+        Some(light),
         blank,
         |c, g, k, y| {
             let (e, lines, row_h) = (&rows_in[k], &titles[k], heights[k]);
@@ -241,7 +271,7 @@ pub fn reading_index_clamp_page(
 /// count and the page count.
 /// The row of `marks.pending` (an open waiting on a fetch) is drawn busy: filled black with inverted text
 /// and a `loading…` marker on its meta line. A row whose id is in `marks.progress` (item id → percent)
-/// ends its meta line with `NN%`.
+/// ends its meta line with `NN%`. `light` is the selected light segment of the top strip.
 pub fn reading_index(
     fonts: &Fonts,
     feed: &Feed<ReadingIndex>,
@@ -249,6 +279,7 @@ pub fn reading_index(
     page: usize,
     orientation: Orientation,
     marks: &IndexMarks,
+    light: u8,
 ) -> Frame {
     let rows: Vec<IdxRow> = index_entries(feed, queue, &marks.read)
         .into_iter()
@@ -279,17 +310,36 @@ pub fn reading_index(
         Feed::Missing(_) => Blank::Unavailable(feed.reason()),
         _ => Blank::Left("queue empty"),
     };
-    index_frame(fonts, orientation, &header, &rows, page, blank)
+    index_frame(fonts, orientation, &header, &rows, page, light, blank)
+}
+
+/// The [`bookshelf_index`] page that lists the book with converted-book id `id`, from layout
+/// alone (no frame is drawn): the same row heights as the rendered paging, so it agrees with it.
+/// `None` when no row carries `id`. Only the titles up to the row are wrapped.
+pub fn bookshelf_index_page_of(
+    fonts: &Fonts,
+    books: &[BookEntry],
+    orientation: Orientation,
+    id: &str,
+) -> Option<usize> {
+    let k = books.iter().position(|b| b.book.as_deref() == Some(id))?;
+    let g = Geo::new(orientation);
+    let heights: Vec<i32> = books[..=k]
+        .iter()
+        .map(|b| title_row_h(g, &wrap_title(fonts, &b.title)))
+        .collect();
+    Some(row_pages(g, &heights).len() - 1)
 }
 
 /// The Bookshelf list: one paginated list of books (title, "author · NN%"), each row a
-/// `Target::OpenBook(id)` when the entry has a converted-book id, else `Target::Book(path)`. An empty list draws `note` (default "No books found") centred.
+/// `Target::OpenBook(id)` when the entry has a converted-book id, else `Target::Book(path)`. An empty list draws `note` (default "No books found") centred. `light` is the selected light segment of the top strip.
 pub fn bookshelf_index(
     fonts: &Fonts,
     books: &[BookEntry],
     page: usize,
     orientation: Orientation,
     note: Option<&str>,
+    light: u8,
 ) -> Frame {
     let rows: Vec<IdxRow> = books
         .iter()
@@ -316,6 +366,7 @@ pub fn bookshelf_index(
         &header,
         &rows,
         page,
+        light,
         Blank::Centre(note.unwrap_or("No books found")),
     )
 }
@@ -376,6 +427,7 @@ pub fn toc_index(fonts: &Fonts, toc: &[TocEntry], page: usize, orientation: Orie
         &header,
         &heights,
         page,
+        None,
         Blank::Centre("No contents"),
         |c, g, k, y| {
             let e = &toc[k];

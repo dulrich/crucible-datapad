@@ -100,6 +100,12 @@ impl Session {
                 self.after = After::OpenBook(path.clone());
                 None
             }
+            Target::Exit => {
+                // Settings' `Exit Datapad`: the event loop ends the session like the exit hold.
+                logf!("exit button");
+                self.after = After::Exit;
+                None
+            }
             Target::Usb => {
                 if crate::usb::button_acts(self.cfg.usb, crate::usb::link()) {
                     self.after = After::UsbRelaunch;
@@ -142,6 +148,10 @@ impl Session {
                 self.prefs.burn_style = Some(i);
             }
             // Persisted only: the running session keeps the mode it launched with.
+            // Stored and shown; nothing consults it until the reader wiring lands.
+            Setting::AfterNav(i) if usize::from(i) < ui::AFTER_NAV.len() => {
+                self.prefs.after_nav = Some(i);
+            }
             Setting::UsbMode(i) if i <= 1 => {
                 self.prefs.usb_mode = Some(if i == 1 {
                     UsbMode::Handback

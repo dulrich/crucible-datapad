@@ -781,3 +781,69 @@ fn list_memo_of_an_unlisted_item_opens_page_one_and_bookshelf_always_does() {
         }
     );
 }
+
+#[test]
+fn settings_from_a_list_returns_to_that_list_page() {
+    for queue in [QueueId::Today, QueueId::Bookshelf] {
+        let mut t = session("setlist");
+        let s = &mut t.s;
+        let now = Instant::now();
+        let list = View::Index { queue, page: 1 };
+        s.view = list.clone();
+        let r = s.on_tap(Some(&Target::Settings), now, 0, no_drain);
+        assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+        assert!(matches!(&s.view, View::Settings { from } if **from == list));
+        let r = s.on_tap(Some(&Target::Back), now, 0, no_drain);
+        assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+        assert_eq!(s.view, list, "{queue:?}: the exact list page");
+        // The strip's home icon goes to the dashboard, as Back does.
+        let r = s.on_tap(Some(&Target::Home), now, 0, no_drain);
+        assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+        assert_eq!(s.view, View::Dashboard);
+    }
+}
+
+#[test]
+fn exit_button_yields_the_exit_intent_and_nothing_else_does() {
+    let mut t = session("exitbtn");
+    let s = &mut t.s;
+    let now = Instant::now();
+    s.view = View::Settings {
+        from: Box::new(View::Dashboard),
+    };
+    for other in [Target::Back, Target::Set(Setting::Density(0))] {
+        s.on_tap(Some(&other), now, 0, no_drain);
+        assert_eq!(s.after, crate::event_loop::After::None, "{other:?}");
+        s.view = View::Settings {
+            from: Box::new(View::Dashboard),
+        };
+    }
+    let r = s.on_tap(Some(&Target::Exit), now, 0, no_drain);
+    assert!(r.draws.is_empty());
+    assert_eq!(s.after, crate::event_loop::After::Exit);
+}
+
+#[test]
+fn after_nav_setting_is_stored_shown_persisted_and_range_checked() {
+    let mut t = session("afternav");
+    let s = &mut t.s;
+    let now = Instant::now();
+    s.view = View::Settings {
+        from: Box::new(View::Dashboard),
+    };
+    assert_eq!(s.settings_input().after_nav, 0, "default: stay shown");
+    let r = s.on_tap(Some(&Target::Set(Setting::AfterNav(1))), now, 0, no_drain);
+    assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+    assert_eq!(s.settings_input().after_nav, 1);
+    let r = s.on_tap(Some(&Target::Set(Setting::AfterNav(2))), now, 0, no_drain);
+    assert!(r.draws.is_empty(), "out of range is refused");
+    assert_eq!(s.prefs.after_nav, Some(1), "not coerced");
+    let (st, err) = State::load(&s.state_path);
+    assert_eq!((err, st.prefs.after_nav), (None, Some(1)));
+    // The version line is built from the crate version and a 7 character build id.
+    let v = s.settings_input().version;
+    assert!(
+        v.starts_with(concat!("datapad ", env!("CARGO_PKG_VERSION"), " (")),
+        "{v}"
+    );
+}

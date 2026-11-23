@@ -137,11 +137,12 @@ impl View {
     pub fn navigate(&self, target: &Target, pages: usize) -> Option<View> {
         match (self, target) {
             (View::Dashboard, Target::Queue(q)) => Some(View::Index { queue: *q, page: 0 }),
-            (View::Dashboard | View::Item { .. } | View::Book { .. }, Target::Settings) => {
-                Some(View::Settings {
-                    from: Box::new(self.clone()),
-                })
-            }
+            (
+                View::Dashboard | View::Index { .. } | View::Item { .. } | View::Book { .. },
+                Target::Settings,
+            ) => Some(View::Settings {
+                from: Box::new(self.clone()),
+            }),
             (
                 View::Settings { from } | View::Toc { from, .. } | View::Note { from, .. },
                 Target::Back,
@@ -153,7 +154,8 @@ impl View {
                     page: *page,
                 },
             }),
-            (View::Index { .. }, Target::Back) => Some(View::Dashboard),
+            // `Home` on a list (the strip's home icon) goes to the dashboard like Back.
+            (View::Index { .. }, Target::Back | Target::Home) => Some(View::Dashboard),
             (View::Item { origin, queue, .. }, Target::Back) => Some(match origin {
                 Origin::Dashboard => View::Dashboard,
                 Origin::Index(page) => View::Index {
@@ -448,11 +450,11 @@ pub(crate) mod tests {
             );
             let i = View::Index { queue: q, page: 2 };
             assert_eq!(i.navigate(&Target::Back, 3), Some(View::Dashboard));
-            assert_eq!(
-                i.navigate(&Target::Settings, 3),
-                None,
-                "no Settings from an index"
-            );
+            assert_eq!(i.navigate(&Target::Home, 3), Some(View::Dashboard));
+            // The strip's gear opens Settings with that exact list page; Back returns to it.
+            let st = i.navigate(&Target::Settings, 3).unwrap();
+            assert!(matches!(&st, View::Settings { from } if **from == i));
+            assert_eq!(st.navigate(&Target::Back, 3), Some(i.clone()));
         }
         // From the dashboard.
         let s = View::Dashboard.navigate(&Target::Settings, 1).unwrap();

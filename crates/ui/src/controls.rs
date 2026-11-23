@@ -8,23 +8,16 @@ use screen::{Rect, Surface};
 
 /// Number of light segments (Moon, Contrast, Sun).
 pub const LIGHT_SEGMENTS: u8 = 3;
+/// Width of one light segment of the top strip's cluster.
 const SEG_W: i32 = 84;
-const GAP: i32 = 12;
 const REF_W: i32 = 84;
-const ROT_W: i32 = 96;
-/// Strip height; also the touch height of every control.
+/// Height of the bottom control row's controls (refresh, USB, away mode).
 pub(crate) const STRIP_H: i32 = 100;
-/// Total strip width.
-pub(crate) const STRIP_W: i32 = SEG_W * LIGHT_SEGMENTS as i32 + GAP + REF_W + GAP + ROT_W;
 
-/// The refresh segment of a strip whose top-left is (x, y): the only strip pixels that change with `busy`.
+/// The refresh button of a row whose left edge is `x` and top is `y`: the only row pixels that
+/// change with `busy`.
 pub(crate) fn refresh_rect(x: i32, y: i32) -> Rect {
-    Rect::new(
-        x + SEG_W * LIGHT_SEGMENTS as i32 + GAP,
-        y,
-        REF_W as u32,
-        STRIP_H as u32,
-    )
+    Rect::new(x, y, REF_W as u32, STRIP_H as u32)
 }
 
 /// Horizontal span fill of a disk centred at (cx, cy); `min_x` clips spans on the left.
@@ -67,12 +60,6 @@ fn sun(s: &mut Surface, cx: i32, cy: i32, fg: u8, bg: u8) {
             s.fill_rect(Rect::new(cx + sx * k - 1, cy + sy * k - 1, 3, 3), fg);
         }
     }
-}
-
-/// Rotate glyph: a portrait outline crossed by a landscape outline.
-fn rotate_icon(s: &mut Surface, cx: i32, cy: i32, fg: u8) {
-    frame_rect(s, Rect::new(cx - 11, cy - 20, 22, 40), 3, fg);
-    frame_rect(s, Rect::new(cx - 20, cy - 11, 40, 22), 3, fg);
 }
 
 /// Filled triangle (bounding-box scan, edge-function test).
@@ -120,17 +107,175 @@ fn refresh_icon(s: &mut Surface, cx: i32, cy: i32, fg: u8, bg: u8) {
     tri(s, [(ex - 2, ey - 11), (ex - 2, ey + 11), (ex + 14, ey)], fg);
 }
 
-/// Draw the strip with its top-left at (x, y); `active` is the selected light segment (clamped).
-/// `busy` draws the refresh segment filled (inverted). Returns `Light(i)`, `Refresh` and `Rotate`
-/// targets, each `STRIP_H` tall.
-pub(crate) fn strip(
-    s: &mut Surface,
-    x: i32,
-    y: i32,
-    active: u8,
-    busy: bool,
-) -> Vec<(Rect, Target)> {
-    let seg_all = Rect::new(x, y, (SEG_W * LIGHT_SEGMENTS as i32) as u32, STRIP_H as u32);
+/// The Refresh button with its top-left at (x, y), `REF_W` x `STRIP_H`; `busy` draws it filled
+/// (inverted). Returns the `Refresh` target.
+pub(crate) fn refresh_button(s: &mut Surface, x: i32, y: i32, busy: bool) -> Vec<(Rect, Target)> {
+    let rf = refresh_rect(x, y);
+    let (fg, bg) = if busy { (255, 0) } else { (0, 255) };
+    if busy {
+        s.fill_rect(rf, 0);
+    }
+    frame_rect(s, rf, 3, 0);
+    refresh_icon(s, rf.x + REF_W / 2, y + STRIP_H / 2, fg, bg);
+    vec![(rf, Target::Refresh)]
+}
+
+// ---- the shared top strip ----
+
+/// Height of the top strip (a 3 px rule closes it).
+pub(crate) const TOP_STRIP_H: i32 = 96;
+/// Side of every strip control (touch size).
+pub(crate) const STRIP_BTN: i32 = 80;
+/// Strip control top.
+const STRIP_BTN_Y: i32 = 6;
+/// Distance of the cluster's right edge from the frame's right edge.
+const STRIP_EDGE: i32 = 16;
+const STRIP_GAP: i32 = 14;
+/// Width of the cluster `light segments | rotate | gear`.
+const CLUSTER_W: i32 = SEG_W * LIGHT_SEGMENTS as i32 + 2 * (STRIP_GAP + STRIP_BTN);
+
+/// What the strip shows at its left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StripLeft {
+    /// Nothing drawn; the caller draws text over the left area (the dashboard's date and time).
+    Text,
+    /// A `home` icon (a list's title follows).
+    Home,
+    /// `home | list` icons (reader pages; WP-2b draws them).
+    #[allow(dead_code)]
+    HomeList,
+}
+
+/// What [`top_strip`] drew: its targets and the free area at the left for the caller's text.
+pub(crate) struct StripDrawn {
+    pub(crate) targets: Vec<(Rect, Target)>,
+    /// Left edge of the free text area.
+    pub(crate) text_x: i32,
+    /// Right edge of the free text area (the cluster's left edge less a gap).
+    pub(crate) text_end: i32,
+}
+
+/// The cluster's left edge in a `width`-wide frame.
+pub(crate) fn cluster_x(width: i32) -> i32 {
+    width - STRIP_EDGE - CLUSTER_W
+}
+
+fn outlined(s: &mut Surface, r: Rect) {
+    s.fill_rect(r, 255);
+    frame_rect(s, r, 3, 0);
+}
+
+fn thick_line(s: &mut Surface, a: (i32, i32), b: (i32, i32), t: i32, g: u8) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let n = dx.abs().max(dy.abs()).max(1);
+    for i in 0..=n {
+        let (x, y) = (a.0 + dx * i / n, a.1 + dy * i / n);
+        s.fill_rect(Rect::new(x - t / 2, y - t / 2, t as u32, t as u32), g);
+    }
+}
+
+/// Filled triangle with float vertices (pixel centres tested).
+fn tri_f(s: &mut Surface, p: [(f32, f32); 3], g: u8) {
+    let min_x = p.iter().map(|q| q.0).fold(f32::MAX, f32::min).floor() as i32;
+    let max_x = p.iter().map(|q| q.0).fold(f32::MIN, f32::max).ceil() as i32;
+    let min_y = p.iter().map(|q| q.1).fold(f32::MAX, f32::min).floor() as i32;
+    let max_y = p.iter().map(|q| q.1).fold(f32::MIN, f32::max).ceil() as i32;
+    let edge = |a: (f32, f32), b: (f32, f32), x: f32, y: f32| {
+        (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0)
+    };
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (d0, d1, d2) = (
+                edge(p[0], p[1], fx, fy),
+                edge(p[1], p[2], fx, fy),
+                edge(p[2], p[0], fx, fy),
+            );
+            if (d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0) || (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0) {
+                s.fill_rect(Rect::new(x, y, 1, 1), g);
+            }
+        }
+    }
+}
+
+fn icon_home(s: &mut Surface, cx: i32, cy: i32) {
+    thick_line(s, (cx - 24, cy - 2), (cx, cy - 24), 5, 0);
+    thick_line(s, (cx + 24, cy - 2), (cx, cy - 24), 5, 0);
+    frame_rect(s, Rect::new(cx - 16, cy - 4, 32, 28), 5, 0);
+    s.fill_rect(Rect::new(cx - 5, cy + 6, 10, 18), 0);
+}
+
+fn icon_list(s: &mut Surface, cx: i32, cy: i32) {
+    for dy in [-16, 0, 16] {
+        disk(s, cx - 20, cy + dy, 4, i32::MIN, 0);
+        s.fill_rect(Rect::new(cx - 9, cy + dy - 2, 32, 5), 0);
+    }
+}
+
+fn icon_gear(s: &mut Surface, cx: i32, cy: i32) {
+    disk(s, cx, cy, 15, i32::MIN, 0);
+    for k in 0..8 {
+        let a = k as f64 * std::f64::consts::FRAC_PI_4;
+        disk(
+            s,
+            cx + (a.cos() * 19.0).round() as i32,
+            cy + (a.sin() * 19.0).round() as i32,
+            5,
+            i32::MIN,
+            0,
+        );
+    }
+    disk(s, cx, cy, 7, i32::MIN, 255);
+}
+
+/// A clockwise circular arrow.
+fn icon_rotate(s: &mut Surface, cx: i32, cy: i32) {
+    for dy in -21..=21i32 {
+        for dx in -21..=21i32 {
+            let r2 = dx * dx + dy * dy;
+            if !(169..=361).contains(&r2) {
+                continue;
+            }
+            let a = (dy as f64).atan2(dx as f64).to_degrees();
+            if (-80.0..-12.0).contains(&a) {
+                continue;
+            }
+            s.fill_rect(Rect::new(cx + dx, cy + dy, 1, 1), 0);
+        }
+    }
+    let ang = (-80.0f64).to_radians();
+    let p = (
+        cx as f32 + 16.0 * ang.cos() as f32,
+        cy as f32 + 16.0 * ang.sin() as f32,
+    );
+    let t = (-ang.sin() as f32, ang.cos() as f32);
+    let n = (t.1, -t.0);
+    tri_f(
+        s,
+        [
+            (p.0 + t.0 * 12.0, p.1 + t.1 * 12.0),
+            (p.0 - n.0 * 10.0, p.1 - n.1 * 10.0),
+            (p.0 + n.0 * 10.0, p.1 + n.1 * 10.0),
+        ],
+        0,
+    );
+}
+
+/// The top strip of a `width`-wide frame: a white band `TOP_STRIP_H` tall closed by a rule, the
+/// cluster `light segments | rotate | gear` at a fixed offset from the top right (the same rects
+/// on every view of an orientation), and `left`. `active` is the selected light segment
+/// (clamped). Targets: `Light(0..=2)`, `Rotate`, `Settings`, then `Home` / `List` per `left`.
+pub(crate) fn top_strip(s: &mut Surface, width: i32, active: u8, left: StripLeft) -> StripDrawn {
+    s.fill_rect(Rect::new(0, 0, width as u32, TOP_STRIP_H as u32), 255);
+    s.fill_rect(Rect::new(0, TOP_STRIP_H - 3, width as u32, 3), 0);
+    let y = STRIP_BTN_Y;
+    let lx = cluster_x(width);
+    let seg_all = Rect::new(
+        lx,
+        y,
+        (SEG_W * LIGHT_SEGMENTS as i32) as u32,
+        STRIP_BTN as u32,
+    );
     let mut targets = seg_cells(
         s,
         seg_all,
@@ -140,7 +285,7 @@ pub(crate) fn strip(
         Target::Light,
         |s, i, cell, on| {
             let (fg, bg) = if on { (255, 0) } else { (0, 255) };
-            let (cx, cy) = (cell.x + SEG_W / 2, y + STRIP_H / 2);
+            let (cx, cy) = (cell.x + SEG_W / 2, y + STRIP_BTN / 2);
             match i {
                 0 => moon(s, cx, cy, fg, bg),
                 1 => contrast(s, cx, cy, fg, bg),
@@ -148,23 +293,45 @@ pub(crate) fn strip(
             }
         },
     );
-    let rf = refresh_rect(x, y);
-    let (fg, bg) = if busy { (255, 0) } else { (0, 255) };
-    if busy {
-        s.fill_rect(rf, 0);
-    }
-    frame_rect(s, rf, 3, 0);
-    refresh_icon(s, rf.x + REF_W / 2, y + STRIP_H / 2, fg, bg);
-    targets.push((rf, Target::Refresh));
-    let rot = Rect::new(rf.x + REF_W + GAP, y, ROT_W as u32, STRIP_H as u32);
-    frame_rect(s, rot, 3, 0);
-    rotate_icon(s, rot.x + ROT_W / 2, y + STRIP_H / 2, 0);
+    let rx = lx + SEG_W * LIGHT_SEGMENTS as i32 + STRIP_GAP;
+    let gx = rx + STRIP_BTN + STRIP_GAP;
+    let (rot, gear) = (
+        Rect::new(rx, y, STRIP_BTN as u32, STRIP_BTN as u32),
+        Rect::new(gx, y, STRIP_BTN as u32, STRIP_BTN as u32),
+    );
+    outlined(s, rot);
+    icon_rotate(s, rx + STRIP_BTN / 2, y + STRIP_BTN / 2);
     targets.push((rot, Target::Rotate));
-    targets
+    outlined(s, gear);
+    icon_gear(s, gx + STRIP_BTN / 2, y + STRIP_BTN / 2);
+    targets.push((gear, Target::Settings));
+    let mut text_x = STRIP_EDGE;
+    let cy = y + STRIP_BTN / 2;
+    let mut icon = |s: &mut Surface, x: i32, target: Target, draw: fn(&mut Surface, i32, i32)| {
+        let r = Rect::new(x, y, STRIP_BTN as u32, STRIP_BTN as u32);
+        outlined(s, r);
+        draw(s, x + STRIP_BTN / 2, cy);
+        targets.push((r, target));
+    };
+    match left {
+        StripLeft::Text => {}
+        StripLeft::Home => {
+            icon(s, STRIP_EDGE, Target::Home, icon_home);
+            text_x = STRIP_EDGE + STRIP_BTN + 18;
+        }
+        StripLeft::HomeList => {
+            icon(s, STRIP_EDGE, Target::Home, icon_home);
+            // The list button abuts the home button; their target rects share no pixel.
+            icon(s, STRIP_EDGE + STRIP_BTN, Target::List, icon_list);
+            text_x = STRIP_EDGE + 2 * STRIP_BTN + 18;
+        }
+    }
+    StripDrawn {
+        targets,
+        text_x,
+        text_end: lx - 16,
+    }
 }
-
-/// Width of the dashboard's Settings button.
-pub(crate) const SETTINGS_W: i32 = 210;
 
 /// Gear glyph: eight teeth around a ring.
 fn gear(s: &mut Surface, cx: i32, cy: i32, r: i32) {
@@ -177,16 +344,6 @@ fn gear(s: &mut Surface, cx: i32, cy: i32, r: i32) {
         s.fill_rect(Rect::new(tx - 4, ty - 4, 8, 8), 0);
     }
     ring(s, cx, cy, r + 1, r / 2 + 1, 0, 255);
-}
-
-/// The Settings button (gear + "Settings") with its top-left at (x, y), `SETTINGS_W` x `STRIP_H`.
-pub(crate) fn settings_button(
-    s: &mut Surface,
-    fonts: &Fonts,
-    x: i32,
-    y: i32,
-) -> Vec<(Rect, Target)> {
-    settings_button_sized(s, fonts, x, y, SETTINGS_W, STRIP_H)
 }
 
 /// The Settings button at any size (the reader bar's is shorter); the gear and label follow the

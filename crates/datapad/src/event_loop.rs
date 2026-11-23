@@ -240,6 +240,8 @@ pub enum After {
     /// Exit gesture, signal, input loss: restore only.
     #[default]
     None,
+    /// Settings' `Exit Datapad` button: `on_exit` and the normal restore, as the exit gesture.
+    Exit,
     /// The USB button: the hand-back ran; spawn `relaunch-wait` after the restore.
     UsbRelaunch,
     /// A Bookshelf book (raw path): spawn `book-wait` for it after the restore.
@@ -426,7 +428,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
             apply(&mut s, &mut disp, &net, req);
         }
         match gesture {
-            // The exit corner stays live while away: it is the safety hatch.
+            // The top-left exit zone stays live while away: it is the safety hatch.
             Some(Gesture::Exit) => {
                 logf!("exit gesture");
                 s.on_exit();
@@ -474,6 +476,10 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                 }
                 match std::mem::take(&mut s.after) {
                     After::None => {}
+                    After::Exit => {
+                        s.on_exit();
+                        return (0, After::None);
+                    }
                     After::UsbRelaunch => {
                         usb_line("usb button: hand-back and relaunch");
                         return (usb_hand_back(&mut s, &mut net), After::UsbRelaunch);

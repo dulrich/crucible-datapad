@@ -79,10 +79,18 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
             reading_item(f, &item, pages - 1, P)
         }),
         row("reading-index", Os::Both, |o| {
-            reading_index(f, &idx_feed(12), None, 0, o, &IndexMarks::default())
+            reading_index(f, &idx_feed(12), None, 0, o, &IndexMarks::default(), 0)
         }),
         row("reading-index-missing", Os::Portrait, |_| {
-            reading_index(f, &Feed::Missing(None), None, 0, P, &IndexMarks::default())
+            reading_index(
+                f,
+                &Feed::Missing(None),
+                None,
+                0,
+                P,
+                &IndexMarks::default(),
+                0,
+            )
         }),
         row("dashboard-busy", Os::Both, |o| {
             dashboard(f, &busy_input(), o)
@@ -107,6 +115,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                     pending: Some("item-1".to_string()),
                     ..Default::default()
                 },
+                0,
             )
         }),
         row("reading-index-read-filtered", Os::Portrait, |_| {
@@ -120,6 +129,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                     read: ids(&["item-0", "item-2", "item-5"]),
                     ..Default::default()
                 },
+                0,
             )
         }),
         row("dashboard-tab-works", Os::Portrait, |_| {
@@ -215,6 +225,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 0,
                 o,
                 &IndexMarks::default(),
+                0,
             )
         }),
         row("reading-index-works", Os::Portrait, |_| {
@@ -225,13 +236,14 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 0,
                 P,
                 &IndexMarks::default(),
+                0,
             )
         }),
         row("bookshelf-index", Os::Both, |o| {
-            bookshelf_index(f, &bookshelf(), 0, o, None)
+            bookshelf_index(f, &bookshelf(), 0, o, None, 0)
         }),
         row("bookshelf-index-empty", Os::Portrait, |_| {
-            bookshelf_index(f, &[], 0, P, None)
+            bookshelf_index(f, &[], 0, P, None, 0)
         }),
         row("reading-item-italic", Os::Portrait, |_| {
             ItemLayout::from_blocks(f, "Italics", None, &book_blocks(), P, 1, &|_| None).page_frame(
@@ -267,7 +279,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
             note_page(f, &note(), 0, P, 1, &|_| None)
         }),
         row("bookshelf-index-converted", Os::Portrait, |_| {
-            bookshelf_index(f, &converted_shelf(), 0, P, None)
+            bookshelf_index(f, &converted_shelf(), 0, P, None, 0)
         }),
         row("reading-index-progress", Os::Portrait, |_| {
             reading_index(
@@ -280,6 +292,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                     progress: progress_map(),
                     ..Default::default()
                 },
+                0,
             )
         }),
         row("dashboard-bookshelf-converted", Os::Portrait, |_| {

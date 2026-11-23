@@ -60,6 +60,10 @@ pub struct Prefs {
     /// Token-burn style, an index into `ui::BurnStyle::ALL` (default 0, Arc).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burn_style: Option<u8>,
+    /// What a prev / next item or section tap does to the reader controls, an index into
+    /// `ui::AFTER_NAV` (default 0, stay shown). Stored and shown; the reader consults it from WP-3.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_nav: Option<u8>,
     /// Legacy page memory (0.7.x): where each recently left item stood, oldest leave first (see
     /// [`PageMemo`]). A pass-through: written back unchanged on every save until an item's first
     /// open takes its memo ([`State::take_page_memo`]); never written to by new leaves.
@@ -189,6 +193,8 @@ struct StateFile {
     usb_mode: serde_json::Value,
     #[serde(default)]
     burn_style: serde_json::Value,
+    #[serde(default)]
+    after_nav: serde_json::Value,
     // Raw: a malformed page map drops only the map, never the file.
     #[serde(default)]
     pages: serde_json::Value,
@@ -287,6 +293,7 @@ impl State {
             // An unknown name drops (the config value applies), like an unknown `away_mode`.
             usb_mode: f.usb_mode.as_str().and_then(UsbMode::parse),
             burn_style: small_index(&f.burn_style, ui::BurnStyle::ALL.len()),
+            after_nav: small_index(&f.after_nav, ui::AFTER_NAV.len()),
             pages,
             book_anchors: parse_keyed(&f.books, BOOK_ANCHORS_MAX, move |a: &BookAnchor| {
                 percent_ok(a.percent)
@@ -396,6 +403,11 @@ impl Prefs {
             .unwrap_or_default()
     }
 
+    /// The after-prev/next choice in force: an index into `ui::AFTER_NAV` (0 stay shown).
+    pub fn after_nav_preset(&self) -> u8 {
+        self.after_nav.unwrap_or(0)
+    }
+
     /// Dashboard density in force.
     pub fn density_preset(&self) -> u8 {
         self.density.unwrap_or(DENSITY_DEFAULT)
@@ -463,6 +475,7 @@ mod tests {
                 suspend: Some(false),
                 usb_mode: Some(UsbMode::Handback),
                 burn_style: Some(2),
+                after_nav: Some(1),
                 ..Prefs::default()
             },
             ..State::default()
@@ -618,10 +631,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!((old.prefs.burn_style, old.prefs.pages.len()), (None, 1));
+        // The after-prev/next choice: a valid index loads, an old file has none (stay shown),
+        // a wrong value drops only that field.
+        let n = State::parse(r#"{"orientation":"portrait","light":0,"after_nav":1,"density":0}"#)
+            .unwrap();
+        assert_eq!(
+            (n.prefs.after_nav, n.prefs.after_nav_preset()),
+            (Some(1), 1)
+        );
+        assert_eq!(
+            (old.prefs.after_nav, old.prefs.after_nav_preset()),
+            (None, 0)
+        );
+        for bad in ["2", "-1", "\"hide\"", "0.5", "null", "false"] {
+            let t =
+                format!(r#"{{"orientation":"portrait","light":0,"after_nav":{bad},"density":0}}"#);
+            let s = State::parse(&t).unwrap();
+            assert_eq!(
+                (s.prefs.after_nav, s.prefs.density),
+                (None, Some(0)),
+                "{bad}"
+            );
+            assert_eq!(s.prefs.after_nav_preset(), 0);
+        }
+        assert!(n.to_json().contains(r#""after_nav":1"#));
         // Unset overrides are not written.
         let j = State::default().to_json();
         assert!(
-            !j.contains("reader_size") && !j.contains("usb_mode") && !j.contains("burn_style"),
+            !j.contains("reader_size")
+                && !j.contains("usb_mode")
+                && !j.contains("burn_style")
+                && !j.contains("after_nav"),
             "{j}"
         );
     }
@@ -843,6 +883,7 @@ mod tests {
                 suspend: Some(false),
                 usb_mode: Some(UsbMode::Handback),
                 burn_style: Some(1),
+                after_nav: None,
                 pages: vec![
                     memo("p \"one\"", 3, Orientation::Portrait, 1),
                     memo("p2", 0, Orientation::Landscape, 2),

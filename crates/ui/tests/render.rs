@@ -19,7 +19,8 @@ fn goldens() {
         let (w, h) = fr.size();
         // Full-bleed gallery images legitimately ink the margins.
         let h = if n.starts_with("away-gallery") { 0 } else { h };
-        for y in 0..h {
+        // The top strip (96 px) sits 16 px from the edges, inside the margin band.
+        for y in 96.min(h)..h {
             for x in (0..32).chain(w - 32..w) {
                 assert_eq!(sf.pixel(x, y), Some(255), "{n}: ink in margin at ({x},{y})");
             }
@@ -81,11 +82,10 @@ fn dashboard_hit_testing() {
     let f = Fonts::embedded();
     let fr = dashboard(&f, &common::dashboard_input(Some(30)), P);
     assert_eq!((fr.surface.width(), fr.surface.height()), (WIDTH, HEIGHT));
-    // The exit corner wins even over the clock card it overlaps.
-    assert_eq!(hit_test(&fr, 1071, 0), Some(Target::Exit));
-    assert_eq!(hit_test(&fr, 912, 159), Some(Target::Exit));
-    assert_ne!(hit_test(&fr, 911, 159), Some(Target::Exit));
-    assert_ne!(hit_test(&fr, 912, 160), Some(Target::Exit));
+    // A tap in the top-left exit zone reaches the clock card; only the hold exits.
+    assert_eq!(hit_test(&fr, 0, 0), Some(Target::Card(CardId::Clock)));
+    assert_eq!(hit_test(&fr, 159, 90), Some(Target::Card(CardId::Clock)));
+    assert_eq!(hit_test(&fr, 1071, 0), None);
     for want in [CardId::Clock, CardId::Weather, CardId::TokenBurn] {
         let (r, _) = fr
             .targets
@@ -96,17 +96,17 @@ fn dashboard_hit_testing() {
         assert_eq!(hit_test(&fr, x, y), Some(Target::Card(want)));
     }
     assert_eq!(hit_test(&fr, 500, 1420), None);
-    // Dynamic rects stay out of the exit corner.
+    // The dynamic rects (clock and date line, status line) sit in the top strip, left of the cluster.
     assert!(!fr.dynamic.is_empty());
     for d in &fr.dynamic {
-        assert!(d.x + d.w as i32 <= 912 || d.y + d.h as i32 <= 0);
+        assert!(d.x + d.w as i32 <= 616 && d.y + d.h as i32 <= 96, "{d:?}");
     }
 }
 
 #[test]
 fn reading_index_hit_testing() {
     let f = Fonts::embedded();
-    let fr = reading_index(&f, &idx_feed(12), None, 0, P, &IndexMarks::default());
+    let fr = reading_index(&f, &idx_feed(12), None, 0, P, &IndexMarks::default(), 0);
     let pages = fr.pages;
     assert_eq!(pages, 2);
     let rows: Vec<_> = fr
@@ -122,10 +122,10 @@ fn reading_index_hit_testing() {
             Some(Target::ReadingRow(format!("item-{i}")))
         );
     }
-    assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
-    assert_eq!(hit_test(&fr, 1000, 80), Some(Target::Exit));
+    assert_eq!(hit_test(&fr, 50, 50), Some(Target::Home));
+    assert_eq!(hit_test(&fr, 1000, 50), Some(Target::Settings));
     // Page 2 lists the rest; out-of-range pages clamp.
-    let fr2 = reading_index(&f, &idx_feed(12), None, 99, P, &IndexMarks::default());
+    let fr2 = reading_index(&f, &idx_feed(12), None, 99, P, &IndexMarks::default(), 0);
     let ids: Vec<_> = fr2
         .targets
         .iter()
@@ -138,15 +138,23 @@ fn reading_index_hit_testing() {
         })
         .collect();
     assert_eq!(ids, ["item-7", "item-8", "item-9", "item-10", "item-11"]);
-    let empty_pages =
-        reading_index(&f, &Feed::Missing(None), None, 0, P, &IndexMarks::default()).pages;
+    let empty_pages = reading_index(
+        &f,
+        &Feed::Missing(None),
+        None,
+        0,
+        P,
+        &IndexMarks::default(),
+        0,
+    )
+    .pages;
     assert_eq!(empty_pages, 1);
 }
 
 #[test]
 fn reading_index_landscape_margins_turn_pages() {
     let f = Fonts::embedded();
-    let fr = reading_index(&f, &idx_feed(12), None, 0, L, &IndexMarks::default());
+    let fr = reading_index(&f, &idx_feed(12), None, 0, L, &IndexMarks::default(), 0);
     let row = fr
         .targets
         .iter()
@@ -170,7 +178,7 @@ fn item_page_zones() {
     assert_eq!(hit_test(&fr, 536, 700), None);
     assert_eq!(hit_test(&fr, 900, 700), Some(Target::NextPage));
     assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
-    assert_eq!(hit_test(&fr, 1000, 100), Some(Target::Exit));
+    assert_ne!(hit_test(&fr, 1000, 100), Some(Target::Exit));
     // Pages differ; out-of-range clamps to the last page.
     assert_ne!(hash(&reading_item(&f, &item, 0, P)), hash(&fr));
     assert_eq!(
@@ -252,14 +260,13 @@ fn control_strip_hit_testing_both_orientations() {
     for o in [P, L] {
         let fr = dashboard(&f, &common::dashboard_input(Some(30)), o);
         assert_eq!(fr.size(), ui::size(o));
-        let exit = Rect::new(fr.size().0 as i32 - 160, 0, 160, 160);
         let mut want: Vec<Target> = (0..=2).map(Target::Light).collect();
         want.push(Target::Refresh);
         want.push(Target::Rotate);
+        want.push(Target::Settings);
         for t in want {
             let (r, _) = fr.targets.iter().find(|(_, x)| *x == t).unwrap();
-            assert!(r.h >= 96, "{o:?} {t:?} too short");
-            assert!(!r.intersects(&exit), "{o:?} {t:?} in exit corner");
+            assert!(r.h >= 80 && r.w >= 80, "{o:?} {t:?} too small");
             for (cr, ct) in &fr.targets {
                 if matches!(ct, Target::Card(_)) {
                     assert!(!r.intersects(cr), "{o:?} {t:?} overlaps {ct:?}");
@@ -350,15 +357,14 @@ fn usb_control_only_changes_pixels_in_its_column() {
 }
 
 #[test]
-fn landscape_exit_is_logical_top_right() {
+fn landscape_exit_is_logical_top_left() {
     let f = Fonts::embedded();
     let fr = dashboard(&f, &common::dashboard_input(Some(30)), L);
-    assert_eq!(hit_test(&fr, 1447, 0), Some(Target::Exit));
-    assert_eq!(hit_test(&fr, 1288, 159), Some(Target::Exit));
-    assert_ne!(hit_test(&fr, 1287, 159), Some(Target::Exit));
-    assert_ne!(hit_test(&fr, 1071, 0), Some(Target::Exit));
+    assert_eq!(hit_test(&fr, 0, 0), Some(Target::Card(CardId::Clock)));
+    assert_eq!(hit_test(&fr, 159, 90), Some(Target::Card(CardId::Clock)));
+    assert_ne!(hit_test(&fr, 1447, 0), Some(Target::Exit));
     let it = reading_item(&f, &common::item("x", 20), 0, L);
-    assert_eq!(hit_test(&it, 1400, 100), Some(Target::Exit));
+    assert_eq!(hit_test(&it, 100, 80), Some(Target::Back));
 }
 
 #[test]
@@ -395,7 +401,7 @@ fn landscape_reader_paginates() {
     assert_eq!(fr.size(), (1448, 1072));
     assert_eq!(hit_test(&fr, 100, 600), Some(Target::PrevPage));
     assert_eq!(hit_test(&fr, 1300, 600), Some(Target::NextPage));
-    let ix = reading_index(&f, &idx_feed(12), None, 0, L, &IndexMarks::default());
+    let ix = reading_index(&f, &idx_feed(12), None, 0, L, &IndexMarks::default(), 0);
     let ipages = ix.pages;
     assert_eq!(ipages, 3);
     let rows = ix
@@ -504,7 +510,7 @@ fn mark_read_target_and_states() {
 fn read_set_filters_index_and_page_count() {
     let f = Fonts::embedded();
     // Portrait fits 7 rows per page: 8 items = 2 pages, minus one read = 1 page.
-    let full = reading_index(&f, &idx_feed(8), None, 0, P, &IndexMarks::default()).pages;
+    let full = reading_index(&f, &idx_feed(8), None, 0, P, &IndexMarks::default(), 0).pages;
     assert_eq!(full, 2);
     let fr = reading_index(
         &f,
@@ -516,6 +522,7 @@ fn read_set_filters_index_and_page_count() {
             read: ids(&["item-3"]),
             ..Default::default()
         },
+        0,
     );
     let filtered = fr.pages;
     assert_eq!(filtered, 1);
@@ -538,6 +545,7 @@ fn read_set_filters_index_and_page_count() {
             read: ids(&["nope"]),
             ..Default::default()
         },
+        0,
     )
     .pages;
     assert_eq!(same, 2);
@@ -546,7 +554,7 @@ fn read_set_filters_index_and_page_count() {
 #[test]
 fn pending_row_is_drawn_busy_only_for_that_row() {
     let f = Fonts::embedded();
-    let plain = reading_index(&f, &idx_feed(12), None, 0, P, &IndexMarks::default());
+    let plain = reading_index(&f, &idx_feed(12), None, 0, P, &IndexMarks::default(), 0);
     let pend = reading_index(
         &f,
         &idx_feed(12),
@@ -557,6 +565,7 @@ fn pending_row_is_drawn_busy_only_for_that_row() {
             pending: Some("item-1".to_string()),
             ..Default::default()
         },
+        0,
     );
     let unknown = reading_index(
         &f,
@@ -568,6 +577,7 @@ fn pending_row_is_drawn_busy_only_for_that_row() {
             pending: Some("nope".to_string()),
             ..Default::default()
         },
+        0,
     );
     assert_ne!(hash(&plain), hash(&pend));
     assert_eq!(hash(&plain), hash(&unknown));
@@ -599,7 +609,7 @@ fn index_short_titles_pack_tighter_rows() {
         fetched_at: 0,
         age_secs: 5,
     });
-    let fr = reading_index(&f, &feed, None, 0, P, &IndexMarks::default());
+    let fr = reading_index(&f, &feed, None, 0, P, &IndexMarks::default(), 0);
     let pages = fr.pages;
     let rows: Vec<_> = fr
         .targets
@@ -621,7 +631,7 @@ fn index_short_titles_pack_tighter_rows() {
         }
     }
     // Page 2 holds the remaining four.
-    let fr2 = reading_index(&f, &feed, None, 1, P, &IndexMarks::default());
+    let fr2 = reading_index(&f, &feed, None, 1, P, &IndexMarks::default(), 0);
     let n = fr2
         .targets
         .iter()
@@ -640,7 +650,7 @@ fn settings_button_hit_tests_in_both_orientations() {
             .iter()
             .find(|(_, t)| *t == Target::Settings)
             .expect("settings target");
-        assert!(r.h >= 96, "{o:?} settings too short");
+        assert!(r.h >= 80 && r.w >= 80, "{o:?} settings too small");
         let (x, y) = center(*r);
         assert_eq!(hit_test(&fr, x, y), Some(Target::Settings));
         for (br, bt) in &fr.targets {

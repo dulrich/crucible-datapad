@@ -102,11 +102,12 @@ pub fn invert_outline(s: &mut screen::Surface, r: Rect, border: u32) {
     }
 }
 
-/// The highlightable target rect under a logical touch-down. The exit corner and the page-turn
-/// zones are never highlighted (a page-turn zone is a whole side; the turn is its own feedback).
+/// The highlightable target rect under a logical touch-down. The page-turn zones are never
+/// highlighted (a page-turn zone is a whole side; the turn is its own feedback); a target in the
+/// top-left exit zone (the `home` icon) highlights like any other.
 pub fn target_rect(frame: &Frame, x: i32, y: i32) -> Option<Rect> {
     ui::hit(frame, x, y)
-        .filter(|(t, _)| !matches!(t, Target::Exit | Target::PrevPage | Target::NextPage))
+        .filter(|(t, _)| !matches!(t, Target::PrevPage | Target::NextPage))
         .map(|(_, r)| r)
 }
 
@@ -135,17 +136,18 @@ mod tests {
             targets: vec![
                 (r, Target::Back),
                 (Rect::new(0, 100, 50, 50), Target::PrevPage),
-                (ui::exit_rect(ui::WIDTH), Target::Rotate),
+                (ui::exit_rect(ui::WIDTH), Target::Home),
             ],
             pages: 1,
         };
         assert_eq!(target_rect(&f, 15, 15), Some(r));
         assert_eq!(target_rect(&f, 500, 500), None);
         assert_eq!(target_rect(&f, 20, 120), None, "page-turn zone");
+        assert_eq!(target_rect(&f, ui::WIDTH as i32 - 5, 5), None, "top right");
         assert_eq!(
-            target_rect(&f, ui::WIDTH as i32 - 5, 5),
-            None,
-            "exit corner"
+            target_rect(&f, 5, 5),
+            Some(ui::exit_rect(ui::WIDTH)),
+            "a target in the exit zone highlights"
         );
         let mut s = f.surface;
         invert_outline(&mut s, r, 4);

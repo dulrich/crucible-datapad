@@ -249,7 +249,7 @@ fn note_page_has_back_and_pages_when_long() {
 fn converted_books_open_in_the_reader_others_hand_off() {
     let f = Fonts::embedded();
     let shelf = converted_shelf();
-    let fr = bookshelf_index(&f, &shelf, 0, P, None);
+    let fr = bookshelf_index(&f, &shelf, 0, P, None, 0);
     let rows: Vec<&Target> = fr
         .targets
         .iter()
@@ -274,7 +274,7 @@ fn converted_books_open_in_the_reader_others_hand_off() {
 fn index_progress_only_when_mapped() {
     let f = Fonts::embedded();
     let feed = idx_feed(12);
-    let plain = reading_index(&f, &feed, None, 0, P, &IndexMarks::default());
+    let plain = reading_index(&f, &feed, None, 0, P, &IndexMarks::default(), 0);
     let with = reading_index(
         &f,
         &feed,
@@ -285,6 +285,7 @@ fn index_progress_only_when_mapped() {
             progress: common::progress_map(),
             ..Default::default()
         },
+        0,
     );
     assert_ne!(plain.surface.data(), with.surface.data());
     let unmatched: std::collections::HashMap<String, u8> =
@@ -299,6 +300,7 @@ fn index_progress_only_when_mapped() {
             progress: unmatched.clone(),
             ..Default::default()
         },
+        0,
     );
     assert_eq!(plain.surface.data(), same.surface.data());
 }

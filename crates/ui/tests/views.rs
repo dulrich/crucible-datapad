@@ -26,7 +26,7 @@ fn rows_of(fr: &Frame) -> Vec<String> {
 fn queue_index_lists_one_queue_with_a_counted_header() {
     let f = Fonts::embedded();
     let feed = idx_feed(40);
-    let all = reading_index(&f, &feed, None, 0, P, &IndexMarks::default());
+    let all = reading_index(&f, &feed, None, 0, P, &IndexMarks::default(), 0);
     // `None` is today's list: every entry, in index order.
     assert_eq!(rows_of(&all).first().map(String::as_str), Some("item-0"));
     let today = reading_index(
@@ -36,6 +36,7 @@ fn queue_index_lists_one_queue_with_a_counted_header() {
         0,
         P,
         &IndexMarks::default(),
+        0,
     );
     // i % 5 in {0, 1} are today's entries
     assert_eq!(&rows_of(&today)[..3], ["item-0", "item-1", "item-5"]);
@@ -46,6 +47,7 @@ fn queue_index_lists_one_queue_with_a_counted_header() {
         0,
         P,
         &IndexMarks::default(),
+        0,
     );
     assert_eq!(&rows_of(&works)[..2], ["item-2", "item-7"]);
     // read items drop out of the list
@@ -59,6 +61,7 @@ fn queue_index_lists_one_queue_with_a_counted_header() {
             read: ids(&["item-0"]),
             ..Default::default()
         },
+        0,
     );
     assert_eq!(rows_of(&read)[0], "item-1");
     // the Bookshelf has no index entries
@@ -69,6 +72,7 @@ fn queue_index_lists_one_queue_with_a_counted_header() {
         0,
         P,
         &IndexMarks::default(),
+        0,
     );
     assert!(rows_of(&shelf).is_empty());
     assert_ne!(hash(&today), hash(&works));
@@ -107,7 +111,7 @@ fn bookshelf_rows_open_their_paths() {
     let f = Fonts::embedded();
     let books = common::bookshelf();
     for o in [P, L] {
-        let fr = bookshelf_index(&f, &books, 0, o, None);
+        let fr = bookshelf_index(&f, &books, 0, o, None, 0);
         let opened: Vec<_> = fr
             .targets
             .iter()
@@ -122,17 +126,17 @@ fn bookshelf_rows_open_their_paths() {
             let (x, y) = center(*r);
             assert_eq!(hit_test(&fr, x, y), Some(Target::Book(b.path.clone())));
         }
-        assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
+        assert_eq!(hit_test(&fr, 50, 50), Some(Target::Home));
     }
     // empty: no row targets, and the note is drawn
-    let empty = bookshelf_index(&f, &[], 0, P, None);
+    let empty = bookshelf_index(&f, &[], 0, P, None, 0);
     assert!(!empty
         .targets
         .iter()
         .any(|(_, t)| matches!(t, Target::Book(_))));
     assert_ne!(
         hash(&empty),
-        hash(&bookshelf_index(&f, &[], 0, P, Some("sqlite3 failed")))
+        hash(&bookshelf_index(&f, &[], 0, P, Some("sqlite3 failed"), 0))
     );
 }
 
@@ -240,6 +244,7 @@ fn settings_segments_emit_their_indices_in_both_orientations() {
             Target::Set(Setting::Suspend(true)),
         ])
         .chain((0..2).map(|i| Target::Set(Setting::UsbMode(i))))
+        .chain((0..2).map(|i| Target::Set(Setting::AfterNav(i))))
         .collect();
     for o in [P, L] {
         let fr = ui::settings(&f, &common::settings_input(), o);
@@ -257,8 +262,9 @@ fn settings_segments_emit_their_indices_in_both_orientations() {
             assert!(r.x + r.w as i32 <= w as i32 && r.y + r.h as i32 <= h as i32);
         }
         assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
-        // one target per segment plus Back, and no two overlap
-        assert_eq!(fr.targets.len(), expect.len() + 1);
+        // one target per segment plus Back and Exit, and no two overlap
+        assert_eq!(fr.targets.len(), expect.len() + 2);
+        assert!(fr.targets.iter().any(|(_, t)| *t == Target::Exit));
         for (i, (a, _)) in fr.targets.iter().enumerate() {
             for (b, _) in &fr.targets[i + 1..] {
                 let apart = a.x + a.w as i32 <= b.x
@@ -334,10 +340,10 @@ fn index_page_of_matches_the_rendered_paging_without_drawing() {
     };
     for o in [P, L] {
         for q in [None, Some(QueueId::Today), Some(QueueId::Backlog)] {
-            let pages = reading_index(&f, &feed, q, 0, o, &marks).pages;
+            let pages = reading_index(&f, &feed, q, 0, o, &marks, 0).pages;
             assert!(pages > 1, "{q:?} {o:?} spans pages");
             for p in 0..pages {
-                for id in rows_of(&reading_index(&f, &feed, q, p, o, &marks)) {
+                for id in rows_of(&reading_index(&f, &feed, q, p, o, &marks, 0)) {
                     assert_eq!(
                         reading_index_page_of(&f, &feed, q, o, &read, &id),
                         Some(p),

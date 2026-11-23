@@ -28,8 +28,9 @@ pub use feeds::models::{
 };
 pub use gauge::BurnStyle;
 pub use reader::{
-    bookshelf_index, note_page, parse_pgm, reading_index, reading_index_clamp_page,
-    reading_index_page_of, toc_index, BarNav, Gray, IndexMarks, ItemLayout,
+    bookshelf_index, bookshelf_index_page_of, note_page, parse_pgm, reading_index,
+    reading_index_clamp_page, reading_index_page_of, toc_index, BarNav, Gray, IndexMarks,
+    ItemLayout,
 };
 pub use settings::{settings, SettingsInput};
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
@@ -38,12 +39,14 @@ pub use text::{Fonts, UnsupportedGlyphs, Weight};
 pub const READER_SIZES: [&str; 3] = ["Small", "Medium", "Large"];
 /// Dashboard list density presets, in `Setting::Density` order (default `1`, Comfortable).
 pub const DENSITIES: [&str; 2] = ["Compact", "Comfortable"];
+/// "After prev / next" choices, in `Setting::AfterNav` order (default `0`, stay shown).
+pub const AFTER_NAV: [&str; 2] = ["Stay shown", "Hide"];
 /// Refresh interval choices in minutes, in `Setting::Refresh` order.
 pub const REFRESH_CHOICES_MIN: [u32; 3] = [15, 30, 60];
 
 pub const WIDTH: u32 = 1072;
 pub const HEIGHT: u32 = 1448;
-/// Side of the fixed top-right exit corner (WP-3 owns the long-press timing).
+/// Side of the fixed top-left exit zone (the recogniser in the device crate owns the long-press timing).
 pub const EXIT_SIZE: u32 = 160;
 
 /// Logical (width, height) for an orientation: portrait 1072x1448, landscape 1448x1072.
@@ -129,13 +132,19 @@ pub enum Target {
     Card(CardId),
     /// A dashboard queue tab or its "open list" affordance.
     Queue(QueueId),
-    /// The dashboard's Settings button.
+    /// The top strip's gear: open Settings.
     Settings,
+    /// The top strip's `home` icon: back to the dashboard (from a list), or home from a reader page.
+    Home,
+    /// The top strip's `list` icon on a reader page: open the item's list.
+    List,
     /// Reading item id.
     ReadingRow(String),
     PrevPage,
     NextPage,
     Back,
+    /// Settings' `Exit Datapad` button: end the session like the exit hold. (A tap anywhere else,
+    /// the exit zone included, never exits; [`hit`] never returns it for a point on its own.)
     Exit,
     /// Light segment 0..=2 (Moon, Contrast, Sun).
     Light(u8),
@@ -185,6 +194,9 @@ pub enum Setting {
     UsbMode(u8),
     /// Token-burn style, an index into [`BurnStyle::ALL`].
     BurnStyle(u8),
+    /// What a prev / next item or section tap does to the reader controls: 0 stay shown, 1 hide
+    /// (an index into [`AFTER_NAV`]).
+    AfterNav(u8),
 }
 
 pub struct Frame {
@@ -250,18 +262,16 @@ impl Frame {
     }
 }
 
-/// The exit corner at the logical top-right of a `width`-wide frame.
-pub fn exit_rect(width: u32) -> Rect {
-    Rect::new(width as i32 - EXIT_SIZE as i32, 0, EXIT_SIZE, EXIT_SIZE)
+/// The exit hold zone: the logical top-left `EXIT_SIZE` square of any frame (`width` is unused:
+/// the zone does not move with the orientation).
+pub fn exit_rect(_width: u32) -> Rect {
+    Rect::new(0, 0, EXIT_SIZE, EXIT_SIZE)
 }
 
-/// The one hit lookup: the target and rect under a logical point. `Exit` (the fixed top-right
-/// corner) is checked before the frame's own targets; the first matching target wins.
+/// The one hit lookup: the target and rect under a logical point; the first matching target wins.
+/// The exit zone is not special here: a tap in it resolves to whatever the frame drew there (only
+/// the recogniser's hold exits).
 pub fn hit(frame: &Frame, x: i32, y: i32) -> Option<(Target, Rect)> {
-    let exit = exit_rect(frame.surface.width());
-    if exit.contains(x, y) {
-        return Some((Target::Exit, exit));
-    }
     frame
         .targets
         .iter()
