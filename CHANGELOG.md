@@ -4,6 +4,18 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.10.1 — 2026-11-22
+
+Fixes from the first device check of 0.10.0.
+
+- datapad: the rotate button has its own icon (a device with a turn arrow), so it no longer looks like Refresh.
+- datapad: Refresh moved from its own row at the bottom of the dashboard into the top strip, left of the light buttons; the USB button, when shown, sits beside it. The queue list uses the freed space. To make room in portrait, the date is shortened (`Sun 22 Nov`) and the status line reads like `87% · Wi-Fi off · 14:02`.
+- datapad: the weather credit line sits in the weather block.
+- datapad: the dashboard date keeps its clean rendering. Since 0.10.0 it was redrawn every minute with the fast clock update, which left it with heavy horizontal and faint vertical strokes; only the clock digits are redrawn that way now.
+- datapad: the home and list buttons on a reading page share one border line instead of a doubled one.
+- datapad: the Bookshelf list opened from the dashboard returns to the page number it was last on, until datapad is restarted.
+- datapad: dictionaries are recognised by the Kindle library's own type marker instead of by file name, so a book with "dictionary" in its file name is listed.
+
 ## 0.10.0 — 2026-11-22
 
 - datapad: reading is full-page. A note or a book opens with no header and no bottom bar, only the text and a slim line at the bottom (title, page n / N, percent read). Tap the top margin or that bottom line to show the controls; tap the text or swipe to hide them again. While the controls are shown, a tap or swipe only hides them and never turns the page. While they are hidden, the left and right thirds of the page and swipes turn pages as before.
