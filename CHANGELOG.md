@@ -4,6 +4,14 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.11.0 — 2026-11-23
+
+Power-aware session.
+
+- datapad: on battery, the away screen comes on by itself after 10 minutes with no touch and no power press, just as a power press would (suspend then follows the usual rules). Settings has a new "Auto away (on battery)" row: Off, 5, 10 or 15 min; `config.json` `away.auto_minutes` sets the default (`0` = off). It only runs when the power key can be read, so the way back always works.
+- datapad: on USB power (any cable with power: PC or wall charger) the dashboard refreshes every 5 minutes, once when the cable goes in, and on Home when the last refresh is more than 2 minutes old. A plug while away waits until you wake the device. On battery the Settings refresh interval applies as before.
+- datapad: charger plugs and unplugs and USB link changes are written to `datapad.log` (`power: charger present|absent`, `usb: udc online|offline`).
+
 ## 0.10.3 — 2026-11-22
 
 - datapad: the gap between the top strip's buttons and the line under them is 12 px instead of 16, so it matches how the other gaps look on the device. The strip is 4 px shorter.
