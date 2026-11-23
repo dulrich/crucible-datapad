@@ -173,6 +173,9 @@ pub struct Session {
     pub state_path: PathBuf,
     /// The dashboard's selected queue tab (not persisted).
     pub queue_tab: QueueId,
+    /// Per reading queue (Today, Works, Backlog), the id of the top row of
+    /// the last list page shown; the dashboard reopens that list on its page. In memory only.
+    pub list_top: Vec<(QueueId, String)>,
     /// The Settings overrides and reading positions as loaded and changed (orientation, light
     /// and the away fields are the session's own fields above; `persist` joins the two).
     pub prefs: Prefs,
@@ -230,6 +233,7 @@ impl Session {
             away_mode: state.away_mode,
             state_path,
             queue_tab: QueueId::Today,
+            list_top: Vec::new(),
             prefs: state.prefs.clone(),
         };
         s.load_books();
@@ -365,6 +369,18 @@ impl Session {
         // The page is clamped here, where the page count is known: a remembered page opens
         // unclamped (`open_item`) and lands on the last page when the item got shorter.
         self.view.clamp_page(frame.pages);
+        if let View::Index { queue, .. } = &self.view {
+            if *queue != QueueId::Bookshelf {
+                let top = frame.targets.iter().find_map(|(_, t)| match t {
+                    ui::Target::ReadingRow(id) => Some(id.clone()),
+                    _ => None,
+                });
+                self.list_top.retain(|(q, _)| q != queue);
+                if let Some(id) = top {
+                    self.list_top.push((*queue, id));
+                }
+            }
+        }
         self.frame = Some(frame);
     }
 

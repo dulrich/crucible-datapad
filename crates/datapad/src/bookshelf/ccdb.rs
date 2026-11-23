@@ -86,6 +86,19 @@ pub fn first_author(credits: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
+/// Whether a row is a dictionary: under `/mnt/us/documents/dictionaries/`, or a file name
+/// containing `dictionary`, `dicionário` or `diccionario` (Unicode-aware, case-insensitive).
+/// Done here, not in SQL: SQLite `LIKE` folds ASCII case only.
+pub fn is_dictionary(path: &str) -> bool {
+    if path.starts_with("/mnt/us/documents/dictionaries/") {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    ["dictionary", "dicionário", "diccionario"]
+        .iter()
+        .any(|w| name.contains(w))
+}
+
 /// Parse the query output; malformed rows and unhandled mimes are dropped.
 pub fn parse(out: &str) -> Vec<BookEntry> {
     out.lines()
@@ -95,7 +108,7 @@ pub fn parse(out: &str) -> Vec<BookEntry> {
                 return None;
             }
             let path = unhex(f[0])?;
-            if !path.starts_with("/mnt/us/documents/") {
+            if !path.starts_with("/mnt/us/documents/") || is_dictionary(&path) {
                 return None;
             }
             let title = unhex(f[1])
@@ -234,6 +247,32 @@ mod tests {
         assert_eq!(
             b[3].title, "d.pdf",
             "empty title falls back to the file name"
+        );
+    }
+
+    #[test]
+    fn dictionaries_are_dropped() {
+        let k = "application/x-mobipocket-ebook";
+        let out: String = [
+            "/mnt/us/documents/dictionaries/Oxford_Dictionary_of_English.azw",
+            "/mnt/us/documents/Oxford English - Spanish Dictionary_B00NM4BJ92.azw",
+            "/mnt/us/documents/Dicionário Priberam da Língua Portuguesa_B0050BXW8Q.azw",
+            "/mnt/us/documents/el Diccionario de la lengua española_B005064LTK.azw",
+            "/mnt/us/documents/Ordinary Book_B000000000.azw",
+            "/mnt/us/documents/The Dictator's Handbook_ Why Bad Behavior_B005GPSLHI.kfx",
+            "/mnt/us/documents/Dictionary Of Things/Plain Novel.azw",
+        ]
+        .iter()
+        .map(|p| row(p, "T", "", "1", "", k))
+        .collect();
+        let paths: Vec<_> = parse(&out).into_iter().map(|b| b.path).collect();
+        assert_eq!(
+            paths,
+            [
+                "/mnt/us/documents/Ordinary Book_B000000000.azw",
+                "/mnt/us/documents/The Dictator's Handbook_ Why Bad Behavior_B005GPSLHI.kfx",
+                "/mnt/us/documents/Dictionary Of Things/Plain Novel.azw",
+            ]
         );
     }
 

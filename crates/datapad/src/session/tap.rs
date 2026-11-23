@@ -172,7 +172,18 @@ impl Session {
             if *q == QueueId::Bookshelf {
                 self.load_books();
             }
-            self.view = View::Index { queue: *q, page: 0 };
+            // A reading queue reopens on the page of its last-viewed top row (layout only);
+            // an unlisted or absent memo lands on page 1.
+            let memo = self
+                .list_top
+                .iter()
+                .find(|(m, _)| m == q)
+                .map(|(_, id)| id.clone());
+            let page = match memo {
+                Some(id) if *q != QueueId::Bookshelf => self.index_page_of(*q, &id, 0, now),
+                _ => 0,
+            };
+            self.view = View::Index { queue: *q, page };
             self.policy.view_changed();
         } else {
             self.queue_tab = *q;

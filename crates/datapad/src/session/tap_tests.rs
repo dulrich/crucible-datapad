@@ -681,3 +681,103 @@ fn back_after_mark_read_returns_to_the_opening_index_page() {
     s.render(wall);
     assert!(!s.visible_rows().contains(&id), "read item hidden");
 }
+
+/// Page `n` forward from page 0 of `queue` (via the dashboard), rendering each shown page.
+fn list_forward(s: &mut Session, queue: QueueId, n: usize, now: Instant, wall: u64) {
+    s.queue_tab = queue;
+    s.view = View::Dashboard;
+    s.on_tap(Some(&Target::Queue(queue)), now, wall, no_drain);
+    s.render(wall);
+    for _ in 0..n {
+        s.on_tap(Some(&Target::NextPage), now, wall, no_drain);
+        s.render(wall);
+    }
+}
+
+#[test]
+fn list_reopens_at_last_page_and_each_queue_keeps_its_own() {
+    let mut t = session("listmemo");
+    let s = &mut t.s;
+    let (now, wall) = (Instant::now(), now_secs());
+    // 60 entries: e00..e29 in today, e30..e59 in works.
+    cache_index(s, 60, |i| Some(if i < 30 { "today" } else { "works" }));
+    s.render(wall);
+    list_forward(s, QueueId::Today, 1, now, wall);
+    let View::Index {
+        page: today_page, ..
+    } = s.view
+    else {
+        panic!("not an index")
+    };
+    assert_eq!(today_page, 1, "paged forward");
+    list_forward(s, QueueId::Works, 2, now, wall);
+    let View::Index {
+        page: works_page, ..
+    } = s.view
+    else {
+        panic!("not an index")
+    };
+    assert_eq!(works_page, 2);
+    for (q, want) in [(QueueId::Today, today_page), (QueueId::Works, works_page)] {
+        s.view = View::Dashboard;
+        s.queue_tab = q;
+        s.on_tap(Some(&Target::Queue(q)), now, wall, no_drain);
+        assert_eq!(
+            s.view,
+            View::Index {
+                queue: q,
+                page: want
+            },
+            "{q:?}"
+        );
+    }
+    // Backlog was never viewed: page 1.
+    s.view = View::Dashboard;
+    s.queue_tab = QueueId::Backlog;
+    s.on_tap(Some(&Target::Queue(QueueId::Backlog)), now, wall, no_drain);
+    assert_eq!(
+        s.view,
+        View::Index {
+            queue: QueueId::Backlog,
+            page: 0
+        }
+    );
+}
+
+#[test]
+fn list_memo_of_an_unlisted_item_opens_page_one_and_bookshelf_always_does() {
+    let mut t = session("listgone");
+    let s = &mut t.s;
+    let (now, wall) = (Instant::now(), now_secs());
+    cache_index(s, 40, |_| Some("today"));
+    s.render(wall);
+    list_forward(s, QueueId::Today, 1, now, wall);
+    s.list_top.retain(|(q, _)| *q != QueueId::Today);
+    s.list_top.push((QueueId::Today, "gone-id".into()));
+    s.view = View::Dashboard;
+    s.queue_tab = QueueId::Today;
+    s.on_tap(Some(&Target::Queue(QueueId::Today)), now, wall, no_drain);
+    assert_eq!(
+        s.view,
+        View::Index {
+            queue: QueueId::Today,
+            page: 0
+        }
+    );
+    s.list_top.push((QueueId::Bookshelf, "x".into()));
+    s.view = View::Dashboard;
+    s.queue_tab = QueueId::Bookshelf;
+    s.on_tap(
+        Some(&Target::Queue(QueueId::Bookshelf)),
+        now,
+        wall,
+        no_drain,
+    );
+    assert_eq!(
+        s.view,
+        View::Index {
+            queue: QueueId::Bookshelf,
+            page: 0
+        }
+    );
+}
