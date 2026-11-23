@@ -359,3 +359,27 @@ fn index_page_of_matches_the_rendered_paging_without_drawing() {
         }
     }
 }
+
+#[test]
+fn dashboard_queue_rows_and_tab_counts_hide_locally_read_items() {
+    let f = Fonts::embedded();
+    let base = tab_input(QueueId::Today);
+    let before = dashboard(&f, &base, P);
+    let today: Vec<String> = rows_of(&before);
+    assert!(today.len() >= 2);
+    let mut marked = tab_input(QueueId::Today);
+    marked.read = ids(&[today[0].as_str()]);
+    let after = dashboard(&f, &marked, P);
+    let rows = rows_of(&after);
+    assert!(!rows.contains(&today[0]), "read row hidden");
+    assert_eq!(rows.first(), today.get(1), "the next row moves up");
+    assert_ne!(hash(&before), hash(&after));
+    // Marked read draws exactly as if the index no longer listed it: rows and tab counts agree.
+    let mut dropped = tab_input(QueueId::Today);
+    if let Feed::Fresh(c) = &mut dropped.reading {
+        c.value.items.retain(|e| e.id != today[0]);
+    } else {
+        panic!("fixture feed is fresh");
+    }
+    assert_eq!(hash(&after), hash(&dashboard(&f, &dropped, P)));
+}

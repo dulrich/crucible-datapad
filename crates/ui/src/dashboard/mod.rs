@@ -17,7 +17,7 @@ use feeds::models::{
 };
 use feeds::time::{days_from_civil, weekday as weekday_of};
 use screen::Rect;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
 const M: i32 = 40;
@@ -75,6 +75,9 @@ pub struct DashboardInput {
     /// Reading progress by item id, percent; a queue row with an entry ends its right-hand value
     /// with `NN%`. Empty draws nothing extra.
     pub progress: HashMap<String, u8>,
+    /// Item ids marked read locally: omitted from the queue rows and the tab counts, as in the
+    /// queue index ([`crate::IndexMarks::read`]), until the exporter's index drops them.
+    pub read: HashSet<String>,
     /// The selected queue tab.
     pub queue_tab: QueueId,
     /// List density: 1 Comfortable (title, sub line), 0 Compact (one title line, more rows);

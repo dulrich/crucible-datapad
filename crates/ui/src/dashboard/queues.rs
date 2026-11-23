@@ -46,6 +46,7 @@ pub(super) fn queue_rows(input: &DashboardInput, q: QueueId) -> Option<Vec<QRow>
     Some(
         queue_entries(idx, q)
             .into_iter()
+            .filter(|e| !input.read.contains(&e.id))
             .map(|e| QRow {
                 title: e.title.clone(),
                 sub: e.publication.clone(),
@@ -69,7 +70,12 @@ pub(super) fn queue_rows(input: &DashboardInput, q: QueueId) -> Option<Vec<QRow>
 pub(super) fn tab_counts(input: &DashboardInput) -> [Option<usize>; 4] {
     QueueId::ALL.map(|q| match q {
         QueueId::Bookshelf => Some(input.bookshelf.len()),
-        q => input.reading.value().map(|i| queue_count(i, q)),
+        q => input.reading.value().map(|i| {
+            queue_entries(i, q)
+                .iter()
+                .filter(|e| !input.read.contains(&e.id))
+                .count()
+        }),
     })
 }
 

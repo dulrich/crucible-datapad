@@ -326,6 +326,7 @@ pub fn dashboard_input(age: Option<u64>) -> DashboardInput {
         reading: feed(entries(40), age),
         bookshelf: bookshelf(),
         progress: Default::default(),
+        read: Default::default(),
         queue_tab: QueueId::Today,
         density: 1,
         light: 0,

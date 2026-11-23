@@ -198,6 +198,7 @@ impl Session {
             reading: self.reading_feed(now),
             bookshelf: self.books.clone(),
             progress: self.note_progress(),
+            read: self.read_set(),
             queue_tab: self.queue_tab,
             density: self.prefs.density_preset(),
             light: self.light.selected(),
