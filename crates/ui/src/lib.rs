@@ -44,6 +44,9 @@ pub const AFTER_NAV: [&str; 2] = ["Stay shown", "Hide"];
 /// Refresh interval choices in minutes, in `Setting::Refresh` order.
 pub const REFRESH_CHOICES_MIN: [u32; 3] = [15, 30, 60];
 
+/// Auto-away timeout choices in minutes (`0` = off), in `Setting::AutoAway` order.
+pub const AUTO_AWAY_CHOICES_MIN: [u8; 4] = [0, 5, 10, 15];
+
 pub const WIDTH: u32 = 1072;
 pub const HEIGHT: u32 = 1448;
 /// Side of the fixed top-left exit zone (the recogniser in the device crate owns the long-press timing).
@@ -192,6 +195,8 @@ pub enum Setting {
     Density(u8),
     /// Refresh interval, an index into [`REFRESH_CHOICES_MIN`].
     Refresh(u8),
+    /// Auto-away timeout, an index into [`AUTO_AWAY_CHOICES_MIN`].
+    AutoAway(u8),
     /// Suspend while away.
     Suspend(bool),
     /// USB mode, 0 button / 1 handback.

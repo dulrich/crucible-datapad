@@ -10,7 +10,8 @@ use screen::Orientation;
 use std::collections::HashSet;
 use ui::{
     Astro, BarNav, CardId, Daily, DashboardInput, DeviceStatus, Feed, Forecast, Frame, IndexMarks,
-    QueueId, RateLimits, ReadingIndex, SettingsInput, Target, REFRESH_CHOICES_MIN,
+    QueueId, RateLimits, ReadingIndex, SettingsInput, Target, AUTO_AWAY_CHOICES_MIN,
+    REFRESH_CHOICES_MIN,
 };
 
 impl Session {
@@ -205,6 +206,11 @@ impl Session {
         let refresh = (0..REFRESH_CHOICES_MIN.len())
             .min_by_key(|&i| u64::from(REFRESH_CHOICES_MIN[i]).abs_diff(mins))
             .unwrap_or(0);
+        // A custom config value (not a choice) selects no segment: len is past the end.
+        let auto_away = AUTO_AWAY_CHOICES_MIN
+            .iter()
+            .position(|&m| m == self.auto_away_min())
+            .unwrap_or(AUTO_AWAY_CHOICES_MIN.len()) as u8;
         // The USB mode shown is the one for the next launch (override, else the launch value).
         let usb = self.prefs.usb_mode(&self.cfg);
         SettingsInput {
@@ -214,6 +220,7 @@ impl Session {
             reader_size: self.prefs.reader_preset(),
             density: self.prefs.density_preset(),
             refresh: refresh as u8,
+            auto_away,
             suspend: self.suspend_enabled(),
             usb_mode: u8::from(usb == UsbMode::Handback),
             burn_style: self.prefs.burn_style().index(),

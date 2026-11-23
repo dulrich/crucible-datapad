@@ -90,8 +90,8 @@ reading-item-shown-short-title e2484d7c979ea883
 reading-item-shown-short-title-landscape 0ae3bcda62826310
 reading-item-small 447d15965e3dcdc8
 reading-item-small-landscape ffa4ed36d81e9174
-settings a3c3eb95795f893d
-settings-landscape f71362c3c3860e77
+settings f3d9ee46fbbfe9bb
+settings-landscape 05e9214c7d186cd7
 toc-index 7b933e076747bd7d
 toc-index-empty 0f75e30c4f9e0a7a
 toc-index-page2 d00498542a17c14a

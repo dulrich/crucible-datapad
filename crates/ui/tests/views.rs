@@ -202,6 +202,7 @@ fn settings_segments_emit_their_indices_in_both_orientations() {
         .chain((0..2).map(|i| Target::Set(Setting::Density(i))))
         .chain((0..3).map(|i| Target::Set(Setting::BurnStyle(i))))
         .chain((0..3).map(|i| Target::Set(Setting::Refresh(i))))
+        .chain((0..4).map(|i| Target::Set(Setting::AutoAway(i))))
         .chain([
             Target::Set(Setting::Suspend(false)),
             Target::Set(Setting::Suspend(true)),

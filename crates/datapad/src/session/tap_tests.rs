@@ -411,6 +411,60 @@ fn back_from_item_after_next_crosses_index_pages() {
 }
 
 #[test]
+fn auto_away_tap_sets_and_persists_the_pref() {
+    let mut t = session("autoaway");
+    let s = &mut t.s;
+    let now = Instant::now();
+    s.view = View::Settings {
+        from: Box::new(View::Dashboard),
+    };
+    for (i, m) in ui::AUTO_AWAY_CHOICES_MIN.iter().enumerate() {
+        let r = s.on_tap(
+            Some(&Target::Set(Setting::AutoAway(i as u8))),
+            now,
+            0,
+            no_drain,
+        );
+        assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+        assert_eq!(s.prefs.auto_away_min, Some(*m));
+        assert_eq!(s.auto_away_min(), *m, "in force at once");
+        let (st, err) = State::load(&s.state_path);
+        assert_eq!(err, None);
+        assert_eq!(st.prefs.auto_away_min, Some(*m), "persisted");
+    }
+}
+
+#[test]
+fn auto_away_out_of_range_changes_nothing_and_draws_nothing() {
+    let mut t = session("autoaway-oor");
+    let s = &mut t.s;
+    let now = Instant::now();
+    s.view = View::Settings {
+        from: Box::new(View::Dashboard),
+    };
+    s.on_tap(Some(&Target::Set(Setting::AutoAway(1))), now, 0, no_drain);
+    let r = s.on_tap(Some(&Target::Set(Setting::AutoAway(4))), now, 0, no_drain);
+    assert!(r.draws.is_empty());
+    assert_eq!(s.prefs.auto_away_min, Some(5));
+}
+
+#[test]
+fn settings_input_maps_auto_away_to_its_index_and_a_custom_value_to_none() {
+    let mut t = session("autoaway-input");
+    let s = &mut t.s;
+    for (i, m) in ui::AUTO_AWAY_CHOICES_MIN.iter().enumerate() {
+        s.prefs.auto_away_min = Some(*m);
+        assert_eq!(s.settings_input().auto_away, i as u8, "{m} min");
+    }
+    s.prefs.auto_away_min = Some(7);
+    assert_eq!(
+        usize::from(s.settings_input().auto_away),
+        ui::AUTO_AWAY_CHOICES_MIN.len(),
+        "a custom 7 selects no segment"
+    );
+}
+
+#[test]
 fn settings_taps_persist_overrides_and_apply() {
     let mut t = session("setovr");
     let s = &mut t.s;

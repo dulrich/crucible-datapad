@@ -10,7 +10,7 @@ use crate::session::{Draw, NetCmd, Req, Resume, Session};
 use crate::view::{is_stale, Origin, View};
 use screen::Orientation;
 use std::time::Instant;
-use ui::{QueueId, Setting, Target, REFRESH_CHOICES_MIN};
+use ui::{QueueId, Setting, Target, AUTO_AWAY_CHOICES_MIN, REFRESH_CHOICES_MIN};
 
 /// What a tap redraws: the wave, and whether it turned a page (`None` = no redraw).
 type Redraw = Option<(Wave, bool)>;
@@ -168,6 +168,10 @@ impl Session {
             Setting::Refresh(i) if usize::from(i) < REFRESH_CHOICES_MIN.len() => {
                 self.prefs.refresh_min = Some(REFRESH_CHOICES_MIN[usize::from(i)]);
                 self.sched.set_refresh_secs(self.sched_refresh_secs());
+            }
+            // In force at once: the tick reads the pref.
+            Setting::AutoAway(i) if usize::from(i) < AUTO_AWAY_CHOICES_MIN.len() => {
+                self.prefs.auto_away_min = Some(AUTO_AWAY_CHOICES_MIN[usize::from(i)]);
             }
             Setting::Suspend(on) => self.prefs.suspend = Some(on),
             Setting::BurnStyle(i) if ui::BurnStyle::from_index(i).is_some() => {

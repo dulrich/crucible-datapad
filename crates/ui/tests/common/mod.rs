@@ -504,6 +504,7 @@ pub fn settings_input() -> SettingsInput {
         reader_size: 1,
         density: 1,
         refresh: 1,
+        auto_away: 2,
         suspend: true,
         usb_mode: 0,
         burn_style: 1,

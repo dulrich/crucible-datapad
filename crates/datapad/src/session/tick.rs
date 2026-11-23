@@ -102,13 +102,6 @@ impl Session {
         self.prefs.auto_away_min(&self.cfg)
     }
 
-    /// Set and persist the auto-away override (`0` = off); in force at once (the next tick reads it).
-    #[allow(dead_code)] // WP-2 wires the Settings row to it
-    pub fn set_auto_away_min(&mut self, minutes: u8) {
-        self.prefs.auto_away_min = Some(minutes);
-        self.persist();
-    }
-
     /// A touch or power press at monotonic `mono` seconds: the idle clock restarts.
     pub fn note_input(&mut self, mono: f64) {
         self.last_input = self.last_input.max(mono);
@@ -413,7 +406,7 @@ mod tests {
     fn powered_cadence_switches_both_ways_and_refresh_secs_is_unchanged() {
         let mut t = started("cadence");
         let s = &mut t.s;
-        s.set_auto_away_min(0); // the long battery wait below must not idle into away
+        s.prefs.auto_away_min = Some(0); // the long battery wait below must not idle into away
         let base = s.refresh_secs();
         assert_eq!(
             s.sched_refresh_secs(),
@@ -685,10 +678,10 @@ mod tests {
         s.on_tick(5000, 4000.0);
         assert!(!s.light.away(), "no reader: no way back from away");
         s.power_key_live = true;
-        s.set_auto_away_min(0);
+        s.prefs.auto_away_min = Some(0);
         s.on_tick(5001, 4001.0);
         assert!(!s.light.away(), "timer off");
-        s.set_auto_away_min(5);
+        s.prefs.auto_away_min = Some(5);
         assert_eq!(s.prefs.auto_away_min, Some(5));
         s.on_tick(5002, 4002.0);
         assert!(s.light.away(), "the override beats the config default");
