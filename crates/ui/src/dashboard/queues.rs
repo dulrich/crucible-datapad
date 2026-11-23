@@ -199,7 +199,8 @@ pub(super) fn queues(c: &mut Canvas, input: &DashboardInput, r: Rect) {
         for row in rows {
             let lay = queue_row_layout(c.f, row, w - 8, compact);
             let used = lay.height;
-            if yy + used > bottom {
+            // The separator ends 5 px below the row; it must end above the footer's gap.
+            if yy + used + 5 > bottom {
                 break;
             }
             draw_queue_row(c, &lay, x + 4, yy, w - 8);
@@ -224,7 +225,7 @@ pub(super) fn queues(c: &mut Canvas, input: &DashboardInput, r: Rect) {
         _ => {}
     }
     // Footer: range, feed note, and the single "open list" affordance.
-    let fy = y + h - 20;
+    let fy = y + h - 5;
     let btn_w = 210;
     let range = if shown == 0 {
         format!("0 of {total}")

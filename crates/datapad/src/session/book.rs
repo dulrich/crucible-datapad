@@ -581,4 +581,52 @@ mod tests {
         tap(s, Target::Back);
         assert_eq!(s.note_progress().get("long"), Some(&expect));
     }
+
+    #[test]
+    fn last_page_reads_100_percent() {
+        let (mut t, root) = book_session("bk100");
+        let secs = [text_section(0, 30), text_section(1, 30)];
+        put_book(&root, "bk1", "r1", &secs, json!([]), json!([]));
+        let idx = json!({"books": [{"id": "bk1", "title": "T", "stem": "s_B1", "rev": "r1"}]});
+        std::fs::write(root.join("index.json"), idx.to_string()).unwrap();
+        let s = &mut t.s;
+        s.rejoin();
+        // A book's earlier section, last page: not 100.
+        open_bk(s, "bk1");
+        let last = sec_layout(s).page_count() - 1;
+        assert!(last > 0);
+        goto_page(s, last);
+        tap(s, Target::Back);
+        let early = s.prefs.book_anchor("bk1", "r1").unwrap().percent;
+        assert!(early > 0 && early < 100, "{early}");
+        // The last section's last page: 100, in the saved anchor and the row.
+        open_bk(s, "bk1");
+        tap(s, Target::NextItem);
+        assert_eq!(at(s).0, 1);
+        let last = sec_layout(s).page_count() - 1;
+        goto_page(s, last);
+        tap(s, Target::Back);
+        assert_eq!(s.prefs.book_anchor("bk1", "r1").unwrap().percent, 100);
+        assert_eq!(s.books[0].percent, Some(100));
+        // A note's last page reads 100; an earlier page does not.
+        cache_long_item(s, "long", 200);
+        open(s, "long");
+        s.render(now_secs());
+        let last = s.layout().unwrap().page_count() - 1;
+        goto_page(s, last - 1);
+        tap(s, Target::Back);
+        assert!(s.note_progress().get("long").copied().unwrap() < 100);
+        open(s, "long");
+        s.render(now_secs());
+        goto_page(s, last);
+        tap(s, Target::Back);
+        assert_eq!(s.note_progress().get("long"), Some(&100));
+        // A one-page note reads 100 as soon as it is opened.
+        cache_long_item(s, "one", 1);
+        open(s, "one");
+        s.render(now_secs());
+        assert_eq!(s.layout().unwrap().page_count(), 1);
+        tap(s, Target::Back);
+        assert_eq!(s.note_progress().get("one"), Some(&100));
+    }
 }

@@ -137,13 +137,15 @@ pub(crate) fn refresh_button(s: &mut Surface, width: i32, busy: bool) -> Vec<(Re
 // ---- the shared top strip ----
 
 /// Height of the top strip (a 3 px rule closes it).
-pub(crate) const TOP_STRIP_H: i32 = 96;
+pub(crate) const TOP_STRIP_H: i32 = STRIP_BTN_Y + STRIP_BTN + STRIP_PAD + 3;
 /// Side of every strip control (touch size).
 pub(crate) const STRIP_BTN: i32 = 80;
 /// Strip control top.
-const STRIP_BTN_Y: i32 = 6;
+const STRIP_BTN_Y: i32 = STRIP_PAD;
 /// Distance of the cluster's right edge from the frame's right edge.
-const STRIP_EDGE: i32 = 16;
+const STRIP_EDGE: i32 = STRIP_PAD;
+/// Equal padding around the strip's buttons: above, at each side, and below to the rule.
+const STRIP_PAD: i32 = 16;
 const STRIP_GAP: i32 = 14;
 /// Width of the cluster `light segments | rotate | gear`.
 const CLUSTER_W: i32 = SEG_W * LIGHT_SEGMENTS as i32 + 2 * (STRIP_GAP + STRIP_BTN);
@@ -256,13 +258,22 @@ fn icon_gear(s: &mut Surface, cx: i32, cy: i32) {
     disk(s, cx, cy, 7, i32::MIN, 255);
 }
 
-/// Screen rotation: a portrait device outline with a short quarter-arc arrow around its upper
-/// right corner (clockwise), so it never reads as "reload".
-fn icon_rotate(s: &mut Surface, cx: i32, cy: i32) {
-    // The device: a portrait outline with a small "home" bar at its foot.
-    frame_rect(s, Rect::new(cx - 11, cy - 17, 22, 34), 4, 0);
-    s.fill_rect(Rect::new(cx - 4, cy + 10, 8, 3), 0);
-    // The arc: a thin band around the centre, from -85 to -10 degrees (upper right).
+/// Screen rotation: a device outline with a short quarter-arc arrow around its upper right
+/// corner (clockwise), so it never reads as "reload". `landscape` turns the whole glyph 90 degrees
+/// counter-clockwise, so the device is a landscape rectangle.
+fn icon_rotate(s: &mut Surface, cx: i32, cy: i32, landscape: bool) {
+    // A glyph offset (dx, dy) in portrait -> the offset drawn.
+    let map = |dx: i32, dy: i32| if landscape { (dy, -dx) } else { (dx, dy) };
+    let mapf = |dx: f32, dy: f32| if landscape { (dy, -dx) } else { (dx, dy) };
+    // The device: an outline with a small "home" bar at its foot.
+    if landscape {
+        frame_rect(s, Rect::new(cx - 17, cy - 11, 34, 22), 4, 0);
+        s.fill_rect(Rect::new(cx + 10, cy - 4, 3, 8), 0);
+    } else {
+        frame_rect(s, Rect::new(cx - 11, cy - 17, 22, 34), 4, 0);
+        s.fill_rect(Rect::new(cx - 4, cy + 10, 8, 3), 0);
+    }
+    // The arc: a thin band around the centre, from -85 to -14 degrees (upper right).
     const R_IN: f64 = 24.0;
     const R_OUT: f64 = 28.5;
     for dy in -29..=29i32 {
@@ -273,25 +284,27 @@ fn icon_rotate(s: &mut Surface, cx: i32, cy: i32) {
             }
             let a = (dy as f64).atan2(dx as f64).to_degrees();
             if (-85.0..=-14.0).contains(&a) {
-                s.fill_rect(Rect::new(cx + dx, cy + dy, 1, 1), 0);
+                let (mx, my) = map(dx, dy);
+                s.fill_rect(Rect::new(cx + mx, cy + my, 1, 1), 0);
             }
         }
     }
     // Arrowhead at the clockwise end, pointing along the tangent (downwards at the right).
     let ang = (-14.0f64).to_radians();
     let rm = (R_IN + R_OUT) / 2.0;
-    let p = (
-        cx as f32 + rm as f32 * ang.cos() as f32,
-        cy as f32 + rm as f32 * ang.sin() as f32,
-    );
+    let p = (rm as f32 * ang.cos() as f32, rm as f32 * ang.sin() as f32);
     let t = (-ang.sin() as f32, ang.cos() as f32);
     let n = (t.1, -t.0);
+    let v = |x: f32, y: f32| {
+        let (mx, my) = mapf(x, y);
+        (cx as f32 + mx, cy as f32 + my)
+    };
     tri_f(
         s,
         [
-            (p.0 + t.0 * 13.0, p.1 + t.1 * 13.0),
-            (p.0 - n.0 * 9.0, p.1 - n.1 * 9.0),
-            (p.0 + n.0 * 9.0, p.1 + n.1 * 9.0),
+            v(p.0 + t.0 * 13.0, p.1 + t.1 * 13.0),
+            v(p.0 - n.0 * 9.0, p.1 - n.1 * 9.0),
+            v(p.0 + n.0 * 9.0, p.1 + n.1 * 9.0),
         ],
         0,
     );
@@ -336,7 +349,7 @@ pub(crate) fn top_strip(s: &mut Surface, width: i32, active: u8, left: StripLeft
         Rect::new(gx, y, STRIP_BTN as u32, STRIP_BTN as u32),
     );
     outlined(s, rot);
-    icon_rotate(s, rx + STRIP_BTN / 2, y + STRIP_BTN / 2);
+    icon_rotate(s, rx + STRIP_BTN / 2, y + STRIP_BTN / 2, width > 1100);
     targets.push((rot, Target::Rotate));
     outlined(s, gear);
     icon_gear(s, gx + STRIP_BTN / 2, y + STRIP_BTN / 2);

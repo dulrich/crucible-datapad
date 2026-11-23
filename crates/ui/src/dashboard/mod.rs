@@ -33,7 +33,9 @@ const SECTION_TITLE_H: i32 = 38;
 const SUN_MOON_H: i32 = 288;
 const BURN_ROW_H: i32 = 42;
 const TAB_H: i32 = 70;
-const QUEUE_FOOT_H: i32 = 56;
+/// Height reserved under the last row for the footer: the button's top edge is 45 px above the
+/// area bottom, then a 12 px gap and the 5 px a row's separator ends below the row.
+const QUEUE_FOOT_H: i32 = 62;
 
 const INK: u8 = 0x00;
 const MID: u8 = 0x60;
@@ -116,14 +118,14 @@ fn date_end(width: i32, usb: UsbControl) -> i32 {
 
 /// The strip's status line (second line): the only strip text that changes with `busy`.
 fn status_rect(width: i32) -> Rect {
-    Rect::new(M - 4, 60, (header_end(width) - M + 4) as u32, 30)
+    Rect::new(M - 4, 70, (header_end(width) - M + 4) as u32, 30)
 }
 
 /// The strip's clock digits (first line, left): the only first-line text in a `dynamic` rect. The
 /// date starts to its right and is drawn only by whole-frame redraws (the minute tick's fast
 /// waveform degrades small grey text).
 fn time_rect() -> Rect {
-    Rect::new(M - 4, 4, (CLOCK_W + 8) as u32, 54)
+    Rect::new(M - 4, 14, (CLOCK_W + 8) as u32, 54)
 }
 
 /// The rects of a dashboard frame in `orientation` whose pixels change with `DashboardInput::busy`:
@@ -352,17 +354,17 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
     // Strip text: the clock (dynamic) and date (static) on the first line, the device status
     // (dynamic) on the second. The strip's whole left is the clock card.
     let end = header_end(wi);
-    c.text(Weight::Bold, &input.clock, CLOCK_PX, M, 48, INK);
+    c.text(Weight::Bold, &input.clock, CLOCK_PX, M, 58, INK);
     let dx = M + CLOCK_W + 24;
     let date_w = date_end(wi, input.usb) - dx;
     let date = fit_date(fonts, &input.date, DATE_PX, date_w);
-    c.text(Weight::Medium, &date, DATE_PX, dx, 46, 0x20);
+    c.text(Weight::Medium, &date, DATE_PX, dx, 56, 0x20);
     // The status line drops its two labels (`87% · Wi-Fi off · 14:02`) when the full form is too wide.
     let mut status = status_line(&input.device, input.busy, false);
     if fonts.measure(Weight::Regular, &status, 22.0) > end - M {
         status = status_line(&input.device, input.busy, true);
     }
-    c.fit(Weight::Regular, &status, 22.0, M, 82, end - M, 0x50);
+    c.fit(Weight::Regular, &status, 22.0, M, 92, end - M, 0x50);
     dynamic.push(time_rect());
     dynamic.push(status_rect(wi));
     c.targets.push((

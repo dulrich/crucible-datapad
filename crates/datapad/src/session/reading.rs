@@ -67,11 +67,19 @@ impl Reading {
     }
 
     /// Percent read when `page` of section `section`'s `layout` opens: a note's progress, a
-    /// book's book-wide share of characters.
+    /// book's book-wide share of characters. The last page of a note, or of a book's last
+    /// section, reads 100.
     fn percent(&self, section: u32, layout: &ItemLayout, page: usize) -> u8 {
+        let last_page = page + 1 >= layout.page_count();
         let Some(b) = &self.book else {
+            if last_page {
+                return 100;
+            }
             return frac_percent(layout.progress(page));
         };
+        if last_page && section as usize + 1 >= b.book.sections.len() {
+            return 100;
+        }
         let before: u64 = b
             .book
             .sections

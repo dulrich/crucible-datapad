@@ -64,10 +64,10 @@ fn cluster_rects_are_identical_on_dashboard_and_both_lists() {
         );
         assert_eq!(cluster(&list), want, "{o:?} reading list");
         assert_eq!(cluster(&books), want, "{o:?} bookshelf");
-        // Right edge is a fixed 16 px from the frame edge, the top 6 px down.
+        // Right edge is a fixed 16 px from the frame edge, the top 16 px down.
         let (r, _) = want.last().unwrap();
         assert_eq!(r.x + r.w as i32, ui::size(o).0 as i32 - 16);
-        assert_eq!(r.y, 6);
+        assert_eq!(r.y, 16);
     }
 }
 
@@ -85,7 +85,7 @@ fn strip_controls_are_fingertip_size_inside_the_frame_and_disjoint() {
             let strip: Vec<_> = fr
                 .targets
                 .iter()
-                .filter(|(r, t)| (is_cluster(t) || *t == Target::Home) && r.y < 96)
+                .filter(|(r, t)| (is_cluster(t) || *t == Target::Home) && r.y < 115)
                 .collect();
             assert!(strip.len() >= 5);
             for (i, (r, t)) in strip.iter().enumerate() {
@@ -119,7 +119,7 @@ fn exit_zone_is_top_left_and_a_tap_there_never_exits() {
             assert_ne!(hit_test(fr, w - 1, 0), Some(Target::Exit));
         }
         // The drawn targets are reached: the clock card on the dashboard, `home` on a list.
-        let (cx, cy) = center(Rect::new(16, 6, 80, 80));
+        let (cx, cy) = center(Rect::new(16, 16, 80, 80));
         assert_eq!(
             hit_test(&dash, cx, cy),
             Some(Target::Card(ui::CardId::Clock))
@@ -190,7 +190,7 @@ fn dashboard_strip_text_changes_stay_inside_dynamic_rects() {
         for y in 0..h {
             for x in 0..w {
                 // The clock also moves the sun and moon below the strip (a full redraw's business).
-                if y < 96 && a.surface.pixel(x, y) != b.surface.pixel(x, y) {
+                if y < 115 && a.surface.pixel(x, y) != b.surface.pixel(x, y) {
                     changed += 1;
                     assert!(
                         a.dynamic.iter().any(|r| r.contains(x as i32, y as i32)),
@@ -202,7 +202,7 @@ fn dashboard_strip_text_changes_stay_inside_dynamic_rects() {
         assert!(changed > 0);
         // The dynamic rects stay inside the strip and clear of its controls.
         for d in &a.dynamic {
-            assert!(d.y + d.h as i32 <= 93, "{o:?} {d:?}");
+            assert!(d.y + d.h as i32 <= 112, "{o:?} {d:?}");
             for (r, t) in a
                 .targets
                 .iter()

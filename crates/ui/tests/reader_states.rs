@@ -12,7 +12,7 @@ use ui::{
 
 /// The strip's height, and the tallest the panel can be (three title lines, source and position
 /// lines, bar and button row), as the rows outside of which a shown page equals a hidden one.
-const STRIP_H: usize = 96;
+const STRIP_H: usize = 115;
 const PANEL_MAX_H: usize = 340;
 
 fn is_control(t: &Target) -> bool {
