@@ -4,6 +4,15 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.10.2 — 2026-11-22
+
+Fixes from the second device check.
+
+- datapad: the top strip has the same 16 px of space above, beside and below its buttons, so the top gap is no longer hidden by the bezel. The strip is 19 px taller.
+- datapad: in landscape the rotate icon shows a landscape device.
+- datapad: on the dashboard, the line under the last queue row no longer runs into the `open list ›` button. The footer sits lower and the rows always stop clear of it.
+- datapad: progress reads 100% on the last page of a note and on the last page of a book's last section. Before, it showed the share of text before the page, so it never reached 100%.
+
 ## 0.10.1 — 2026-11-22
 
 Fixes from the first device check of 0.10.0.
