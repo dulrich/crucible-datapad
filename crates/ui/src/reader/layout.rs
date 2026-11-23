@@ -412,7 +412,7 @@ pub(super) fn image_line<'a>(
 /// gets a page of its own (drawing clips it).
 pub(super) fn paginate(g: Geo, lines: &[Line]) -> Vec<Vec<(usize, i32)>> {
     let mut pages: Vec<Vec<(usize, i32)>> = vec![Vec::new()];
-    let mut y = BODY_TOP;
+    let mut y = g.top;
     for (i, l) in lines.iter().enumerate() {
         let top = if pages.last().is_some_and(|p| p.is_empty()) {
             0
@@ -421,7 +421,7 @@ pub(super) fn paginate(g: Geo, lines: &[Line]) -> Vec<Vec<(usize, i32)>> {
         };
         if y + top + l.h > g.body_bottom() && !pages.last().is_some_and(|p| p.is_empty()) {
             pages.push(Vec::new());
-            y = BODY_TOP;
+            y = g.top;
             pages.last_mut().unwrap().push((i, y));
             y += l.h;
         } else {

@@ -48,7 +48,7 @@ fn lay<'a>(
 #[test]
 fn noteref_tap_hits_note_target_ahead_of_page_zones() {
     let f = Fonts::embedded();
-    let fr = book_layout(&f, P).book_frame(&f, 0, &book_nav());
+    let fr = book_layout(&f, P).book_frame(&f, 0, &book_nav(), None);
     let notes: Vec<_> = fr
         .targets
         .iter()
@@ -173,7 +173,7 @@ fn progress_in_the_chrome_changes_only_when_given() {
     let f = Fonts::embedded();
     let item = common::item("T", 4);
     let l = ItemLayout::new(&f, &item, P, 1, &|_| None);
-    let a = l.page_frame(&f, 0, false, &BarNav::default());
+    let a = l.page_frame(&f, 0, false, &BarNav::default(), None);
     let b = l.page_frame(
         &f,
         0,
@@ -182,20 +182,29 @@ fn progress_in_the_chrome_changes_only_when_given() {
             progress: Some(5),
             ..BarNav::default()
         },
+        None,
     );
     assert_ne!(a.surface.data(), b.surface.data());
     assert_eq!(a.targets, b.targets);
 }
 
 #[test]
-fn book_bar_targets_and_flags() {
+fn book_panel_targets_and_flags() {
     let f = Fonts::embedded();
-    let fr = book_layout(&f, P).book_frame(&f, 0, &book_nav());
-    let has = |t: Target| fr.targets.iter().any(|(_, x)| *x == t);
-    assert!(has(Target::Toc) && has(Target::PrevItem) && has(Target::Back));
-    assert!(!has(Target::NextItem), "no next section");
-    assert!(has(Target::PrevPage) && has(Target::NextPage));
-    assert!(!has(Target::MarkRead), "books have no read mark");
+    let ctl = ui::ReaderControls {
+        title: "Book",
+        ..Default::default()
+    };
+    let l = book_layout(&f, P);
+    let fr = l.book_frame(&f, 0, &book_nav(), Some(&ctl));
+    let has = |fr: &ui::Frame, t: Target| fr.targets.iter().any(|(_, x)| *x == t);
+    assert!(has(&fr, Target::Toc) && has(&fr, Target::PrevItem) && has(&fr, Target::Home));
+    assert!(!has(&fr, Target::NextItem), "no next section");
+    assert!(!has(&fr, Target::PrevPage) && !has(&fr, Target::NextPage));
+    assert!(!has(&fr, Target::MarkRead), "books have no read mark");
+    let hidden = l.book_frame(&f, 0, &book_nav(), None);
+    assert!(has(&hidden, Target::PrevPage) && has(&hidden, Target::NextPage));
+    assert!(!has(&hidden, Target::Toc) && !has(&hidden, Target::Back));
 }
 
 #[test]

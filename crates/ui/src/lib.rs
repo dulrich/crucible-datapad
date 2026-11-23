@@ -30,7 +30,7 @@ pub use gauge::BurnStyle;
 pub use reader::{
     bookshelf_index, bookshelf_index_page_of, note_page, parse_pgm, reading_index,
     reading_index_clamp_page, reading_index_page_of, toc_index, BarNav, Gray, IndexMarks,
-    ItemLayout,
+    ItemLayout, ReaderControls,
 };
 pub use settings::{settings, SettingsInput};
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
@@ -174,6 +174,10 @@ pub enum Target {
     NextItem,
     /// A Settings control segment.
     Set(Setting),
+    /// Hidden reader page: the top margin band or the info line; show the controls.
+    ShowControls,
+    /// Shown reader page: everything the controls do not cover; hide the controls (no page turn).
+    HideControls,
 }
 
 /// One Settings control segment: the setting and the segment index it picks. The session

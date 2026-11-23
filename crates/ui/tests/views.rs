@@ -9,9 +9,6 @@ use ui::{
 
 // ---- WP-4: queue index, Bookshelf, reader control bar, Settings ----
 
-const BODY_TOP: usize = 170;
-const BODY_FOOT: usize = 108;
-
 fn rows_of(fr: &Frame) -> Vec<String> {
     fr.targets
         .iter()
@@ -141,22 +138,27 @@ fn bookshelf_rows_open_their_paths() {
 }
 
 #[test]
-fn reader_bar_targets_and_disabled_ends() {
+fn reader_panel_buttons_and_disabled_ends() {
     let f = Fonts::embedded();
     let item = common::item("Three page item", 30);
     for o in [P, L] {
-        let (w, h) = ui::size(o);
-        let (w, h) = (w as i32, h as i32);
-        let y = h - BODY_FOOT as i32 + 16 + 38;
-        let (prev_x, set_x, next_x) = (40 + 100, 40 + 250 + 100, w - 40 - 100);
+        let at = |fr: &Frame, t: &Target| {
+            fr.targets
+                .iter()
+                .find(|(_, x)| x == t)
+                .map(|(r, _)| common::center(*r))
+        };
         let mid = common::bar_frame(&f, &item, o, 1, 1, common::nav(50));
-        assert_eq!(hit_test(&mid, prev_x, y), Some(Target::PrevItem));
-        assert_eq!(hit_test(&mid, set_x, y), Some(Target::Settings));
-        assert_eq!(hit_test(&mid, next_x, y), Some(Target::NextItem));
-        // the page zones and Back stay
-        assert_eq!(hit_test(&mid, 100, 600), Some(Target::PrevPage));
-        assert_eq!(hit_test(&mid, w - 100, 600), Some(Target::NextPage));
-        assert_eq!(hit_test(&mid, 100, 80), Some(Target::Back));
+        for t in [Target::PrevItem, Target::MarkRead, Target::NextItem] {
+            let (x, y) = at(&mid, &t).unwrap_or_else(|| panic!("{o:?} {t:?}"));
+            assert_eq!(hit_test(&mid, x, y), Some(t));
+        }
+        // the three buttons share one row
+        let ys: Vec<i32> = [Target::PrevItem, Target::MarkRead, Target::NextItem]
+            .iter()
+            .map(|t| at(&mid, t).unwrap().1)
+            .collect();
+        assert!(ys.iter().all(|y| *y == ys[0]));
         let first = common::bar_frame(&f, &item, o, 1, 1, common::nav(1));
         let last = common::bar_frame(&f, &item, o, 1, 1, common::nav(98));
         // a disabled end has no target of its own
@@ -164,15 +166,8 @@ fn reader_bar_targets_and_disabled_ends() {
         assert!(first.targets.iter().any(|(_, t)| *t == Target::NextItem));
         assert!(!last.targets.iter().any(|(_, t)| *t == Target::NextItem));
         assert!(last.targets.iter().any(|(_, t)| *t == Target::PrevItem));
-        assert_ne!(hit_test(&first, prev_x, y), Some(Target::PrevItem));
-        assert_ne!(hit_test(&last, next_x, y), Some(Target::NextItem));
-        // the default nav (the device before WP-5) has both ends disabled
-        let dflt = ItemLayout::new(&f, &item, o, 1, &|_| None).page_frame(
-            &f,
-            1,
-            false,
-            &BarNav::default(),
-        );
+        // the default nav has both ends disabled
+        let dflt = common::bar_frame(&f, &item, o, 1, 1, BarNav::default());
         assert!(!dflt
             .targets
             .iter()
@@ -181,42 +176,10 @@ fn reader_bar_targets_and_disabled_ends() {
     }
 }
 
-/// The control bar draws only in the chrome bands: with Medium text, frames that differ only in
-/// `BarNav` (disabled vs enabled ends, with and without the position) have identical pixels
-/// across the body band `BODY_TOP..h - BODY_FOOT`, and the bar does change the bottom band.
-#[test]
-fn reader_bar_leaves_the_body_untouched() {
-    let f = Fonts::embedded();
-    let item = common::item("Three page item", 30);
-    for o in [P, L] {
-        let off = BarNav::default();
-        let on = common::nav(50);
-        let layout = ItemLayout::new(&f, &item, o, 1, &|_| None);
-        for page in 0..layout.page_count() {
-            let a = layout.page_frame(&f, page, false, &off);
-            let b = layout.page_frame(&f, page, false, &on);
-            let w = a.surface.width() as usize;
-            let h = a.surface.height() as usize;
-            let rows = |fr: &Frame, r: std::ops::Range<usize>| {
-                fr.surface.data()[r.start * w..r.end * w].to_vec()
-            };
-            assert_eq!(
-                rows(&a, BODY_TOP..h - BODY_FOOT),
-                rows(&b, BODY_TOP..h - BODY_FOOT),
-                "{o:?} page {page}: body band"
-            );
-            assert_ne!(rows(&a, h - BODY_FOOT..h), rows(&b, h - BODY_FOOT..h));
-            assert_eq!(a.pages, b.pages);
-            // the body band carries text, so the check is not vacuous
-            assert!(rows(&a, BODY_TOP..h - BODY_FOOT).iter().any(|p| *p < 128));
-        }
-    }
-}
-
 #[test]
 fn reader_presets_scale_text_and_report_themselves() {
     let f = Fonts::embedded();
-    let item = common::item("Three page item", 30);
+    let item = common::item("Three page item", 60);
     let pages = |p: u8| ItemLayout::new(&f, &item, P, p, &|_| None).page_count();
     let (s, m, l) = (pages(0), pages(1), pages(2));
     assert!(s < m && m < l, "small {s} < medium {m} < large {l}");

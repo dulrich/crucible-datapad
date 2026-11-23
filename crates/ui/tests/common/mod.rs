@@ -45,6 +45,7 @@ pub fn reading_item(
         page,
         false,
         &BarNav::default(),
+        None,
     )
 }
 
@@ -452,7 +453,19 @@ pub fn nav(n: usize) -> BarNav {
     }
 }
 
-/// One page of `item` at a reader `preset`, with the control bar `nav`.
+/// Shown reader controls for tests: a note in the Today queue with a publication and a date.
+pub fn controls() -> ui::ReaderControls<'static> {
+    ui::ReaderControls {
+        light: 1,
+        title: "Three page item",
+        queue: Some("Today"),
+        publication: Some("Synthetic Weekly"),
+        date: Some("Nov 18"),
+        author: None,
+    }
+}
+
+/// One page of `item` at a reader `preset`, controls shown, with `nav`.
 pub fn bar_frame(
     f: &Fonts,
     item: &ReadingItem,
@@ -461,7 +474,25 @@ pub fn bar_frame(
     page: usize,
     nav: BarNav,
 ) -> Frame {
-    ItemLayout::new(f, item, o, preset, &|_| None).page_frame(f, page, false, &nav)
+    ItemLayout::new(f, item, o, preset, &|_| None).page_frame(
+        f,
+        page,
+        false,
+        &nav,
+        Some(&controls()),
+    )
+}
+
+/// The same page with the controls hidden.
+pub fn hidden_frame(
+    f: &Fonts,
+    item: &ReadingItem,
+    o: Orientation,
+    preset: u8,
+    page: usize,
+    nav: BarNav,
+) -> Frame {
+    ItemLayout::new(f, item, o, preset, &|_| None).page_frame(f, page, false, &nav, None)
 }
 
 /// Settings with a different value selected in every control.

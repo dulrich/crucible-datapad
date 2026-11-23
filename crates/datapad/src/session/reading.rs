@@ -103,7 +103,7 @@ impl Session {
                 let marked = net::lock(&self.outbox).marked(&item.id);
                 let progress = Some(r.percent(0, l, *page));
                 let nav = self.item_nav(*queue, &item.id, now, progress);
-                Some(l.page_frame(&self.fonts, *page, marked, &nav))
+                Some(l.page_frame(&self.fonts, *page, marked, &nav, None))
             }
             (View::Book { section, page, .. }, Some(b)) => {
                 let l = r.fresh(*section, self.orientation, self.prefs.reader_preset())?;
@@ -114,7 +114,7 @@ impl Session {
                     position: Some((*section as usize + 1, n)),
                     progress: Some(r.percent(*section, l, *page)),
                 };
-                Some(l.book_frame(&self.fonts, *page, &nav))
+                Some(l.book_frame(&self.fonts, *page, &nav, None))
             }
             _ => None,
         }
@@ -410,6 +410,7 @@ mod tests {
                 progress: Some(0),
                 ..BarNav::default()
             },
+            None,
         );
         assert_eq!(f.surface.data(), fresh.surface.data());
         assert_eq!(f.pages, fresh.pages);
@@ -561,7 +562,10 @@ mod tests {
         let l = s.layout().unwrap();
         assert_eq!(l.preset(), 2);
         assert_eq!(item_page(s), l.page_of(land.0, land.1));
-        assert_eq!(l.anchor_of(item_page(s)).0, land.0, "same block");
+        assert!(
+            l.anchor_of(item_page(s)).0 <= land.0,
+            "the page starts at or before the block"
+        );
     }
 
     #[test]
@@ -748,7 +752,10 @@ mod tests {
             assert_eq!(sec_layout(s).preset(), 2);
             let p = at(s).1;
             assert_eq!(p, sec_layout(s).page_of(b, c));
-            assert_eq!(sec_layout(s).anchor_of(p).0, b, "same block");
+            assert!(
+                sec_layout(s).anchor_of(p).0 <= b,
+                "the page starts at or before the block"
+            );
             // The anchor is the first char on the page it was taken from.
             let (_, b2, c2, _) = s.position().unwrap();
             tap(s, Target::Rotate);

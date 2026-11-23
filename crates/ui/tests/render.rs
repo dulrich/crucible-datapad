@@ -1,7 +1,6 @@
 mod common;
 
 use common::{busy_input, center, fixtures, hash, ids, idx_feed, reading_item, tab_input, L, P};
-use screen::Rect;
 use std::collections::BTreeMap;
 use ui::{
     away, busy_rects, dashboard, hit_test, reading_index, BarNav, CardId, Feed, Fonts, Frame,
@@ -177,7 +176,7 @@ fn item_page_zones() {
     assert_eq!(hit_test(&fr, 100, 700), Some(Target::PrevPage));
     assert_eq!(hit_test(&fr, 536, 700), None);
     assert_eq!(hit_test(&fr, 900, 700), Some(Target::NextPage));
-    assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
+    assert_eq!(hit_test(&fr, 100, 80), Some(Target::ShowControls));
     assert_ne!(hit_test(&fr, 1000, 100), Some(Target::Exit));
     // Pages differ; out-of-range clamps to the last page.
     assert_ne!(hash(&reading_item(&f, &item, 0, P)), hash(&fr));
@@ -286,7 +285,7 @@ fn usb_target_only_in_button_state_both_orientations() {
     let f = Fonts::embedded();
     for o in [P, L] {
         let hidden = dashboard(&f, &common::dashboard_input(Some(30)), o);
-        let exit = Rect::new(hidden.size().0 as i32 - 160, 0, 160, 160);
+        let exit = ui::exit_rect(hidden.size().0);
         for state in [UsbControl::Hidden, UsbControl::ReplugHint] {
             let fr = dashboard(&f, &common::usb_input(state), o);
             assert!(
@@ -308,7 +307,7 @@ fn usb_target_only_in_button_state_both_orientations() {
             .find(|(_, t)| *t == Target::Usb)
             .expect("usb target");
         assert!(r.h >= 96, "{o:?} usb too short");
-        assert!(!r.intersects(&exit), "{o:?} usb in exit corner");
+        assert!(!r.intersects(&exit), "{o:?} usb in the exit zone");
         for (cr, ct) in &fr.targets {
             if *ct != Target::Usb && *ct != Target::Card(CardId::Clock) {
                 assert!(!r.intersects(cr), "{o:?} usb overlaps {ct:?}");
@@ -364,7 +363,7 @@ fn landscape_exit_is_logical_top_left() {
     assert_eq!(hit_test(&fr, 159, 90), Some(Target::Card(CardId::Clock)));
     assert_ne!(hit_test(&fr, 1447, 0), Some(Target::Exit));
     let it = reading_item(&f, &common::item("x", 20), 0, L);
-    assert_eq!(hit_test(&it, 100, 80), Some(Target::Back));
+    assert_eq!(hit_test(&it, 100, 80), Some(Target::ShowControls));
 }
 
 #[test]
@@ -482,19 +481,23 @@ fn mark_read_target_and_states() {
         let mut hashes = Vec::new();
         for marked in [false, true] {
             for page in 0..pages {
+                let ctl = ui::ReaderControls {
+                    title: "Three page item",
+                    ..Default::default()
+                };
                 let fr = ItemLayout::new(&f, &item, o, 1, &|_| None).page_frame(
                     &f,
                     page,
                     marked,
                     &BarNav::default(),
+                    Some(&ctl),
                 );
                 let (r, _) = fr
                     .targets
                     .iter()
                     .find(|(_, t)| *t == Target::MarkRead)
                     .unwrap_or_else(|| panic!("{o:?} p{page}: mark-read target"));
-                let exit = Rect::new(fr.size().0 as i32 - 160, 0, 160, 160);
-                assert!(!r.intersects(&exit), "{o:?} mark-read in exit corner");
+                assert!(r.w >= 80 && r.h >= 80, "{o:?} mark-read touch size");
                 let (x, y) = center(*r);
                 assert_eq!(hit_test(&fr, x, y), Some(Target::MarkRead));
                 if page == 0 {

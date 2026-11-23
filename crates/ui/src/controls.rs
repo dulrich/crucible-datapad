@@ -141,8 +141,7 @@ pub(crate) enum StripLeft {
     Text,
     /// A `home` icon (a list's title follows).
     Home,
-    /// `home | list` icons (reader pages; WP-2b draws them).
-    #[allow(dead_code)]
+    /// `home | list` icons (reader pages).
     HomeList,
 }
 
@@ -331,36 +330,6 @@ pub(crate) fn top_strip(s: &mut Surface, width: i32, active: u8, left: StripLeft
         text_x,
         text_end: lx - 16,
     }
-}
-
-/// Gear glyph: eight teeth around a ring.
-fn gear(s: &mut Surface, cx: i32, cy: i32, r: i32) {
-    for k in 0..8 {
-        let a = k as f64 * std::f64::consts::FRAC_PI_4;
-        let (tx, ty) = (
-            cx + ((r + 4) as f64 * a.cos()).round() as i32,
-            cy + ((r + 4) as f64 * a.sin()).round() as i32,
-        );
-        s.fill_rect(Rect::new(tx - 4, ty - 4, 8, 8), 0);
-    }
-    ring(s, cx, cy, r + 1, r / 2 + 1, 0, 255);
-}
-
-/// The Settings button at any size (the reader bar's is shorter); the gear and label follow the
-/// vertical centre.
-pub(crate) fn settings_button_sized(
-    s: &mut Surface,
-    fonts: &Fonts,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-) -> Vec<(Rect, Target)> {
-    let r = Rect::new(x, y, w as u32, h as u32);
-    frame_rect(s, r, 3, 0);
-    gear(s, x + 42, y + h / 2, 15);
-    fonts.draw(s, Weight::Bold, "Settings", 26.0, x + 78, y + h / 2 + 9, 0);
-    vec![(r, Target::Settings)]
 }
 
 /// Outlined text button; `target` is `None` for a disabled one, drawn grey with no target.

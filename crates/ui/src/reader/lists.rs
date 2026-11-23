@@ -42,18 +42,7 @@ pub(super) fn paged_list(
     let count = starts.len();
     let page = page.min(count - 1);
     let end = starts.get(page + 1).copied().unwrap_or(heights.len());
-    let mut chrome = chrome(
-        &mut c,
-        g,
-        page,
-        count,
-        Head {
-            title: header,
-            sub: None,
-            mark: None,
-        },
-        Footer::Pager,
-    );
+    let mut chrome = chrome(&mut c, g, page, count, Head { title: header });
     let mut strip_targets = Vec::new();
     if let Some(light) = light {
         // The strip replaces the chrome's Back button and heading (both sit above `BODY_TOP`).

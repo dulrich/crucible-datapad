@@ -1,4 +1,6 @@
+use super::panel::*;
 use super::*;
+use crate::controls::TOP_STRIP_H;
 
 /// An item laid out once for one orientation: wrapped lines, page breaks and decoded images.
 /// Draw any page from it with [`ItemLayout::page_frame`]; a different item or orientation needs
@@ -38,7 +40,7 @@ impl ItemLayout {
         )
     }
 
-    /// Lay out `blocks` (a book section, a note, an item body). `header` is the chrome title;
+    /// Lay out `blocks` (a book section, an item body) for the immersive page. `header` is the chrome title;
     /// `lead` is an optional `(title, publication)` drawn as heading lines before the blocks
     /// (a book section or a note passes `None`). Block indices in anchors index `blocks`.
     pub fn from_blocks<'a>(
@@ -50,7 +52,26 @@ impl ItemLayout {
         preset: u8,
         images: &dyn Fn(&str) -> Option<Gray<'a>>,
     ) -> ItemLayout {
-        let g = Geo::new(orientation);
+        ItemLayout::build(
+            fonts,
+            header,
+            lead,
+            blocks,
+            Geo::immersive(orientation),
+            preset,
+            images,
+        )
+    }
+
+    fn build<'a>(
+        fonts: &Fonts,
+        header: &str,
+        lead: Option<(&str, Option<&str>)>,
+        blocks: &[Block],
+        g: Geo,
+        preset: u8,
+        images: &dyn Fn(&str) -> Option<Gray<'a>>,
+    ) -> ItemLayout {
         let preset = preset.min(READER_SIZES.len() as u8 - 1);
         let built = build_lines(fonts, lead, blocks, PRESET_SCALE[preset as usize], images);
         let pages = paginate(g, &built.lines);
@@ -80,12 +101,12 @@ impl ItemLayout {
         preset: u8,
         images: &dyn Fn(&str) -> Option<Gray<'a>>,
     ) -> ItemLayout {
-        ItemLayout::from_blocks(
+        ItemLayout::build(
             fonts,
             "Note",
             None,
             &note.blocks,
-            orientation,
+            Geo::new(orientation),
             preset,
             images,
         )
@@ -167,62 +188,101 @@ impl ItemLayout {
         (self.chars_before(page) as f32 / self.total_chars as f32).clamp(0.0, 1.0)
     }
 
-    /// One page (clamped to the last; title first on page 1). `marked` is the item's read mark:
-    /// the chrome shows `Mark read` (false) or a checked `Read` (true) as `Target::MarkRead` on
-    /// every page; the bottom bar draws `nav` (a disabled end has no target; `nav.progress` adds
-    /// `NN%` to the header). Note-reference spans are `Target::Note(id)` targets, ahead of the
-    /// page zones. The frame carries the page count.
-    pub fn page_frame(&self, fonts: &Fonts, page: usize, marked: bool, nav: &BarNav) -> Frame {
-        let place = nav
-            .position
-            .map(|(n, total)| format!("item {n} of {total}"));
-        let sub = nav.sub(place);
-        let footer = Footer::Bar { nav, book: false };
-        self.render(fonts, page, Some(marked), footer, sub.as_deref())
-    }
-
-    /// A book page: like [`ItemLayout::page_frame`] with no read mark and the book bar (`nav`:
-    /// section flags, `position` the section "n/N", progress; the Contents button is `Target::Toc`).
-    pub fn book_frame(&self, fonts: &Fonts, page: usize, nav: &BarNav) -> Frame {
-        let place = match nav.position {
-            Some((n, total)) => format!("section {n}/{total}"),
-            None => "section".to_string(),
-        };
-        let sub = nav.sub(Some(place));
-        let footer = Footer::Bar { nav, book: true };
-        self.render(fonts, page, None, footer, sub.as_deref())
-    }
-
-    /// A footnote page: the pager footer (`n / N`, arrows) and Back; note spans inside it are
-    /// targets too.
-    pub fn note_frame(&self, fonts: &Fonts, page: usize) -> Frame {
-        self.render(fonts, page, None, Footer::Pager, None)
-    }
-
-    pub(super) fn render(
+    /// One note page (clamped to the last; title first on page 1), laid out for the immersive
+    /// geometry ([`ItemLayout::new`], not [`ItemLayout::for_note`]). `controls` `None` is the hidden
+    /// page: text plus the slim info line (title, `page n / N`, percent from `nav.progress`).
+    /// `Some` is the same page with the top strip (`home | list`, light, rotate, Settings) and the
+    /// bottom panel drawn over it: `Mark read` (`marked` shows `Read`), `‹ Prev item` / `Next item ›`
+    /// from `nav` (a disabled end has no target). Targets hidden, in hit order: the top band and
+    /// the info line (`ShowControls`), note references, the page-turn thirds (the middle third has
+    /// none). Shown: the strip and panel controls, then `HideControls` over everything else. The
+    /// pagination is the hidden body's in both states.
+    pub fn page_frame(
         &self,
         fonts: &Fonts,
         page: usize,
-        mark: Option<bool>,
-        footer: Footer,
-        sub: Option<&str>,
+        marked: bool,
+        nav: &BarNav,
+        controls: Option<&ReaderControls>,
+    ) -> Frame {
+        self.render_page(fonts, page, PageKind::Note { marked }, nav, controls)
+    }
+
+    /// A book page: like [`ItemLayout::page_frame`] with no read mark; the panel's middle button is
+    /// `Contents` (`Target::Toc`), the ends `‹ Section` / `Section ›` (`PrevItem` / `NextItem`),
+    /// `nav.position` the section "n of N". The info line's title is the layout's header.
+    pub fn book_frame(
+        &self,
+        fonts: &Fonts,
+        page: usize,
+        nav: &BarNav,
+        controls: Option<&ReaderControls>,
+    ) -> Frame {
+        self.render_page(fonts, page, PageKind::Book, nav, controls)
+    }
+
+    /// A footnote page: the pager footer (`n / N`, arrows) and Back; note spans inside it are
+    /// targets too. Keeps the classic geometry ([`ItemLayout::for_note`] layouts).
+    pub fn note_frame(&self, fonts: &Fonts, page: usize) -> Frame {
+        let g = self.g;
+        let count = self.pages.len();
+        let page = page.min(count - 1);
+        let mut c = Canvas::new(fonts, g.o);
+        let chrome = chrome(&mut c, g, page, count, Head { title: &self.title });
+        let notes = self.draw_lines(&mut c, page);
+        // Controls first, then note targets, then the page zones (first match wins).
+        c.targets.extend(chrome.controls);
+        c.targets.extend(notes);
+        c.targets.extend(chrome.zones);
+        c.finish(Vec::new(), count)
+    }
+
+    fn render_page(
+        &self,
+        fonts: &Fonts,
+        page: usize,
+        kind: PageKind,
+        nav: &BarNav,
+        controls: Option<&ReaderControls>,
     ) -> Frame {
         let g = self.g;
         let count = self.pages.len();
         let page = page.min(count - 1);
         let mut c = Canvas::new(fonts, g.o);
-        let chrome = chrome(
-            &mut c,
-            g,
-            page,
-            count,
-            Head {
-                title: &self.title,
-                sub,
-                mark,
-            },
-            footer,
-        );
+        let notes = self.draw_lines(&mut c, page);
+        match controls {
+            None => {
+                draw_info(&mut c, g, &self.title, page, count, nav.progress);
+                let [top, bottom] = bands(g);
+                c.targets.extend([top, bottom]);
+                c.targets.extend(notes);
+                let third = (g.w / 3) as u32;
+                let zone_top = TOP_STRIP_H;
+                let zone_h = (g.h - INFO_H - zone_top) as u32;
+                c.targets.extend([
+                    (Rect::new(0, zone_top, third, zone_h), Target::PrevPage),
+                    (
+                        Rect::new(g.w - third as i32, zone_top, third, zone_h),
+                        Target::NextPage,
+                    ),
+                ]);
+            }
+            Some(ctl) => {
+                let t = draw_shown(&mut c, g, kind, ctl, nav, page, count);
+                c.targets.extend(t);
+                c.targets.push((
+                    Rect::new(0, 0, g.w as u32, g.h as u32),
+                    Target::HideControls,
+                ));
+            }
+        }
+        c.finish(Vec::new(), count)
+    }
+
+    /// Draw `page`'s lines; the note-reference hit rects (underlined spans, widened to a fingertip).
+    fn draw_lines(&self, c: &mut Canvas, page: usize) -> Vec<(Rect, Target)> {
+        let g = self.g;
+        let fonts = c.f;
         let mut notes: Vec<(Rect, Target)> = Vec::new();
         for &(i, y) in &self.pages[page] {
             let l = &self.lines[i];
@@ -245,7 +305,6 @@ impl ItemLayout {
                     .checked_sub(1)
                     .and_then(|n| self.note_ids.get(n))
                 {
-                    // Underline the reference and widen its hit rect to a fingertip.
                     c.s.fill_rect(Rect::new(pen, baseline + 4, dw.max(1) as u32, 2), l.gray);
                     let pad = ((NOTE_MIN_W - dw) / 2).max(8);
                     let x0 = (pen - pad).max(0);
@@ -258,11 +317,7 @@ impl ItemLayout {
                 pen += dw;
             }
         }
-        // Controls first, then note targets, then the page zones (first match wins).
-        c.targets.extend(chrome.controls);
-        c.targets.extend(notes);
-        c.targets.extend(chrome.zones);
-        c.finish(Vec::new(), count)
+        notes
     }
 }
 

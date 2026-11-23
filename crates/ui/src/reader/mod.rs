@@ -1,7 +1,7 @@
 //! Reading index (paginated list of items) and the item reader (paginated block model).
 
 use crate::canvas::Canvas;
-use crate::controls::{outline_button, settings_button_sized};
+use crate::controls::outline_button;
 use crate::text::{Fonts, Run, Weight};
 use crate::{
     frame_rect, queue_entries, size, BookEntry, Feed, Frame, Orientation, QueueId, Target,
@@ -15,6 +15,11 @@ const M: i32 = 40;
 const BODY_TOP: i32 = 170;
 /// Body bottom sits this far above the frame bottom (1340 in portrait).
 const BODY_FOOT: i32 = 108;
+/// The immersive item and book page: body top (the shown strip may cover the first lines), the
+/// slim info line's height, and the body bottom above the frame bottom (the info line plus a gap).
+const IMM_TOP: i32 = 30;
+const INFO_H: i32 = 60;
+const IMM_FOOT: i32 = 74;
 /// Index row pitch for a two-line title: portrait 166; landscape 158 (five fit above the footer).
 /// A one-line title row is one title line (42 px) shorter, so short titles pack more rows a page.
 const ROW_H: i32 = 166;
@@ -30,6 +35,7 @@ mod chrome;
 mod item;
 mod layout;
 mod lists;
+mod panel;
 mod pgm;
 
 pub use chrome::BarNav;
@@ -40,5 +46,6 @@ pub use lists::{
     bookshelf_index, bookshelf_index_page_of, reading_index, reading_index_clamp_page,
     reading_index_page_of, toc_index, IndexMarks,
 };
+pub use panel::ReaderControls;
 use pgm::*;
 pub use pgm::{parse_pgm, Gray};

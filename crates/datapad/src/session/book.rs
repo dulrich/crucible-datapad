@@ -427,9 +427,9 @@ mod tests {
     #[test]
     fn toc_jump_then_back_and_footnote_back_restore_the_position() {
         let (mut t, root) = book_session("bktoc");
-        let mut s0 = text_section(0, 40);
+        let mut s0 = text_section(0, 80);
         s0[1]["notes"] = json!([[0, 7, "n1"]]);
-        let secs = [s0, text_section(1, 40)];
+        let secs = [s0, text_section(1, 80)];
         let toc = json!([
             {"title": "One", "level": 0, "anchor": {"section": 0, "block": 0, "char": 0}},
             {"title": "Two b30", "level": 1, "anchor": {"section": 1, "block": 30, "char": 5}},
@@ -477,7 +477,7 @@ mod tests {
     #[test]
     fn resume_after_an_image_arrives_keeps_the_char() {
         let (mut t, root) = book_session("bkimg");
-        let (w, h) = (300usize, 1000usize);
+        let (w, h) = (300usize, 1200usize);
         let mut sec = text_section(0, 100);
         sec.insert(
             2,
@@ -545,7 +545,7 @@ mod tests {
             position: Some((2, 2)),
             progress: Some(want),
         };
-        let fresh = sec_layout(s).book_frame(&s.fonts, 0, &nav);
+        let fresh = sec_layout(s).book_frame(&s.fonts, 0, &nav, None);
         assert_eq!(
             s.frame.as_ref().unwrap().surface.data(),
             fresh.surface.data()
@@ -568,7 +568,10 @@ mod tests {
             progress: Some(expect),
             ..BarNav::default()
         };
-        let fresh = s.layout().unwrap().page_frame(&s.fonts, 4, false, &nav);
+        let fresh = s
+            .layout()
+            .unwrap()
+            .page_frame(&s.fonts, 4, false, &nav, None);
         assert_eq!(
             s.frame.as_ref().unwrap().surface.data(),
             fresh.surface.data()

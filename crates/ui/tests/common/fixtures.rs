@@ -102,7 +102,13 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
             dashboard(f, &usb_input(UsbControl::Button), o)
         }),
         row("reading-item-marked", Os::Both, |o| {
-            ItemLayout::new(f, &item, o, 1, &|_| None).page_frame(f, 0, true, &BarNav::default())
+            ItemLayout::new(f, &item, o, 1, &|_| None).page_frame(
+                f,
+                0,
+                true,
+                &BarNav::default(),
+                None,
+            )
         }),
         row("reading-index-pending", Os::Portrait, |_| {
             reading_index(
@@ -192,7 +198,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                     data: &buf[..],
                 })
             };
-            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, false, &BarNav::default())
+            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, false, &BarNav::default(), None)
         }),
         row("reading-item-image-placeholder", Os::Portrait, |_| {
             let buf = gradient(100, 50);
@@ -215,7 +221,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                     data: &buf[..],
                 })
             };
-            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, false, &BarNav::default())
+            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, false, &BarNav::default(), None)
         }),
         row("reading-index-today", Os::Both, |o| {
             reading_index(
@@ -251,6 +257,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 0,
                 false,
                 &BarNav::default(),
+                None,
             )
         }),
         row("reading-item-progress", Os::Portrait, |_| {
@@ -262,13 +269,14 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                     progress: Some(42),
                     ..nav(7)
                 },
+                None,
             )
         }),
         row("book-page-noteref", Os::Portrait, |_| {
-            book_layout(f, P).book_frame(f, 0, &book_nav())
+            book_layout(f, P).book_frame(f, 0, &book_nav(), None)
         }),
         row("book-page-landscape", Os::Landscape, |_| {
-            book_layout(f, L).book_frame(f, 0, &BarNav::default())
+            book_layout(f, L).book_frame(f, 0, &BarNav::default(), None)
         }),
         row("toc-index", Os::Portrait, |_| toc_index(f, &toc(), 0, P)),
         row("toc-index-page2", Os::Portrait, |_| {
@@ -318,10 +326,60 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
             bar_frame(f, &item, L, 1, 1, nav(50))
         }),
         row("reading-item-small", Os::Both, |o| {
-            bar_frame(f, &item, o, 0, 1, nav(50))
+            hidden_frame(f, &item, o, 0, 1, nav(50))
         }),
         row("reading-item-large", Os::Both, |o| {
-            bar_frame(f, &item, o, 2, 1, nav(50))
+            hidden_frame(f, &item, o, 2, 1, nav(50))
+        }),
+        row("reading-item-hidden-progress", Os::Both, |o| {
+            hidden_frame(
+                f,
+                &item,
+                o,
+                1,
+                1,
+                BarNav {
+                    progress: Some(42),
+                    ..nav(50)
+                },
+            )
+        }),
+        row("reading-item-shown", Os::Both, |o| {
+            bar_frame(
+                f,
+                &item,
+                o,
+                1,
+                1,
+                BarNav {
+                    progress: Some(42),
+                    ..nav(50)
+                },
+            )
+        }),
+        row("reading-item-shown-long-title", Os::Both, |o| {
+            let ctl = ui::ReaderControls {
+                title: &long.title,
+                ..controls()
+            };
+            ItemLayout::new(f, &long, o, 1, &|_| None).page_frame(f, 0, true, &nav(3), Some(&ctl))
+        }),
+        row("reading-item-shown-short-title", Os::Both, |o| {
+            let ctl = ui::ReaderControls {
+                title: "Short",
+                publication: None,
+                date: None,
+                ..controls()
+            };
+            ItemLayout::new(f, &item, o, 1, &|_| None).page_frame(f, 1, false, &nav(3), Some(&ctl))
+        }),
+        row("book-page-shown", Os::Both, |o| {
+            let ctl = ui::ReaderControls {
+                title: "Part One, Chapter 1",
+                author: Some("George Orwell"),
+                ..Default::default()
+            };
+            book_layout(f, o).book_frame(f, 0, &book_nav(), Some(&ctl))
         }),
         row("dashboard-burn-arc", Os::Both, |o| {
             dashboard(f, &burn_input(BurnStyle::Arc), o)
