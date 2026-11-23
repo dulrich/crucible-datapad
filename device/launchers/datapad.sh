@@ -17,7 +17,7 @@ usage: datapad.sh
 
 Kindle Library item: copies /mnt/us/datapad/bin/datapad to /tmp/datapad and starts
 /tmp/datapad run detached (setsid, nohup fallback). Exit the session by holding the
-top-right corner for 1.5 s; restore steps live in the binary.
+top-left corner for 1.5 s; restore steps live in the binary.
 USAGE
     exit 0 ;;
   --build|--version)
@@ -37,4 +37,4 @@ if command -v setsid >/dev/null 2>&1; then
 else
   nohup /tmp/datapad run </dev/null >/dev/null 2>&1 &
 fi
-echo "datapad started; hold the top-right corner 1.5 s to exit"
+echo "datapad started; hold the top-left corner 1.5 s to exit"

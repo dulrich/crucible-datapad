@@ -4,6 +4,16 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.10.0 — 2026-11-22
+
+- datapad: reading is full-page. A note or a book opens with no header and no bottom bar, only the text and a slim line at the bottom (title, page n / N, percent read). Tap the top margin or that bottom line to show the controls; tap the text or swipe to hide them again. While the controls are shown, a tap or swipe only hides them and never turns the page. While they are hidden, the left and right thirds of the page and swipes turn pages as before.
+- datapad: the shown controls are a top strip and a bottom panel drawn over the page (the text does not move). The panel has the full title, the source (a note's publication and date, a book's author, when known), the position (queue and item n of N, or section n of N, with page and percent), a progress bar, and one row of buttons: Prev item, Mark read, Next item for a note; previous section, Contents, next section for a book. A new Settings choice decides whether the controls stay shown or hide after previous/next (default: stay shown).
+- datapad: one top strip in every main view (dashboard, queue lists, Bookshelf, note and book pages), with light, rotate and Settings in the same place at the top right. Light and rotate now work while reading, and the page keeps its place after a rotate. On the left the dashboard shows the date and time, a list shows a home icon, its title and page n / N, and a note or book shows home and list icons. List opens the item's queue (or the Bookshelf) on the page that holds it, also when the item was opened from the dashboard. Light, rotate and Settings left the dashboard's bottom row.
+- datapad: the long-press exit moved from the top right corner to the top left (hold 1.5 s; it works in every view and on the away screen). Settings has an `Exit Datapad` button and shows the version.
+- datapad: a queue list (Today, Works, Backlog) opened from the dashboard returns to the page it was last on, until datapad is restarted.
+- datapad: dictionaries are no longer listed on the Bookshelf.
+- datapad: a reading position saved by 0.7.x as a page number only is dropped the first time its item is opened (it starts at page 1), because pages now hold more text. Positions saved by 0.8.0 or later are kept.
+
 - datapad-feed: a newly clipped note reaches Today, Works and Backlog again once Backlog holds over 1000 unread notes. Backlog was cut to 1000 before it was sorted newest-first (so the newest clip was the one dropped), and the merged list was then cut with Backlog first, crowding out Today- and Works-only notes. The cap now applies once, after sorting, and always keeps every Today and Works item.
 - datapad: Back from a note opened from a queue list no longer freezes the device after the note is marked read (about a minute in a 1000-item Backlog). The list page to return to is now worked out from the row layout instead of drawing every page while looking for a row that is no longer listed.
 - datapad: the dashboard queue rows and tab counts hide locally marked-read notes straight away, as the queue lists already did, instead of waiting for the next Wi-Fi refresh.

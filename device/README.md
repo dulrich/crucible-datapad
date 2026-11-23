@@ -23,8 +23,8 @@ Takeover, coexist and the idle probes each start an independent watchdog that re
 
 The **datapad** Library item (`device/launchers/datapad.sh`) copies `/mnt/us/datapad/bin/datapad` to `/tmp/datapad` and starts `/tmp/datapad run` detached. The session freezes the stock UI (pillow disable, STOP `awesome`/`volumd`, `preventScreenSaver 1`, fb saved to `/tmp/datapad-fb.dump`, touch grabbed), shows the dashboard, and restores everything on exit (preventScreenSaver 0, fb written back, `fbink -s`, CONT `awesome`/`volumd`, pillow enable, Home).
 
-- **Exit:** hold the top-right corner for 1.5 s (fires while held).
-- **Navigation:** tap the Reading card for the queue, a row for the article, Back to return; page arrows at the bottom. Tapping a stale or missing card refreshes all feeds now.
+- **Exit:** hold the top-left corner for 1.5 s (fires while held), or tap `Exit Datapad` in Settings.
+- **Navigation:** the top strip is the same in every main view: light, rotate and Settings at the right; home (and, in a note or book, list) at the left. A note or book opens with the controls hidden: tap the top margin or the bottom info line to show them, tap the text or swipe to hide them. Left and right taps and swipes turn pages while they are hidden.
 - **Power button:** dims/away toggle; nothing is redrawn while powerd reports `screenSaver`, one full redraw on return.
 - **Config:** copy `/mnt/us/datapad/config.example.json` to `/mnt/us/datapad/config.json` and set `reading.url` / `reading.token` (no defaults; without them the Reading card says "not configured"). All fields are optional; a malformed file is logged and ignored. `tz` is a POSIX TZ string (e.g. `CST6` for Mexico City, no DST); without it the session shows UTC, because the Library-launched process has no local zone.
 - **Logs:** `/mnt/us/datapad/logs/datapad.log` and `watchdog.log` (rotated to `.1` past ~1 MB). Cache: `/mnt/us/datapad/cache/`.
