@@ -2,8 +2,9 @@ mod common;
 
 use common::{center, hash, ids, idx_feed, tab_input, L, P};
 use ui::{
-    bookshelf_index, dashboard, hit_test, reading_index, BarNav, Fonts, Frame, IndexMarks,
-    ItemLayout, QueueId, Setting, Target,
+    bookshelf_index, dashboard, hit_test, reading_index, reading_index_clamp_page,
+    reading_index_page_of, BarNav, Feed, Fonts, Frame, IndexMarks, ItemLayout, QueueId, Setting,
+    Target,
 };
 
 // ---- WP-4: queue index, Bookshelf, reader control bar, Settings ----
@@ -311,5 +312,50 @@ fn dashboard_render_time() {
             std::hint::black_box(dashboard(&f, &input, o));
         }
         println!("dashboard {o:?}: {:?} per frame", t.elapsed() / n);
+    }
+}
+
+#[test]
+fn index_page_of_matches_the_rendered_paging_without_drawing() {
+    let f = Fonts::embedded();
+    // Mixed one- and two-line titles, so pages hold different row counts.
+    let mut feed = idx_feed(90);
+    if let Feed::Fresh(c) = &mut feed {
+        for (i, e) in c.value.items.iter_mut().enumerate() {
+            if i % 3 == 0 {
+                e.title = format!("Short {i}");
+            }
+        }
+    }
+    let read = ids(&["item-4", "item-9", "item-30"]);
+    let marks = IndexMarks {
+        read: read.clone(),
+        ..IndexMarks::default()
+    };
+    for o in [P, L] {
+        for q in [None, Some(QueueId::Today), Some(QueueId::Backlog)] {
+            let pages = reading_index(&f, &feed, q, 0, o, &marks).pages;
+            assert!(pages > 1, "{q:?} {o:?} spans pages");
+            for p in 0..pages {
+                for id in rows_of(&reading_index(&f, &feed, q, p, o, &marks)) {
+                    assert_eq!(
+                        reading_index_page_of(&f, &feed, q, o, &read, &id),
+                        Some(p),
+                        "{id} {q:?} {o:?}"
+                    );
+                }
+            }
+            // A read or unlisted id is not found; the stored page is clamped to the count.
+            for id in ["item-9", "nope"] {
+                assert_eq!(reading_index_page_of(&f, &feed, q, o, &read, id), None);
+            }
+            for want in 0..pages + 3 {
+                assert_eq!(
+                    reading_index_clamp_page(&f, &feed, q, o, &read, want),
+                    want.min(pages - 1),
+                    "{q:?} {o:?} page {want}"
+                );
+            }
+        }
     }
 }

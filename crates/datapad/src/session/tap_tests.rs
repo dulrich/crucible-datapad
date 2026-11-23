@@ -649,3 +649,35 @@ fn next_prev_from_the_dashboard_keeps_the_origin() {
     s.on_tap(Some(&Target::Back), now, wall, no_drain);
     assert_eq!(s.view, View::Dashboard);
 }
+
+#[test]
+fn back_after_mark_read_returns_to_the_opening_index_page() {
+    let mut t = session("backread");
+    let s = &mut t.s;
+    let (now, wall) = (Instant::now(), now_secs());
+    let n = 200;
+    cache_index(s, n, |_| None);
+    // Open the first row of index page 3.
+    s.view = View::Index {
+        queue: QueueId::Backlog,
+        page: 3,
+    };
+    s.render(wall);
+    let id = s.visible_rows()[0].clone();
+    cache_item(s, &id);
+    s.on_tap(Some(&Target::ReadingRow(id.clone())), now, wall, no_drain);
+    assert_eq!(item_id(s), id);
+    // Marked read, the item leaves the index: Back falls back to page 3 (where its old
+    // neighbours now are), found from layout rather than by drawing every page.
+    s.on_tap(Some(&Target::MarkRead), now, wall, no_drain);
+    s.on_tap(Some(&Target::Back), now, wall, no_drain);
+    assert_eq!(
+        s.view,
+        View::Index {
+            queue: QueueId::Backlog,
+            page: 3
+        }
+    );
+    s.render(wall);
+    assert!(!s.visible_rows().contains(&id), "read item hidden");
+}

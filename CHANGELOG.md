@@ -5,6 +5,7 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 ## Unreleased
 
 - datapad-feed: a newly clipped note reaches Today, Works and Backlog again once Backlog holds over 1000 unread notes. Backlog was cut to 1000 before it was sorted newest-first (so the newest clip was the one dropped), and the merged list was then cut with Backlog first, crowding out Today- and Works-only notes. The cap now applies once, after sorting, and always keeps every Today and Works item.
+- datapad: Back from a note opened from a queue list no longer freezes the device after the note is marked read (about a minute in a 1000-item Backlog). The list page to return to is now worked out from the row layout instead of drawing every page while looking for a row that is no longer listed.
 
 ## 0.9.0 — 2026-11-18
 

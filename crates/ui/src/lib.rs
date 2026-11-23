@@ -28,8 +28,8 @@ pub use feeds::models::{
 };
 pub use gauge::BurnStyle;
 pub use reader::{
-    bookshelf_index, note_page, parse_pgm, reading_index, toc_index, BarNav, Gray, IndexMarks,
-    ItemLayout,
+    bookshelf_index, note_page, parse_pgm, reading_index, reading_index_clamp_page,
+    reading_index_page_of, toc_index, BarNav, Gray, IndexMarks, ItemLayout,
 };
 pub use settings::{settings, SettingsInput};
 pub use text::{Fonts, UnsupportedGlyphs, Weight};

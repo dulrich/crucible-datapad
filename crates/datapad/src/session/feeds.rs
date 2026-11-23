@@ -141,17 +141,24 @@ impl Session {
         fallback: usize,
         now: u64,
     ) -> usize {
-        let pages = self.index_frame(queue, 0, now).pages;
-        for p in 0..pages {
-            let f = self.index_frame(queue, p, now);
-            if f.targets
-                .iter()
-                .any(|(_, t)| matches!(t, Target::ReadingRow(r) if r == id))
-            {
-                return p;
-            }
+        // Layout only: drawing every page to find the row took ~0.5 s a page on the device, and
+        // the whole queue when the id is not listed (a minute for a 1000-item Backlog).
+        if queue == QueueId::Bookshelf {
+            return fallback.min(self.index_frame(queue, 0, now).pages.max(1) - 1);
         }
-        fallback.min(pages.max(1) - 1)
+        let feed = self.reading_feed(now);
+        let read = self.read_set();
+        ui::reading_index_page_of(&self.fonts, &feed, Some(queue), self.orientation, &read, id)
+            .unwrap_or_else(|| {
+                ui::reading_index_clamp_page(
+                    &self.fonts,
+                    &feed,
+                    Some(queue),
+                    self.orientation,
+                    &read,
+                    fallback,
+                )
+            })
     }
 
     pub(super) fn settings_input(&self) -> SettingsInput {

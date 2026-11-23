@@ -36,6 +36,9 @@ pub use chrome::BarNav;
 use chrome::*;
 pub use item::{note_page, ItemLayout};
 use layout::*;
-pub use lists::{bookshelf_index, reading_index, toc_index, IndexMarks};
+pub use lists::{
+    bookshelf_index, reading_index, reading_index_clamp_page, reading_index_page_of, toc_index,
+    IndexMarks,
+};
 use pgm::*;
 pub use pgm::{parse_pgm, Gray};

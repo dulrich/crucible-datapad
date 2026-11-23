@@ -86,6 +86,16 @@ pub(super) fn paged_list(
     c.finish(Vec::new(), count)
 }
 
+/// An index row title's wrapped lines (the row shows at most 2).
+fn wrap_title(fonts: &Fonts, title: &str) -> Vec<String> {
+    fonts.wrap(Weight::Bold, title, 34.0, TITLE_W)
+}
+
+/// An index row's height from its wrapped title: one or two title lines.
+fn title_row_h(g: Geo, lines: &[String]) -> i32 {
+    g.row_h() - TITLE_LINE * (2 - lines.len().clamp(1, 2) as i32)
+}
+
 /// The paginated index frame shared by the reading queues and the Bookshelf.
 pub(super) fn index_frame(
     fonts: &Fonts,
@@ -99,12 +109,9 @@ pub(super) fn index_frame(
     // Titles wrap once: their line count (1 or 2 shown) sets each row's height and the paging.
     let titles: Vec<Vec<String>> = rows_in
         .iter()
-        .map(|e| fonts.wrap(Weight::Bold, &e.title, 34.0, TITLE_W))
+        .map(|e| wrap_title(fonts, &e.title))
         .collect();
-    let heights: Vec<i32> = titles
-        .iter()
-        .map(|l| g.row_h() - TITLE_LINE * (2 - l.len().clamp(1, 2) as i32))
-        .collect();
+    let heights: Vec<i32> = titles.iter().map(|l| title_row_h(g, l)).collect();
     paged_list(
         fonts,
         orientation,
@@ -170,6 +177,63 @@ pub struct IndexMarks {
     pub progress: HashMap<String, u8>,
 }
 
+/// The entries [`reading_index`] lists, in order: the queue's (or every) entry minus `read`.
+fn index_entries<'a>(
+    feed: &'a Feed<ReadingIndex>,
+    queue: Option<QueueId>,
+    read: &HashSet<String>,
+) -> Vec<&'a ReadingEntry> {
+    let all: Vec<&ReadingEntry> = match (feed.value(), queue) {
+        (None, _) | (Some(_), Some(QueueId::Bookshelf)) => Vec::new(),
+        (Some(i), None) => i.items.iter().collect(),
+        (Some(i), Some(q)) => queue_entries(i, q),
+    };
+    all.into_iter().filter(|e| !read.contains(&e.id)).collect()
+}
+
+/// The [`reading_index`] page that lists `id`, from layout alone (no frame is drawn): the same
+/// filter and the same row heights, so it matches the rendered paging. `None` when `id` is not
+/// listed (marked read, or refreshed away). Only the titles up to `id` are wrapped.
+pub fn reading_index_page_of(
+    fonts: &Fonts,
+    feed: &Feed<ReadingIndex>,
+    queue: Option<QueueId>,
+    orientation: Orientation,
+    read: &HashSet<String>,
+    id: &str,
+) -> Option<usize> {
+    let entries = index_entries(feed, queue, read);
+    let k = entries.iter().position(|e| e.id == id)?;
+    let g = Geo::new(orientation);
+    let heights: Vec<i32> = entries[..=k]
+        .iter()
+        .map(|e| title_row_h(g, &wrap_title(fonts, &e.title)))
+        .collect();
+    // A page's start depends only on the rows before it, so the prefix pages exactly as the whole.
+    Some(row_pages(g, &heights).len() - 1)
+}
+
+/// `page` clamped to the [`reading_index`] page count, from layout alone. Titles are wrapped only
+/// until page `page` is known to exist.
+pub fn reading_index_clamp_page(
+    fonts: &Fonts,
+    feed: &Feed<ReadingIndex>,
+    queue: Option<QueueId>,
+    orientation: Orientation,
+    read: &HashSet<String>,
+    page: usize,
+) -> usize {
+    let g = Geo::new(orientation);
+    let mut heights = Vec::new();
+    for e in index_entries(feed, queue, read) {
+        heights.push(title_row_h(g, &wrap_title(fonts, &e.title)));
+        if row_pages(g, &heights).len() > page {
+            return page;
+        }
+    }
+    row_pages(g, &heights).len() - 1
+}
+
 /// The reading index: one paginated list of items (title, publication, minutes).
 /// `queue` `None` lists every entry under "Reading queue"; `Some(q)` lists that queue's entries
 /// ([`queue_entries`]) under "<Queue> · N" (the Bookshelf has no index entries, so it renders an
@@ -186,14 +250,8 @@ pub fn reading_index(
     orientation: Orientation,
     marks: &IndexMarks,
 ) -> Frame {
-    let all: Vec<&ReadingEntry> = match (feed.value(), queue) {
-        (None, _) | (Some(_), Some(QueueId::Bookshelf)) => Vec::new(),
-        (Some(i), None) => i.items.iter().collect(),
-        (Some(i), Some(q)) => queue_entries(i, q),
-    };
-    let rows: Vec<IdxRow> = all
+    let rows: Vec<IdxRow> = index_entries(feed, queue, &marks.read)
         .into_iter()
-        .filter(|e| !marks.read.contains(&e.id))
         .map(|e| {
             let mut meta = index_meta(e.publication.as_deref(), e.minutes, e.date.as_deref());
             if let Some(p) = marks.progress.get(&e.id) {
