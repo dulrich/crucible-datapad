@@ -85,7 +85,7 @@ fn strip_controls_are_fingertip_size_inside_the_frame_and_disjoint() {
             let strip: Vec<_> = fr
                 .targets
                 .iter()
-                .filter(|(r, t)| (is_cluster(t) || *t == Target::Home) && r.y < 115)
+                .filter(|(r, t)| (is_cluster(t) || *t == Target::Home) && r.y < 111)
                 .collect();
             assert!(strip.len() >= 5);
             for (i, (r, t)) in strip.iter().enumerate() {
@@ -190,7 +190,7 @@ fn dashboard_strip_text_changes_stay_inside_dynamic_rects() {
         for y in 0..h {
             for x in 0..w {
                 // The clock also moves the sun and moon below the strip (a full redraw's business).
-                if y < 115 && a.surface.pixel(x, y) != b.surface.pixel(x, y) {
+                if y < 111 && a.surface.pixel(x, y) != b.surface.pixel(x, y) {
                     changed += 1;
                     assert!(
                         a.dynamic.iter().any(|r| r.contains(x as i32, y as i32)),
@@ -202,7 +202,7 @@ fn dashboard_strip_text_changes_stay_inside_dynamic_rects() {
         assert!(changed > 0);
         // The dynamic rects stay inside the strip and clear of its controls.
         for d in &a.dynamic {
-            assert!(d.y + d.h as i32 <= 112, "{o:?} {d:?}");
+            assert!(d.y + d.h as i32 <= 108, "{o:?} {d:?}");
             for (r, t) in a
                 .targets
                 .iter()

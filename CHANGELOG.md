@@ -4,6 +4,10 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.10.3 — 2026-11-22
+
+- datapad: the gap between the top strip's buttons and the line under them is 12 px instead of 16, so it matches how the other gaps look on the device. The strip is 4 px shorter.
+
 ## 0.10.2 — 2026-11-22
 
 Fixes from the second device check.

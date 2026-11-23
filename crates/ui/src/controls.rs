@@ -137,15 +137,18 @@ pub(crate) fn refresh_button(s: &mut Surface, width: i32, busy: bool) -> Vec<(Re
 // ---- the shared top strip ----
 
 /// Height of the top strip (a 3 px rule closes it).
-pub(crate) const TOP_STRIP_H: i32 = STRIP_BTN_Y + STRIP_BTN + STRIP_PAD + 3;
+pub(crate) const TOP_STRIP_H: i32 = STRIP_BTN_Y + STRIP_BTN + STRIP_PAD_BELOW + 3;
 /// Side of every strip control (touch size).
 pub(crate) const STRIP_BTN: i32 = 80;
 /// Strip control top.
 const STRIP_BTN_Y: i32 = STRIP_PAD;
 /// Distance of the cluster's right edge from the frame's right edge.
 const STRIP_EDGE: i32 = STRIP_PAD;
-/// Equal padding around the strip's buttons: above, at each side, and below to the rule.
+/// Padding around the strip's buttons: above and at each side.
 const STRIP_PAD: i32 = 16;
+/// Padding below the buttons, to the rule. Smaller than `STRIP_PAD`: on the device the bezel
+/// hides part of the top and side gaps, and a 16 px gap down to the black rule looked larger.
+const STRIP_PAD_BELOW: i32 = 12;
 const STRIP_GAP: i32 = 14;
 /// Width of the cluster `light segments | rotate | gear`.
 const CLUSTER_W: i32 = SEG_W * LIGHT_SEGMENTS as i32 + 2 * (STRIP_GAP + STRIP_BTN);

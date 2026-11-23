@@ -18,8 +18,8 @@ fn goldens() {
         let (w, h) = fr.size();
         // Full-bleed gallery images legitimately ink the margins.
         let h = if n.starts_with("away-gallery") { 0 } else { h };
-        // The top strip (115 px) sits 16 px from the edges, inside the margin band.
-        for y in 115.min(h)..h {
+        // The top strip (111 px) sits 16 px from the edges, inside the margin band.
+        for y in 111.min(h)..h {
             for x in (0..32).chain(w - 32..w) {
                 assert_eq!(sf.pixel(x, y), Some(255), "{n}: ink in margin at ({x},{y})");
             }
@@ -83,7 +83,7 @@ fn dashboard_hit_testing() {
     assert_eq!((fr.surface.width(), fr.surface.height()), (WIDTH, HEIGHT));
     // A tap in the top-left exit zone reaches the clock card; only the hold exits.
     assert_eq!(hit_test(&fr, 0, 0), Some(Target::Card(CardId::Clock)));
-    assert_eq!(hit_test(&fr, 159, 110), Some(Target::Card(CardId::Clock)));
+    assert_eq!(hit_test(&fr, 159, 105), Some(Target::Card(CardId::Clock)));
     assert_eq!(hit_test(&fr, 1071, 0), None);
     for want in [CardId::Clock, CardId::Weather, CardId::TokenBurn] {
         let (r, _) = fr
@@ -98,7 +98,7 @@ fn dashboard_hit_testing() {
     // The dynamic rects (clock and date line, status line) sit in the top strip, left of the cluster.
     assert!(!fr.dynamic.is_empty());
     for d in &fr.dynamic {
-        assert!(d.x + d.w as i32 <= 616 && d.y + d.h as i32 <= 115, "{d:?}");
+        assert!(d.x + d.w as i32 <= 616 && d.y + d.h as i32 <= 111, "{d:?}");
     }
 }
 
@@ -353,7 +353,7 @@ fn landscape_exit_is_logical_top_left() {
     let f = Fonts::embedded();
     let fr = dashboard(&f, &common::dashboard_input(Some(30)), L);
     assert_eq!(hit_test(&fr, 0, 0), Some(Target::Card(CardId::Clock)));
-    assert_eq!(hit_test(&fr, 159, 110), Some(Target::Card(CardId::Clock)));
+    assert_eq!(hit_test(&fr, 159, 105), Some(Target::Card(CardId::Clock)));
     assert_ne!(hit_test(&fr, 1447, 0), Some(Target::Exit));
     let it = reading_item(&f, &common::item("x", 20), 0, L);
     assert_eq!(hit_test(&it, 100, 80), Some(Target::ShowControls));
