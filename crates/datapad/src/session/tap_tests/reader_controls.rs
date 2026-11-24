@@ -592,10 +592,9 @@ fn late_image_reflow_keeps_the_shown_state_and_the_text_position() {
 fn a_slow_light_write_does_not_delay_the_next_tap() {
     use crate::effects::tests::kit;
     use std::time::Duration;
-    let mut t = session("slowlight");
-    let s = &mut t.s;
     let k = kit();
-    s.fx = Box::new(k.w);
+    let mut t = session_with_fx("slowlight", Box::new(k.w));
+    let s = &mut t.s;
     // The first light write blocks on the gate; the second tap is handled while it is in flight.
     tap(s, Target::Light(2));
     assert!(k.started.recv_timeout(Duration::from_secs(5)).is_ok());
@@ -615,4 +614,25 @@ fn a_slow_light_write_does_not_delay_the_next_tap() {
         calls[calls.len() - 2..],
         ["set flIntensity 0", "backlight off"]
     );
+}
+
+#[test]
+fn effects_results_reach_the_session_only_as_fx_done() {
+    use crate::effects::tests::Inline;
+    use crate::sysops::tests::Fake;
+    use std::sync::Arc;
+    let fx = Inline::new(Fake {
+        values: vec![("battLevel", "64")],
+        ..Fake::default()
+    });
+    let done = Arc::clone(&fx.done);
+    let mut t = session_with_fx("fxdone", Box::new(fx));
+    t.fx_done = done;
+    t.s.request_battery();
+    tap(&mut t.s, Target::Light(2));
+    assert_eq!(t.s.battery, None, "nothing lands before delivery");
+    assert_eq!(t.fx_done.lock().unwrap().len(), 2);
+    t.drain_fx();
+    assert_eq!(t.s.battery, Some(64));
+    assert!(t.fx_done.lock().unwrap().is_empty());
 }

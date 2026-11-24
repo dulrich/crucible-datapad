@@ -367,9 +367,16 @@ impl Prefs {
             .unwrap_or_default()
     }
 
+    /// The after-prev/next choice in force (default stay shown).
+    pub fn after_nav(&self) -> ui::AfterNav {
+        self.after_nav
+            .and_then(ui::AfterNav::from_index)
+            .unwrap_or_default()
+    }
+
     /// The after-prev/next choice in force: an index into `ui::AFTER_NAV` (0 stay shown).
     pub fn after_nav_preset(&self) -> u8 {
-        self.after_nav.unwrap_or(0)
+        self.after_nav().index()
     }
 
     /// Dashboard density in force.

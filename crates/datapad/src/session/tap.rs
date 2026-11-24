@@ -1,16 +1,15 @@
 //! Tap dispatch: the view-specific tap handlers and Settings changes.
 
 use crate::coalesce;
-use crate::config::{AwayMode, UsbMode};
+use crate::config::AwayMode;
 use crate::event_loop::After;
 use crate::logf;
 use crate::net;
 use crate::sched::Wave;
 use crate::session::{Draw, NetCmd, Req, Resume, Session};
 use crate::view::{is_stale, Origin, View};
-use screen::Orientation;
 use std::time::Instant;
-use ui::{QueueId, Setting, Target, AUTO_AWAY_CHOICES_MIN, REFRESH_CHOICES_MIN};
+use ui::{QueueId, Setting, Target};
 
 /// What a tap redraws: nothing, the whole frame (with its wave, and whether it turned a page), the
 /// reader-controls overlay, or only the search rects. `on_tap` maps it to a [`Draw`] in one place.
@@ -154,7 +153,7 @@ impl Session {
                 Redraw::None
             }
             Target::Light(i) if *i <= 2 => {
-                self.light.select(self.fx.as_mut(), self.ops.as_mut(), *i);
+                self.light.select(self.fx.as_mut(), *i);
                 self.persist();
                 Redraw::NAV
             }
@@ -206,48 +205,31 @@ impl Session {
         })
     }
 
-    /// A Settings control: validate its index (one no control produces changes nothing and draws
-    /// nothing), set, persist, and the wave to redraw with. Orientation rotates.
+    /// A Settings control: set, persist, and the wave to redraw with. Orientation rotates (the
+    /// orientation in force is no change and draws nothing).
     fn apply(&mut self, s: Setting) -> Option<Wave> {
         match s {
-            Setting::Orientation(i) => {
-                // The orientation in force is no change.
-                let to = i <= 1 && (i == 1) != (self.orientation == Orientation::Landscape);
-                return to.then(|| self.rotate());
+            Setting::Orientation(o) => {
+                return (o != self.orientation).then(|| self.rotate());
             }
-            Setting::ReaderSize(i) if usize::from(i) < ui::READER_SIZES.len() => {
+            Setting::ReaderSize(v) => {
                 self.hold();
-                self.prefs.reader_size = Some(i);
+                self.prefs.reader_size = Some(v.index());
                 self.drop_layouts();
             }
-            Setting::Density(i) if usize::from(i) < ui::DENSITIES.len() => {
-                self.prefs.density = Some(i);
-            }
-            Setting::Refresh(i) if usize::from(i) < REFRESH_CHOICES_MIN.len() => {
-                self.prefs.refresh_min = Some(REFRESH_CHOICES_MIN[usize::from(i)]);
+            Setting::Density(v) => self.prefs.density = Some(v.index()),
+            Setting::Refresh(min) => {
+                self.prefs.refresh_min = Some(min);
                 self.sched.set_refresh_secs(self.sched_refresh_secs());
             }
             // In force at once: the tick reads the pref.
-            Setting::AutoAway(i) if usize::from(i) < AUTO_AWAY_CHOICES_MIN.len() => {
-                self.prefs.auto_away_min = Some(AUTO_AWAY_CHOICES_MIN[usize::from(i)]);
-            }
+            Setting::AutoAway(min) => self.prefs.auto_away_min = Some(min),
             Setting::Suspend(on) => self.prefs.suspend = Some(on),
-            Setting::BurnStyle(i) if ui::BurnStyle::from_index(i).is_some() => {
-                self.prefs.burn_style = Some(i);
-            }
-            // Persisted only: the running session keeps the mode it launched with.
+            Setting::BurnStyle(v) => self.prefs.burn_style = Some(v.index()),
             // Stored and shown; a prev/next step on an item or book follows it.
-            Setting::AfterNav(i) if usize::from(i) < ui::AFTER_NAV.len() => {
-                self.prefs.after_nav = Some(i);
-            }
-            Setting::UsbMode(i) if i <= 1 => {
-                self.prefs.usb_mode = Some(if i == 1 {
-                    UsbMode::Handback
-                } else {
-                    UsbMode::Button
-                });
-            }
-            _ => return None,
+            Setting::AfterNav(v) => self.prefs.after_nav = Some(v.index()),
+            // Persisted only: the running session keeps the mode it launched with.
+            Setting::UsbMode(m) => self.prefs.usb_mode = Some(m),
         }
         self.persist();
         Some(Wave::Nav)
@@ -418,7 +400,7 @@ impl Session {
                 match to {
                     Some(sec) if self.set_section(sec, None, 0) => {
                         self.policy.view_changed();
-                        self.controls = self.prefs.after_nav_preset() == 0;
+                        self.controls = self.prefs.after_nav().shows_controls();
                     }
                     _ => {
                         logf!("book nav: no such section");
@@ -546,7 +528,7 @@ impl Session {
                         if self.pending.as_deref() == Some(id.as_str()) {
                             self.pending_nav = Some(id);
                         } else {
-                            self.controls = self.prefs.after_nav_preset() == 0;
+                            self.controls = self.prefs.after_nav().shows_controls();
                         }
                     }
                     Redraw::nav(w)

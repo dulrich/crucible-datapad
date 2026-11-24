@@ -69,35 +69,23 @@ pub fn log_light(r: &LightReport) {
     }
 }
 
-/// The effects interface the session uses. `ops` is the session's own; only the inline executor
-/// uses it (the worker owns its ops).
+/// The effects interface the session uses. The executor owns its ops; every result arrives later
+/// as an [`FxDone`] (the session's [`crate::session::Session::on_fx`]).
 pub trait Effects {
-    /// Set the light to `level` (sysfs off too on `away` or level 0). Returns at once on the worker.
-    fn light(&mut self, ops: &mut dyn SystemOps, away: bool, level: u8);
-    /// Request a fresh battery read. The inline executor answers at once (`Some`); the worker answers
-    /// later with [`FxDone::Battery`] and returns `None`.
-    fn battery(&mut self, ops: &mut dyn SystemOps) -> Option<Option<u8>>;
+    /// Set the light to `level` (sysfs off too on `away` or level 0). Returns at once.
+    fn light(&mut self, away: bool, level: u8);
+    /// Request a fresh battery read; it arrives as [`FxDone::Battery`].
+    fn battery(&mut self);
     /// No light write is pending or in flight.
     fn light_idle(&self) -> bool;
     /// Start nothing further, drop anything pending, wait for the call in flight.
     fn close(&mut self);
 }
 
-/// Runs every effect at once on the caller's thread with the session's ops (tests).
-#[derive(Debug, Default)]
-pub struct Inline;
-
-impl Effects for Inline {
-    fn light(&mut self, ops: &mut dyn SystemOps, away: bool, level: u8) {
-        crate::sysops::apply_away_light(ops, true, away, level);
-    }
-    fn battery(&mut self, ops: &mut dyn SystemOps) -> Option<Option<u8>> {
-        Some(read_battery(ops))
-    }
-    fn light_idle(&self) -> bool {
-        true
-    }
-    fn close(&mut self) {}
+/// One worker job.
+enum Job {
+    Light { away: bool, level: u8 },
+    Battery,
 }
 
 #[derive(Default)]
@@ -202,18 +190,21 @@ impl Worker {
                         if let Some(l) = g.light.take() {
                             g.light_running = true;
                             g.running = true;
-                            break Ok(l);
+                            break Job::Light {
+                                away: l.0,
+                                level: l.1,
+                            };
                         }
                         if std::mem::take(&mut g.battery) {
                             g.running = true;
-                            break Err(());
+                            break Job::Battery;
                         }
                         g = sh.cv.wait(g).unwrap_or_else(|p| p.into_inner());
                     }
                 };
                 let out = match job {
-                    Ok((away, level)) => FxDone::Light(write_light(&mut ops, away, level)),
-                    Err(()) => FxDone::Battery(read_battery(&mut ops)),
+                    Job::Light { away, level } => FxDone::Light(write_light(&mut ops, away, level)),
+                    Job::Battery => FxDone::Battery(read_battery(&mut ops)),
                 };
                 {
                     let mut g = sh.lock();
@@ -235,20 +226,19 @@ impl Worker {
 }
 
 impl Effects for Worker {
-    fn light(&mut self, _: &mut dyn SystemOps, away: bool, level: u8) {
+    fn light(&mut self, away: bool, level: u8) {
         let mut g = self.shared.lock();
         if !g.closed {
             g.light = Some((away, level));
             self.shared.cv.notify_all();
         }
     }
-    fn battery(&mut self, _: &mut dyn SystemOps) -> Option<Option<u8>> {
+    fn battery(&mut self) {
         let mut g = self.shared.lock();
         if !g.closed {
             g.battery = true;
             self.shared.cv.notify_all();
         }
-        None
     }
     fn light_idle(&self) -> bool {
         let g = self.shared.lock();
@@ -272,6 +262,37 @@ impl Drop for Worker {
 pub(crate) mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    /// Runs every effect at once on the caller's thread with its own ops, queueing each result for
+    /// the test to drain into `on_fx` (deterministic, no thread).
+    pub(crate) struct Inline<O> {
+        pub ops: O,
+        pub done: Arc<Mutex<Vec<FxDone>>>,
+    }
+
+    impl<O> Inline<O> {
+        pub(crate) fn new(ops: O) -> Inline<O> {
+            Inline {
+                ops,
+                done: Arc::default(),
+            }
+        }
+    }
+
+    impl<O: SystemOps> Effects for Inline<O> {
+        fn light(&mut self, away: bool, level: u8) {
+            let r = write_light(&mut self.ops, away, level);
+            self.done.lock().unwrap().push(FxDone::Light(r));
+        }
+        fn battery(&mut self) {
+            let b = read_battery(&mut self.ops);
+            self.done.lock().unwrap().push(FxDone::Battery(b));
+        }
+        fn light_idle(&self) -> bool {
+            true
+        }
+        fn close(&mut self) {}
+    }
 
     /// Fake ops for the worker thread: every `flIntensity` write and `battLevel` read records its
     /// value, then (when gated) blocks until the test releases one permit.
@@ -367,18 +388,13 @@ pub(crate) mod tests {
 
     const WAIT: Duration = Duration::from_secs(5);
 
-    fn no_ops() -> crate::sysops::tests::Fake {
-        crate::sysops::tests::Fake::default()
-    }
-
     #[test]
     fn latest_light_wins_while_a_call_is_in_flight() {
         let mut k = kit();
-        let mut o = no_ops();
-        k.w.light(&mut o, false, 5);
+        k.w.light(false, 5);
         assert_eq!(k.started.recv_timeout(WAIT), Ok(5));
         for l in [6, 7, 0] {
-            k.w.light(&mut o, false, l);
+            k.w.light(false, l);
         }
         assert!(!k.w.light_idle());
         k.release.send(()).unwrap();
@@ -401,11 +417,10 @@ pub(crate) mod tests {
     #[test]
     fn close_waits_for_the_call_in_flight_and_starts_nothing_after() {
         let mut k = kit();
-        let mut o = no_ops();
-        k.w.light(&mut o, true, 0);
+        k.w.light(true, 0);
         assert_eq!(k.started.recv_timeout(WAIT), Ok(0));
-        k.w.light(&mut o, false, 9); // pending: dropped by the close
-        k.w.battery(&mut o);
+        k.w.light(false, 9); // pending: dropped by the close
+        k.w.battery();
         let release = k.release.clone();
         let closed = Arc::new(Mutex::new(false));
         let c2 = Arc::clone(&closed);
@@ -424,8 +439,8 @@ pub(crate) mod tests {
         );
         release.send(()).unwrap();
         h.join().unwrap();
-        k.w.light(&mut o, false, 3);
-        k.w.battery(&mut o);
+        k.w.light(false, 3);
+        k.w.battery();
         drop(k.w);
         assert_eq!(
             *k.calls.lock().unwrap(),
@@ -437,8 +452,7 @@ pub(crate) mod tests {
     #[test]
     fn battery_read_comes_back_as_a_result() {
         let mut k = kit();
-        let mut o = no_ops();
-        assert_eq!(k.w.battery(&mut o), None);
+        k.w.battery();
         assert_eq!(k.done.recv_timeout(WAIT), Ok(FxDone::Battery(Some(77))));
     }
 

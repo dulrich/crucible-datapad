@@ -197,18 +197,18 @@ fn settings_segments_emit_their_indices_in_both_orientations() {
     let expect: Vec<Target> = (0..5)
         .map(Target::AwayMode)
         .chain((0..3).map(Target::Light))
-        .chain((0..2).map(|i| Target::Set(Setting::Orientation(i))))
-        .chain((0..3).map(|i| Target::Set(Setting::ReaderSize(i))))
-        .chain((0..2).map(|i| Target::Set(Setting::Density(i))))
-        .chain((0..3).map(|i| Target::Set(Setting::BurnStyle(i))))
-        .chain((0..3).map(|i| Target::Set(Setting::Refresh(i))))
-        .chain((0..4).map(|i| Target::Set(Setting::AutoAway(i))))
+        .chain([P, L].map(|o| Target::Set(Setting::Orientation(o))))
+        .chain(ui::ReaderSize::ALL.map(|v| Target::Set(Setting::ReaderSize(v))))
+        .chain(ui::Density::ALL.map(|v| Target::Set(Setting::Density(v))))
+        .chain(ui::BurnStyle::ALL.map(|v| Target::Set(Setting::BurnStyle(v))))
+        .chain(ui::REFRESH_CHOICES_MIN.map(|m| Target::Set(Setting::Refresh(m))))
+        .chain(ui::AUTO_AWAY_CHOICES_MIN.map(|m| Target::Set(Setting::AutoAway(m))))
         .chain([
             Target::Set(Setting::Suspend(false)),
             Target::Set(Setting::Suspend(true)),
         ])
-        .chain((0..2).map(|i| Target::Set(Setting::UsbMode(i))))
-        .chain((0..2).map(|i| Target::Set(Setting::AfterNav(i))))
+        .chain(ui::UsbMode::ALL.map(|v| Target::Set(Setting::UsbMode(v))))
+        .chain(ui::AfterNav::ALL.map(|v| Target::Set(Setting::AfterNav(v))))
         .collect();
     for o in [P, L] {
         let fr = ui::settings(&f, &common::settings_input(), o);

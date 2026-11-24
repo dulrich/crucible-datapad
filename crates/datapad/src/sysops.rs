@@ -60,8 +60,9 @@ pub trait SystemOps {
     /// Whether the Wi-Fi driver is loaded (real: [`PROC_MODULES`]); an unreadable file counts as loaded.
     fn wifi_driver_loaded(&mut self) -> bool;
     /// The Bookshelf list query's raw output (real: [`crate::bookshelf::run_query`], read-only
-    /// `sqlite3` on `cc.db`). Fakes that never list books keep this default error.
-    fn books_query(&mut self) -> Result<String, String> {
+    /// `sqlite3` on `cc.db`); notes for the caller to log go to `diag`. Fakes that never list books
+    /// keep this default error.
+    fn books_query(&mut self, _diag: &mut Vec<String>) -> Result<String, String> {
         Err("books_query: not available".into())
     }
 }
@@ -113,19 +114,6 @@ fn snapshot_light(ops: &mut dyn SystemOps) -> bool {
             false
         }
     }
-}
-
-/// Light handling. With `ok`: sets `flIntensity` to `level`, then on away or at level 0 (the dark
-/// preset) also writes sysfs brightness 0 (fully dark; `flIntensity 0` alone leaves a faint glow); any
-/// other level's `flIntensity` write turns the light back on. Failures are logged, never fatal.
-/// Without `ok` (no valid snapshot) light control is off.
-pub fn apply_away_light(ops: &mut dyn SystemOps, ok: bool, away: bool, level: u8) {
-    if !ok {
-        logf!("light {level}: skipped (no valid snapshot, control off)");
-        return;
-    }
-    // The synchronous path ([`crate::effects::Inline`]); the session's worker uses the same write.
-    crate::effects::log_light(&crate::effects::write_light(ops, away, level));
 }
 
 /// Takeover, pinned order: remove any stale light snapshot → pillow disable → STOP awesome → [STOP volumd]
@@ -346,8 +334,8 @@ impl SystemOps for RealOps {
         }
     }
 
-    fn books_query(&mut self) -> Result<String, String> {
-        crate::bookshelf::run_query()
+    fn books_query(&mut self, diag: &mut Vec<String>) -> Result<String, String> {
+        crate::bookshelf::run_query(diag)
     }
 }
 
@@ -433,7 +421,7 @@ pub(crate) mod tests {
         fn wifi_driver_loaded(&mut self) -> bool {
             self.rec("wifi driver".into()).is_err() || self.driver_loaded
         }
-        fn books_query(&mut self) -> Result<String, String> {
+        fn books_query(&mut self, _: &mut Vec<String>) -> Result<String, String> {
             self.books.clone().ok_or_else(|| "no books".to_string())
         }
     }
@@ -619,7 +607,7 @@ pub(crate) mod tests {
     #[test]
     fn away_light_sets_intensity_then_backlight_off() {
         let mut f = Fake::default();
-        apply_away_light(&mut f, true, true, 0);
+        crate::effects::write_light(&mut f, true, 0);
         assert_eq!(
             f.calls,
             ["set com.lab126.powerd flIntensity 0", "backlight off"]
@@ -629,7 +617,7 @@ pub(crate) mod tests {
     #[test]
     fn level_zero_is_fully_off_when_not_away() {
         let mut f = Fake::default();
-        apply_away_light(&mut f, true, false, 0);
+        crate::effects::write_light(&mut f, false, 0);
         assert_eq!(
             f.calls,
             ["set com.lab126.powerd flIntensity 0", "backlight off"]
@@ -639,16 +627,8 @@ pub(crate) mod tests {
     #[test]
     fn back_light_sets_intensity_only() {
         let mut f = Fake::default();
-        apply_away_light(&mut f, true, false, 7);
+        crate::effects::write_light(&mut f, false, 7);
         assert_eq!(f.calls, ["set com.lab126.powerd flIntensity 7"]);
-    }
-
-    #[test]
-    fn light_without_snapshot_does_nothing() {
-        let mut f = Fake::default();
-        apply_away_light(&mut f, false, true, 0);
-        apply_away_light(&mut f, false, false, 7);
-        assert!(f.calls.is_empty());
     }
 
     #[test]
@@ -657,7 +637,7 @@ pub(crate) mod tests {
             fail: vec!["set com.lab126.powerd flIntensity 0".into()],
             ..Fake::default()
         };
-        apply_away_light(&mut f, true, true, 0);
+        crate::effects::write_light(&mut f, true, 0);
         assert_eq!(
             f.calls,
             ["set com.lab126.powerd flIntensity 0", "backlight off"]
@@ -668,7 +648,7 @@ pub(crate) mod tests {
     fn restore_after_away_undoes_dark_via_snapshot() {
         let mut f = Fake::lit("5");
         assert_eq!(takeover(&mut f, UsbMode::Handback), Ok(true));
-        apply_away_light(&mut f, true, true, 0);
+        crate::effects::write_light(&mut f, true, 0);
         f.calls.clear();
         assert!(restore(&mut f, &AtomicBool::new(false)));
         assert_eq!(f.calls, restore_with_light(5));

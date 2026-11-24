@@ -15,9 +15,9 @@ mod tick;
 
 use crate::books;
 use crate::books::BookStore;
-use crate::bookshelf::{NoShelf, ShelfResult, ShelfStart};
+use crate::bookshelf::{ShelfResult, ShelfStart};
 use crate::config::{AwayMode, Config};
-use crate::effects::{self, Effects, FxDone, Inline};
+use crate::effects::{self, Effects, FxDone};
 use crate::event_loop::After;
 use crate::light::Light;
 use crate::logf;
@@ -139,8 +139,7 @@ pub struct Session {
     pub orientation: Orientation,
     pub light: Light,
     pub ops: Box<dyn SystemOps>,
-    /// Light writes and battery reads: the effects worker in the session, [`Inline`] until
-    /// the event loop installs it (and in tests).
+    /// Light writes and battery reads: the effects worker (a test executor in tests).
     pub fx: Box<dyn Effects>,
     /// Mark-read outbox, shared with the network worker.
     pub outbox: Arc<Mutex<Outbox>>,
@@ -155,7 +154,7 @@ pub struct Session {
     pub books: Vec<ui::BookEntry>,
     /// The raw `cc.db` list, read at session start and refreshed by the off-loop read.
     cc_books: Vec<ui::BookEntry>,
-    /// Starts the off-loop `cc.db` read (the event loop installs the thread starter).
+    /// Starts the off-loop `cc.db` read (the event loop's thread starter; a recorder in tests).
     pub shelf: Box<dyn ShelfStart>,
     /// An off-loop `cc.db` read is running: its result has not arrived yet.
     pub shelf_pending: bool,
@@ -227,6 +226,14 @@ pub struct Session {
     last_input: f64,
 }
 
+/// The session's system seams, owned by the session: the synchronous ops, the effects executor
+/// and the off-loop Bookshelf starter.
+pub struct Sys {
+    pub ops: Box<dyn SystemOps>,
+    pub fx: Box<dyn Effects>,
+    pub shelf: Box<dyn ShelfStart>,
+}
+
 /// The config state path (a constant on the device; tests use a temp file).
 pub fn state_path() -> PathBuf {
     PathBuf::from(state::STATE_PATH)
@@ -238,10 +245,11 @@ impl Session {
         cache: Cache,
         state: &State,
         light: Light,
-        ops: Box<dyn SystemOps>,
+        sys: Sys,
         outbox: Arc<Mutex<Outbox>>,
         state_path: PathBuf,
     ) -> Session {
+        let Sys { ops, fx, shelf } = sys;
         let mut s = Session {
             cache,
             fonts: Fonts::embedded().with_unsupported(cfg.unsupported_glyphs),
@@ -257,14 +265,14 @@ impl Session {
             orientation: state.orientation,
             light,
             ops,
-            fx: Box::new(Inline),
+            fx,
             outbox,
             busy: false,
             pending: None,
             after: After::None,
             books: Vec::new(),
             cc_books: Vec::new(),
-            shelf: Box::new(NoShelf),
+            shelf,
             shelf_pending: false,
             store: BookStore::new(books::BOOKS_DIR),
             read: None,
@@ -300,8 +308,17 @@ impl Session {
     /// (Re)read the Bookshelf list on this thread (the session start); a failure empties the
     /// `cc.db` list, sets the note (when no index-only rows remain) and logs once.
     pub fn load_books(&mut self) {
-        let r = crate::bookshelf::load(self.ops.as_mut());
-        self.apply_books(r);
+        let ops = self.ops.as_mut();
+        let r = crate::bookshelf::load(&mut |d| ops.books_query(d), &mut std::thread::sleep);
+        self.take_shelf(r);
+    }
+
+    /// A finished `cc.db` read (session start or off-loop): log its notes, take the rows.
+    fn take_shelf(&mut self, r: ShelfResult) {
+        for d in &r.diag {
+            logf!("{d}");
+        }
+        self.apply_books(r.rows);
     }
 
     /// Take a `cc.db` read result: the success and failure handling of [`Session::load_books`].
@@ -341,11 +358,8 @@ impl Session {
     /// Bookshelf tab or list is showing, the rows or note changed, and the device is not away.
     pub fn on_shelf(&mut self, r: ShelfResult) -> Req {
         self.shelf_pending = false;
-        for d in &r.diag {
-            logf!("{d}");
-        }
         let before = (self.books.clone(), self.books_note.clone());
-        self.apply_books(r.rows);
+        self.take_shelf(r);
         let mut req = Req::default();
         let showing = match &self.view {
             View::Index { queue, .. } => *queue == QueueId::Bookshelf,
@@ -497,11 +511,10 @@ impl Session {
         }
     }
 
-    /// Ask for a fresh battery level; [`Session::battery`] keeps the last known one until it lands.
+    /// Ask for a fresh battery level; [`Session::battery`] keeps the last known one until it lands
+    /// (as an [`FxDone::Battery`]).
     pub fn request_battery(&mut self) {
-        if let Some(b) = self.fx.battery(self.ops.as_mut()) {
-            self.battery = b;
-        }
+        self.fx.battery();
     }
 
     /// Show `view`: the one place a view change also tells the redraw policy.

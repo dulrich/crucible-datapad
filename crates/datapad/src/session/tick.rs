@@ -73,7 +73,7 @@ impl Session {
     /// the away draw (see [`Session::drawn`]).
     fn toggle_away(&mut self, now: u64, by_press: bool) -> Req {
         let mut req = Req::default();
-        let step = self.light.power(self.fx.as_mut(), self.ops.as_mut());
+        let step = self.light.power(self.fx.as_mut());
         if self.light.away() {
             req.net.push(NetCmd::DropPrefetch);
         }
@@ -302,7 +302,12 @@ mod tests {
 
     #[test]
     fn post_resume_press_is_fresh_and_exits_away_once() {
-        use crate::suspend::{Suspender, AWAY_GRACE, DRIVER_MARGIN};
+        use crate::suspend::{Idle, Suspender, AWAY_GRACE, DRIVER_MARGIN};
+        const IDLE: Idle = Idle {
+            quiet: true,
+            net: true,
+            light: true,
+        };
         use crate::view::is_stale;
         let mut t = session("resume");
         let s = &mut t.s;
@@ -317,30 +322,14 @@ mod tests {
         z.track(s.light.away(), t0, 0, s.battery);
         // The driver reads unloaded: seen once, then asleep after the teardown margin.
         let seen = t0 + AWAY_GRACE;
-        assert!(!z.step(s.ops.as_mut(), true, true, true, seen, &|| 0, &|| {}));
-        assert!(z.step(
-            s.ops.as_mut(),
-            true,
-            true,
-            true,
-            seen + DRIVER_MARGIN,
-            &|| 0,
-            &|| {}
-        ));
+        assert!(!z.step(s.ops.as_mut(), IDLE, seen, &|| 0, &|| {}));
+        assert!(z.step(s.ops.as_mut(), IDLE, seen + DRIVER_MARGIN, &|| 0, &|| {}));
         let press = Instant::now();
         assert!(!is_stale(s.power_quiet, press), "the wake press is fresh");
         s.on_power(0);
         assert!(!s.light.away(), "one press exits away");
         z.track(s.light.away(), press, 0, s.battery);
-        assert!(!z.step(
-            s.ops.as_mut(),
-            true,
-            true,
-            true,
-            press + AWAY_GRACE,
-            &|| 0,
-            &|| {}
-        ));
+        assert!(!z.step(s.ops.as_mut(), IDLE, press + AWAY_GRACE, &|| 0, &|| {}));
     }
 
     #[test]
@@ -460,7 +449,7 @@ mod tests {
         s.on_power_source(true, 1000, 0.0);
         s.busy = false;
         s.on_tap(
-            Some(&Target::Set(Setting::Refresh(2))),
+            Some(&Target::Set(Setting::Refresh(60))),
             Instant::now(),
             1000,
             no_drain,

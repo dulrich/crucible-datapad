@@ -5,7 +5,6 @@ use std::time::Duration;
 use ui::BookEntry;
 
 use crate::bookshelf::{BUSY_TIMEOUT_MS, DB, LOCK_ATTEMPTS, LOCK_RETRY_GAP, MIMES, QUERY, SQLITE};
-use crate::sysops::SystemOps;
 
 // ---- list -------------------------------------------------------------------------------------
 
@@ -37,18 +36,9 @@ pub fn is_locked(err: &str) -> bool {
     e.contains("database is locked") || e.contains("exit status: 5")
 }
 
-/// `RealOps::books_query`: run the query read-only, falling back once (never a writable open).
-pub fn run_query() -> Result<String, String> {
-    let mut diag = Vec::new();
-    let r = run_query_diag(&mut diag);
-    for d in diag {
-        crate::logf!("{d}");
-    }
-    r
-}
-
-/// [`run_query`] without logging: the fallback note is pushed to `diag` for the caller to log.
-pub fn run_query_diag(diag: &mut Vec<String>) -> Result<String, String> {
+/// `RealOps::books_query`: run the query read-only, falling back once (never a writable open). The
+/// fallback note is pushed to `diag` for the caller to log.
+pub fn run_query(diag: &mut Vec<String>) -> Result<String, String> {
     let once = |fallback: bool| {
         std::process::Command::new(SQLITE)
             .args(sqlite_args(fallback))
@@ -131,36 +121,20 @@ pub fn parse(out: &str) -> Vec<BookEntry> {
         .collect()
 }
 
-/// Read the list through `ops`: the books, or the error (the session logs it once and shows a note).
+/// Read the list: the books (or the error, which the session logs once and shows as a note) and
+/// the notes for the caller to log (`query` may push its own; each locked attempt adds one line).
 /// A locked database is retried up to [`LOCK_ATTEMPTS`] times (each query also waits
-/// [`BUSY_TIMEOUT_MS`] inside sqlite3).
-pub fn load(ops: &mut dyn SystemOps) -> Result<Vec<BookEntry>, String> {
-    load_with(ops, &mut std::thread::sleep)
-}
-
-pub fn load_with(
-    ops: &mut dyn SystemOps,
-    sleep: &mut dyn FnMut(Duration),
-) -> Result<Vec<BookEntry>, String> {
-    let mut diag = Vec::new();
-    let r = load_diag(&mut |_| ops.books_query(), sleep, &mut diag);
-    for d in diag {
-        crate::logf!("{d}");
-    }
-    r
-}
-
-/// The retry loop without logging: `query` may push its own notes to the `diag` it is given, and
-/// each locked attempt adds one line.
-pub fn load_diag(
+/// [`BUSY_TIMEOUT_MS`] inside sqlite3). Nothing here logs: the off-loop thread hands the notes to
+/// the main loop as data.
+pub fn load(
     query: &mut dyn FnMut(&mut Vec<String>) -> Result<String, String>,
     sleep: &mut dyn FnMut(Duration),
-    diag: &mut Vec<String>,
-) -> Result<Vec<BookEntry>, String> {
+) -> ShelfResult {
+    let mut diag = Vec::new();
     let mut attempt = 1;
-    loop {
-        match query(diag) {
-            Ok(o) => return Ok(parse(&o)),
+    let rows = loop {
+        match query(&mut diag) {
+            Ok(o) => break Ok(parse(&o)),
             Err(e) if is_locked(&e) && attempt < LOCK_ATTEMPTS => {
                 diag.push(format!(
                     "bookshelf: cc.db locked (attempt {attempt}/{LOCK_ATTEMPTS}): {e}; retrying"
@@ -168,13 +142,14 @@ pub fn load_diag(
                 attempt += 1;
                 sleep(LOCK_RETRY_GAP);
             }
-            Err(e) => return Err(e),
+            Err(e) => break Err(e),
         }
-    }
+    };
+    ShelfResult { rows, diag }
 }
 
-/// One finished off-loop `cc.db` read: the rows (or the error) and the notes the thread kept for
-/// the main loop to log (the thread itself never logs or writes).
+/// One finished `cc.db` read: the rows (or the error) and the notes kept for the main loop to log
+/// (the query thread itself never logs or writes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShelfResult {
     pub rows: Result<Vec<BookEntry>, String>,
@@ -183,13 +158,7 @@ pub struct ShelfResult {
 
 /// The real read, run on the query thread: `sqlite3` with the lock retries.
 pub fn query_shelf() -> ShelfResult {
-    let mut diag = Vec::new();
-    let rows = load_diag(
-        &mut |d| run_query_diag(d),
-        &mut std::thread::sleep,
-        &mut diag,
-    );
-    ShelfResult { rows, diag }
+    load(&mut |d| run_query(d), &mut std::thread::sleep)
 }
 
 /// Starts the off-loop read. The real starter spawns a short-lived named thread that sends its
@@ -199,19 +168,10 @@ pub trait ShelfStart {
     fn start(&mut self) -> bool;
 }
 
-/// Starts nothing (a session before the event loop installs its starter).
-#[derive(Debug, Default)]
-pub struct NoShelf;
-
-impl ShelfStart for NoShelf {
-    fn start(&mut self) -> bool {
-        false
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sysops::SystemOps;
     use std::collections::VecDeque;
 
     fn hex(s: &str) -> String {
@@ -351,7 +311,7 @@ mod tests {
     struct Books(VecDeque<Result<String, String>>, usize);
 
     impl SystemOps for Books {
-        fn books_query(&mut self) -> Result<String, String> {
+        fn books_query(&mut self, _: &mut Vec<String>) -> Result<String, String> {
             self.1 += 1;
             self.0.pop_front().unwrap_or_else(|| Err("empty".into()))
         }
@@ -413,7 +373,9 @@ mod tests {
         );
         let mut b = Books(vec![Err(LOCKED.into()), Ok(ok)].into(), 0);
         let mut slept = 0;
-        let r = load_with(&mut b, &mut |_| slept += 1).unwrap();
+        let r = load(&mut |d| b.books_query(d), &mut |_| slept += 1)
+            .rows
+            .unwrap();
         assert_eq!(r.len(), 1, "the busy_timeout echo row is dropped");
         assert_eq!((b.1, slept), (2, 1));
     }
@@ -422,10 +384,17 @@ mod tests {
     fn locked_db_retry_exhausts_and_other_errors_are_final() {
         let mut b = Books(vec![Err(LOCKED.into()); 5].into(), 0);
         let mut slept = 0;
-        assert_eq!(load_with(&mut b, &mut |_| slept += 1).unwrap_err(), LOCKED);
+        assert_eq!(
+            load(&mut |d| b.books_query(d), &mut |_| slept += 1)
+                .rows
+                .unwrap_err(),
+            LOCKED
+        );
         assert_eq!((b.1, slept), (LOCK_ATTEMPTS, LOCK_ATTEMPTS - 1));
         let mut b = Books(vec![Err("unable to open database".into())].into(), 0);
-        assert!(load_with(&mut b, &mut |_| panic!("no retry")).is_err());
+        assert!(load(&mut |d| b.books_query(d), &mut |_| panic!("no retry"))
+            .rows
+            .is_err());
         assert_eq!(b.1, 1);
         assert!(is_locked("Error: database is locked"));
         assert!(!is_locked("Error: no such table: Entries"));
@@ -435,11 +404,10 @@ mod tests {
     }
 
     #[test]
-    fn load_diag_keeps_its_notes_as_data() {
+    fn load_keeps_its_notes_as_data() {
         let mut n = 0;
         let mut sleeps = 0;
-        let mut diag = Vec::new();
-        let r = load_diag(
+        let r = load(
             &mut |d| {
                 n += 1;
                 d.push(format!("query {n}"));
@@ -450,9 +418,9 @@ mod tests {
                 }
             },
             &mut |_| sleeps += 1,
-            &mut diag,
         );
-        assert_eq!(r.unwrap().len(), 0);
+        let diag = r.diag;
+        assert_eq!(r.rows.unwrap().len(), 0);
         assert_eq!(sleeps, 1);
         assert_eq!(diag.len(), 3, "{diag:?}");
         assert_eq!(diag[0], "query 1");

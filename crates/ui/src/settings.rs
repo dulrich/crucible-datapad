@@ -1,15 +1,18 @@
 //! The Settings frame: one segmented control per setting, an `Exit Datapad` button and the version
-//! line. Pure drawing + hit targets; each segment's target carries its index, and the device
+//! line. Pure drawing + hit targets; each segment's target carries its value, and the device
 //! applies it.
 
 use crate::canvas::Canvas;
 use crate::controls::{outline_button, seg_control};
 use crate::text::{Fonts, Weight};
 use crate::{
-    BurnStyle, Frame, Orientation, Setting, Target, AFTER_NAV, AUTO_AWAY_CHOICES_MIN, DENSITIES,
-    READER_SIZES, REFRESH_CHOICES_MIN,
+    AfterNav, BurnStyle, Density, Frame, Orientation, ReaderSize, Setting, Target, UsbMode,
+    AFTER_NAV, AUTO_AWAY_CHOICES_MIN, DENSITIES, READER_SIZES, REFRESH_CHOICES_MIN,
 };
 use screen::Rect;
+
+/// The orientation segments, in segment order.
+const ORIENTATIONS: [Orientation; 2] = [Orientation::Portrait, Orientation::Landscape];
 
 const M: i32 = 40;
 const TOP: i32 = 140;
@@ -122,7 +125,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             vec!["Portrait", "Landscape"],
             vec![28.0; 2],
             sel(input.orientation),
-            Box::new(|i| Target::Set(Setting::Orientation(i))),
+            Box::new(|i| Target::Set(Setting::Orientation(ORIENTATIONS[usize::from(i)]))),
         ),
         (
             "Reader text size",
@@ -130,7 +133,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             READER_SIZES.to_vec(),
             vec![24.0, 30.0, 38.0],
             sel(input.reader_size),
-            Box::new(|i| Target::Set(Setting::ReaderSize(i))),
+            Box::new(|i| Target::Set(Setting::ReaderSize(ReaderSize::ALL[usize::from(i)]))),
         ),
         (
             "After prev / next",
@@ -138,7 +141,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             AFTER_NAV.to_vec(),
             vec![28.0; 2],
             sel(input.after_nav),
-            Box::new(|i| Target::Set(Setting::AfterNav(i))),
+            Box::new(|i| Target::Set(Setting::AfterNav(AfterNav::ALL[usize::from(i)]))),
         ),
         (
             "Dashboard list density",
@@ -146,7 +149,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             DENSITIES.to_vec(),
             vec![28.0; 2],
             sel(input.density),
-            Box::new(|i| Target::Set(Setting::Density(i))),
+            Box::new(|i| Target::Set(Setting::Density(Density::ALL[usize::from(i)]))),
         ),
         (
             "Token burn style",
@@ -154,7 +157,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             BurnStyle::LABELS.to_vec(),
             vec![28.0; 3],
             sel(input.burn_style),
-            Box::new(|i| Target::Set(Setting::BurnStyle(i))),
+            Box::new(|i| Target::Set(Setting::BurnStyle(BurnStyle::ALL[usize::from(i)]))),
         ),
         (
             "Refresh interval",
@@ -162,7 +165,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             refresh,
             vec![28.0; 3],
             sel(input.refresh),
-            Box::new(|i| Target::Set(Setting::Refresh(i))),
+            Box::new(|i| Target::Set(Setting::Refresh(REFRESH_CHOICES_MIN[usize::from(i)]))),
         ),
         (
             "Auto away (on battery)",
@@ -170,7 +173,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             auto_away,
             vec![28.0; 4],
             sel(input.auto_away),
-            Box::new(|i| Target::Set(Setting::AutoAway(i))),
+            Box::new(|i| Target::Set(Setting::AutoAway(AUTO_AWAY_CHOICES_MIN[usize::from(i)]))),
         ),
         (
             "Suspend while away",
@@ -186,7 +189,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             vec!["Button", "Handback"],
             vec![28.0; 2],
             sel(input.usb_mode),
-            Box::new(|i| Target::Set(Setting::UsbMode(i))),
+            Box::new(|i| Target::Set(Setting::UsbMode(UsbMode::ALL[usize::from(i)]))),
         ),
     ];
 

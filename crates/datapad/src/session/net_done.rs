@@ -93,7 +93,7 @@ impl Session {
                     ) = (item, &self.view)
                     {
                         self.open_item(item, images);
-                        self.controls = nav && self.prefs.after_nav_preset() == 0;
+                        self.controls = nav && self.prefs.after_nav().shows_controls();
                     }
                     if !away {
                         req.draws.push(whole);

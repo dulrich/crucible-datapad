@@ -192,29 +192,114 @@ pub enum Target {
     KeyClear,
 }
 
-/// One Settings control segment: the setting and the segment index it picks. The session
-/// validates the index against its control's choices (an index no control produces is ignored).
+/// One Settings control segment: the setting and the value it picks (each control produces only
+/// its own choices, so the session needs no range check).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
-    /// Orientation, 0 portrait / 1 landscape.
-    Orientation(u8),
-    /// Reader text size, an index into [`READER_SIZES`].
-    ReaderSize(u8),
-    /// Dashboard list density, an index into [`DENSITIES`].
-    Density(u8),
-    /// Refresh interval, an index into [`REFRESH_CHOICES_MIN`].
-    Refresh(u8),
-    /// Auto-away timeout, an index into [`AUTO_AWAY_CHOICES_MIN`].
+    Orientation(Orientation),
+    ReaderSize(ReaderSize),
+    Density(Density),
+    /// Refresh interval in minutes, one of [`REFRESH_CHOICES_MIN`].
+    Refresh(u32),
+    /// Auto-away timeout in minutes (`0` = off), one of [`AUTO_AWAY_CHOICES_MIN`].
     AutoAway(u8),
     /// Suspend while away.
     Suspend(bool),
-    /// USB mode, 0 button / 1 handback.
-    UsbMode(u8),
-    /// Token-burn style, an index into [`BurnStyle::ALL`].
-    BurnStyle(u8),
-    /// What a prev / next item or section tap does to the reader controls: 0 stay shown, 1 hide
-    /// (an index into [`AFTER_NAV`]).
-    AfterNav(u8),
+    UsbMode(UsbMode),
+    BurnStyle(BurnStyle),
+    AfterNav(AfterNav),
+}
+
+/// Reader text size, in [`READER_SIZES`] order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReaderSize {
+    Small,
+    Medium,
+    Large,
+}
+
+impl ReaderSize {
+    pub const ALL: [ReaderSize; 3] = [ReaderSize::Small, ReaderSize::Medium, ReaderSize::Large];
+
+    /// The preset index (the `state.json` and Settings segment encoding).
+    pub fn index(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Dashboard list density, in [`DENSITIES`] order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Density {
+    Compact,
+    Comfortable,
+}
+
+impl Density {
+    pub const ALL: [Density; 2] = [Density::Compact, Density::Comfortable];
+
+    /// The preset index (the `state.json` and Settings segment encoding).
+    pub fn index(self) -> u8 {
+        self as u8
+    }
+}
+
+/// What a prev / next item or section tap does to the reader controls, in [`AFTER_NAV`] order
+/// (default [`AfterNav::Show`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AfterNav {
+    /// The controls stay shown.
+    #[default]
+    Show,
+    Hide,
+}
+
+impl AfterNav {
+    pub const ALL: [AfterNav; 2] = [AfterNav::Show, AfterNav::Hide];
+
+    /// The segment index (the `state.json` encoding).
+    pub fn index(self) -> u8 {
+        self as u8
+    }
+
+    /// The index's choice (`None`: no such segment).
+    pub fn from_index(i: u8) -> Option<AfterNav> {
+        Self::ALL.get(usize::from(i)).copied()
+    }
+
+    /// A prev / next step keeps the controls shown.
+    pub fn shows_controls(self) -> bool {
+        self == AfterNav::Show
+    }
+}
+
+/// How a USB host connection is handled (`usb.mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbMode {
+    /// volumd frozen for the session; an online host shows the dashboard USB button (default).
+    Button,
+    /// volumd live; an online host hands storage back at once (0.5.x).
+    Handback,
+}
+
+impl UsbMode {
+    /// The Settings segments, in segment order.
+    pub const ALL: [UsbMode; 2] = [UsbMode::Button, UsbMode::Handback];
+
+    pub fn parse(s: &str) -> Option<UsbMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "button" => Some(UsbMode::Button),
+            "handback" => Some(UsbMode::Handback),
+            _ => None,
+        }
+    }
+
+    /// The canonical (lowercase) name, as `parse` reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            UsbMode::Button => "button",
+            UsbMode::Handback => "handback",
+        }
+    }
 }
 
 pub struct Frame {

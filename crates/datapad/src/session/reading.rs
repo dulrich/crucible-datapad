@@ -634,7 +634,7 @@ mod tests {
         let land = anchor_at(s, item_page(s));
         s.on_tap(Some(&Target::Settings), now, wall, no_drain);
         s.on_tap(
-            Some(&Target::Set(Setting::ReaderSize(2))),
+            Some(&Target::Set(Setting::ReaderSize(ui::ReaderSize::Large))),
             now,
             wall,
             no_drain,
@@ -681,7 +681,12 @@ mod tests {
         assert_eq!(s.layout().unwrap().preset(), 1);
         // Through Settings and back: the preset changed, so the layout is rebuilt for it.
         s.on_tap(Some(&Target::Settings), now, 0, no_drain);
-        s.on_tap(Some(&Target::Set(Setting::ReaderSize(2))), now, 0, no_drain);
+        s.on_tap(
+            Some(&Target::Set(Setting::ReaderSize(ui::ReaderSize::Large))),
+            now,
+            0,
+            no_drain,
+        );
         s.on_tap(Some(&Target::Back), now, 0, no_drain);
         assert!(matches!(s.view, View::Item { .. }));
         s.render(0);
@@ -723,7 +728,7 @@ mod tests {
             let (_, b, c, _) = s.position().unwrap();
             // Size change through Settings, then rotation, then back to the book.
             tap(s, Target::Settings);
-            tap(s, Target::Set(Setting::ReaderSize(2)));
+            tap(s, Target::Set(Setting::ReaderSize(ui::ReaderSize::Large)));
             tap(s, Target::Back);
             assert_eq!(sec_layout(s).preset(), 2);
             let p = at(s).1;

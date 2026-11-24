@@ -46,13 +46,8 @@ fn auto_away_tap_sets_and_persists_the_pref() {
     s.view = View::Settings {
         from: Box::new(View::Dashboard),
     };
-    for (i, m) in ui::AUTO_AWAY_CHOICES_MIN.iter().enumerate() {
-        let r = s.on_tap(
-            Some(&Target::Set(Setting::AutoAway(i as u8))),
-            now,
-            0,
-            no_drain,
-        );
+    for m in ui::AUTO_AWAY_CHOICES_MIN.iter() {
+        let r = s.on_tap(Some(&Target::Set(Setting::AutoAway(*m))), now, 0, no_drain);
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
         assert_eq!(s.prefs.auto_away_min, Some(*m));
         assert_eq!(s.auto_away_min(), *m, "in force at once");
@@ -60,20 +55,6 @@ fn auto_away_tap_sets_and_persists_the_pref() {
         assert_eq!(err, None);
         assert_eq!(st.prefs.auto_away_min, Some(*m), "persisted");
     }
-}
-
-#[test]
-fn auto_away_out_of_range_changes_nothing_and_draws_nothing() {
-    let mut t = session("autoaway-oor");
-    let s = &mut t.s;
-    let now = Instant::now();
-    s.view = View::Settings {
-        from: Box::new(View::Dashboard),
-    };
-    s.on_tap(Some(&Target::Set(Setting::AutoAway(1))), now, 0, no_drain);
-    let r = s.on_tap(Some(&Target::Set(Setting::AutoAway(4))), now, 0, no_drain);
-    assert!(r.draws.is_empty());
-    assert_eq!(s.prefs.auto_away_min, Some(5));
 }
 
 #[test]
@@ -104,14 +85,14 @@ fn settings_taps_persist_overrides_and_apply() {
     let stale = s.stale_after();
     assert_eq!(stale, 3600);
     let tap = |s: &mut Session, t: Target| s.on_tap(Some(&t), now, 0, no_drain);
-    let r = tap(s, Target::Set(Setting::ReaderSize(2)));
+    let r = tap(s, Target::Set(Setting::ReaderSize(ui::ReaderSize::Large)));
     assert_eq!(r.draws, [whole(Wave::Nav, false)]);
-    tap(s, Target::Set(Setting::Density(0)));
-    tap(s, Target::Set(Setting::Refresh(0)));
+    tap(s, Target::Set(Setting::Density(ui::Density::Compact)));
+    tap(s, Target::Set(Setting::Refresh(15)));
     tap(s, Target::Set(Setting::Suspend(false)));
-    tap(s, Target::Set(Setting::UsbMode(1)));
+    tap(s, Target::Set(Setting::UsbMode(UsbMode::Handback)));
     assert_eq!(s.settings_input().burn_style, 0, "default Arc");
-    let r = tap(s, Target::Set(Setting::BurnStyle(2)));
+    let r = tap(s, Target::Set(Setting::BurnStyle(ui::BurnStyle::Bars)));
     assert_eq!(r.draws, [whole(Wave::Nav, false)]);
     assert_eq!(s.dashboard_input(0).burn_style, ui::BurnStyle::Bars);
     let launch_usb = s.cfg.usb;
@@ -126,12 +107,6 @@ fn settings_taps_persist_overrides_and_apply() {
         s.cfg.usb, launch_usb,
         "the running session keeps its launch USB mode"
     );
-    // Out-of-range indices change nothing.
-    tap(s, Target::Set(Setting::ReaderSize(3)));
-    tap(s, Target::Set(Setting::Refresh(3)));
-    tap(s, Target::Set(Setting::UsbMode(2)));
-    let r = tap(s, Target::Set(Setting::BurnStyle(3)));
-    assert!(r.draws.is_empty(), "out of range burn style");
     assert_eq!(s.prefs.burn_style, Some(2));
     assert_eq!(s.prefs.reader_size, Some(2));
     assert_eq!(s.prefs.refresh_min, Some(15));
@@ -155,9 +130,9 @@ fn settings_taps_persist_overrides_and_apply() {
         (2, 0, 0, false, 1)
     );
     // The orientation segment and the shared handlers work from Settings.
-    tap(s, Target::Set(Setting::Orientation(1)));
+    tap(s, Target::Set(Setting::Orientation(Orientation::Landscape)));
     assert_eq!(s.orientation, Orientation::Landscape);
-    let r = tap(s, Target::Set(Setting::Orientation(1)));
+    let r = tap(s, Target::Set(Setting::Orientation(Orientation::Landscape)));
     assert!(r.draws.is_empty(), "already landscape");
     tap(s, Target::Light(2));
     assert_eq!(s.light.selected(), 2);
@@ -170,7 +145,7 @@ fn settings_taps_persist_overrides_and_apply() {
         Cache::new(t.dir.join("cache")),
         &st,
         light,
-        Box::new(ops),
+        sys(ops),
         Arc::new(Mutex::new(outbox)),
         t.dir.join("state.json"),
     );
@@ -209,7 +184,10 @@ fn exit_button_yields_the_exit_intent_and_nothing_else_does() {
     s.view = View::Settings {
         from: Box::new(View::Dashboard),
     };
-    for other in [Target::Back, Target::Set(Setting::Density(0))] {
+    for other in [
+        Target::Back,
+        Target::Set(Setting::Density(ui::Density::Compact)),
+    ] {
         s.on_tap(Some(&other), now, 0, no_drain);
         assert_eq!(s.after, crate::event_loop::After::None, "{other:?}");
         s.view = View::Settings {
@@ -230,12 +208,14 @@ fn after_nav_setting_is_stored_shown_persisted_and_range_checked() {
         from: Box::new(View::Dashboard),
     };
     assert_eq!(s.settings_input().after_nav, 0, "default: stay shown");
-    let r = s.on_tap(Some(&Target::Set(Setting::AfterNav(1))), now, 0, no_drain);
+    let r = s.on_tap(
+        Some(&Target::Set(Setting::AfterNav(ui::AfterNav::Hide))),
+        now,
+        0,
+        no_drain,
+    );
     assert_eq!(r.draws, [whole(Wave::Nav, false)]);
     assert_eq!(s.settings_input().after_nav, 1);
-    let r = s.on_tap(Some(&Target::Set(Setting::AfterNav(2))), now, 0, no_drain);
-    assert!(r.draws.is_empty(), "out of range is refused");
-    assert_eq!(s.prefs.after_nav, Some(1), "not coerced");
     let (st, err) = State::load(&s.state_path);
     assert_eq!((err, st.prefs.after_nav), (None, Some(1)));
     // The version line is built from the crate version and a 7 character build id.
@@ -243,5 +223,38 @@ fn after_nav_setting_is_stored_shown_persisted_and_range_checked() {
     assert!(
         v.starts_with(concat!("datapad ", env!("CARGO_PKG_VERSION"), " (")),
         "{v}"
+    );
+}
+
+#[test]
+fn every_settings_override_saves_the_pinned_state_bytes() {
+    let mut t = session("setbytes");
+    let s = &mut t.s;
+    let now = Instant::now();
+    s.view = View::Settings {
+        from: Box::new(View::Dashboard),
+    };
+    for set in [
+        Setting::Orientation(Orientation::Landscape),
+        Setting::ReaderSize(ui::ReaderSize::Large),
+        Setting::Density(ui::Density::Compact),
+        Setting::Refresh(15),
+        Setting::AutoAway(15),
+        Setting::Suspend(false),
+        Setting::UsbMode(UsbMode::Handback),
+        Setting::BurnStyle(ui::BurnStyle::Bars),
+        Setting::AfterNav(ui::AfterNav::Hide),
+    ] {
+        s.on_tap(Some(&Target::Set(set)), now, 0, no_drain);
+    }
+    let saved = std::fs::read_to_string(&s.state_path).unwrap();
+    assert_eq!(
+        saved,
+        concat!(
+            r#"{"orientation":"landscape","light":1,"away_next":0,"reader_size":2,"density":0,"#,
+            r#""refresh_min":15,"suspend":false,"usb_mode":"handback","auto_away_min":15,"#,
+            r#""burn_style":2,"after_nav":1}"#,
+            "\n"
+        )
     );
 }

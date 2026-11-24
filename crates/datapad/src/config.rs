@@ -145,32 +145,8 @@ impl Default for RawAway {
     }
 }
 
-/// How a USB host connection is handled (`usb.mode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UsbMode {
-    /// volumd frozen for the session; an online host shows the dashboard USB button (default).
-    Button,
-    /// volumd live; an online host hands storage back at once (0.5.x).
-    Handback,
-}
-
-impl UsbMode {
-    pub fn parse(s: &str) -> Option<UsbMode> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "button" => Some(UsbMode::Button),
-            "handback" => Some(UsbMode::Handback),
-            _ => None,
-        }
-    }
-
-    /// The canonical (lowercase) name, as `parse` reads it.
-    pub fn name(self) -> &'static str {
-        match self {
-            UsbMode::Button => "button",
-            UsbMode::Handback => "handback",
-        }
-    }
-}
+/// How a USB host connection is handled (`usb.mode`): the ui Settings type.
+pub use ui::UsbMode;
 
 #[derive(Deserialize)]
 #[serde(default)]
@@ -197,12 +173,13 @@ pub struct Reading {
 /// The loaded, resolved configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    pub weather_url: String,
-    pub rate_limits_url: String,
+    /// The feed URLs: `None` = unset (a missing key or an empty string in `config.json`).
+    pub weather_url: Option<String>,
+    pub rate_limits_url: Option<String>,
     /// `?from=<today>&to=<today>` is appended.
-    pub daily_url: String,
-    /// The full `/api/forecast` document (sun and moon section); empty by default.
-    pub astro_url: String,
+    pub daily_url: Option<String>,
+    /// The full `/api/forecast` document (sun and moon section); unset by default.
+    pub astro_url: Option<String>,
     pub reading: Reading,
     /// Feed refresh cadence, seconds (>= 60).
     pub refresh_secs: u64,
@@ -405,10 +382,10 @@ impl RawConfig {
             UsbMode::Button
         });
         Config {
-            weather_url: self.weather_url,
-            rate_limits_url: self.rate_limits_url,
-            daily_url: self.daily_url,
-            astro_url: self.astro_url,
+            weather_url: set(self.weather_url),
+            rate_limits_url: set(self.rate_limits_url),
+            daily_url: set(self.daily_url),
+            astro_url: set(self.astro_url),
             reading: self.reading,
             refresh_secs: self.refresh_secs.max(60),
             full_refresh_every: self.full_refresh_every.max(1),
@@ -423,6 +400,11 @@ impl RawConfig {
             warnings,
         }
     }
+}
+
+/// A configured URL: the empty string means unset.
+fn set(url: String) -> Option<String> {
+    (!url.is_empty()).then_some(url)
 }
 
 impl Default for Config {
@@ -632,8 +614,8 @@ mod tests {
             r#"{"status_url":"http://x/api/status","astro_url":"http://a/api/forecast"}"#,
         );
         assert_eq!((e, c.warnings), (None, vec![]));
-        assert_eq!(c.astro_url, "http://a/api/forecast");
-        assert_eq!(Config::default().astro_url, "");
+        assert_eq!(c.astro_url.as_deref(), Some("http://a/api/forecast"));
+        assert_eq!(Config::default().astro_url, None);
     }
 
     #[test]

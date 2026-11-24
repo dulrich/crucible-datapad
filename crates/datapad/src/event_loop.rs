@@ -22,10 +22,10 @@ use crate::lifecycle::{self, beat, STOP};
 use crate::light::Light;
 use crate::logf;
 use crate::net::{self, Job, NetDone, NetHandle, Outbox, RealWifi};
-use crate::session::{state_path, Draw, Drawn, NetCmd, Req, Session, Wave};
+use crate::session::{state_path, Draw, Drawn, NetCmd, Req, Session, Sys, Wave};
 use crate::state::State;
 use crate::store::DeviceNet;
-use crate::suspend::Suspender;
+use crate::suspend::{Idle, Suspender};
 use crate::sysops::{self, RealOps};
 use crate::uevent;
 use crate::usb;
@@ -425,20 +425,23 @@ fn setup(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> Live {
     let rec = Recogniser::new(g.width, g.height, ui::EXIT_SIZE, state.orientation);
     let mut ops = RealOps;
     let light = Light::new(&mut ops, light_ok, cfg.light_levels, state.light);
+    // Light writes and battery reads leave the main loop (closed before every restore).
+    let fx = effects::Worker::spawn(RealOps, move |d| {
+        let _ = net::lock(&fx_tx).send((Instant::now(), Event::Fx(d)));
+    });
     let mut s = Session::new(
         cfg,
         Cache::new(feeds::cache::DEFAULT_DIR).with_write_guard(lifecycle::writes_allowed),
         &state,
         light,
-        Box::new(ops),
+        Sys {
+            ops: Box::new(ops),
+            fx: Box::new(fx),
+            shelf: Box::new(ShelfThread { tx: shelf_tx }),
+        },
         outbox,
         state_path(),
     );
-    // Light writes and battery reads leave the main loop (closed before every restore).
-    s.fx = Box::new(effects::Worker::spawn(RealOps, move |d| {
-        let _ = net::lock(&fx_tx).send((Instant::now(), Event::Fx(d)));
-    }));
-    s.shelf = Box::new(ShelfThread { tx: shelf_tx });
     // The first battery read stays on the main loop; later ones go through the worker.
     s.battery = effects::read_battery(s.ops.as_mut());
     s.power_key_live = power_key_live;
@@ -450,7 +453,7 @@ fn setup(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> Live {
         s.auto_away_min(),
         if power_key_live { "live" } else { "not live" }
     );
-    s.light.apply(s.fx.as_mut(), s.ops.as_mut());
+    s.light.apply(s.fx.as_mut());
     // First paint from the file cache, before the scheduler's first tick brings Wi-Fi up for the
     // initial refresh (which then redraws): the dashboard appears in ~1 s, not after the fetches.
     s.render(now_secs());
@@ -725,15 +728,12 @@ fn run_loop(live: Live) -> (i32, After) {
             s.request_battery();
         }
         let quiet = timed_out && held.is_none() && !rec.is_down() && gesture.is_none() && !power;
-        if sleeper.step(
-            s.ops.as_mut(),
+        let idle = Idle {
             quiet,
-            net.idle(),
-            s.fx.light_idle(),
-            Instant::now(),
-            &now_secs,
-            &beat,
-        ) {
+            net: net.idle(),
+            light: s.fx.light_idle(),
+        };
+        if sleeper.step(s.ops.as_mut(), idle, Instant::now(), &now_secs, &beat) {
             last_beat = Instant::now();
         }
     }

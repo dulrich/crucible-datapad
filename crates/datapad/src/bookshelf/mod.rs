@@ -68,7 +68,7 @@ mod open;
 mod test_support;
 mod wait;
 
-pub use ccdb::{load, query_shelf, run_query, NoShelf, ShelfResult, ShelfStart};
+pub use ccdb::{load, query_shelf, run_query, ShelfResult, ShelfStart};
 pub use join::join;
 pub use open::open_after_restore;
 pub use wait::run;

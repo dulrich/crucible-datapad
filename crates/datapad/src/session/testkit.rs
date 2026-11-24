@@ -3,10 +3,12 @@
 use crate::books::BookStore;
 use crate::bookshelf::ShelfStart;
 use crate::config::Config;
+use crate::effects::tests::Inline;
+use crate::effects::{Effects, FxDone};
 use crate::light::Light;
 use crate::net::{NetDone, Outbox};
 use crate::sched::Wave;
-use crate::session::{Draw, Req, Session};
+use crate::session::{Draw, Req, Session, Sys};
 use crate::state::State;
 use crate::store::K_READING;
 use crate::sysops::tests::Fake;
@@ -33,6 +35,18 @@ pub(super) struct T {
     pub(super) dir: PathBuf,
     /// How many times the session started a Bookshelf read (it never runs one here).
     pub(super) shelf_starts: Arc<AtomicUsize>,
+    /// The inline effects executor's queued results (see [`T::drain_fx`]).
+    pub(super) fx_done: Arc<Mutex<Vec<FxDone>>>,
+}
+
+impl T {
+    /// Deliver the inline executor's queued results to the session, oldest first.
+    pub(super) fn drain_fx(&mut self) {
+        let done: Vec<FxDone> = std::mem::take(&mut *self.fx_done.lock().unwrap());
+        for d in done {
+            self.s.on_fx(d);
+        }
+    }
 }
 
 /// A recording Bookshelf starter: counts starts, runs nothing.
@@ -52,6 +66,15 @@ impl Drop for T {
 }
 
 pub(super) fn session(tag: &str) -> T {
+    let fx = Inline::new(Fake::default());
+    let fx_done = Arc::clone(&fx.done);
+    let mut t = session_with_fx(tag, Box::new(fx));
+    t.fx_done = fx_done;
+    t
+}
+
+/// A session on the given effects executor (its results are the test's to deliver).
+pub(super) fn session_with_fx(tag: &str, fx: Box<dyn Effects>) -> T {
     let dir = std::env::temp_dir().join(format!("datapad-sess-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -60,21 +83,25 @@ pub(super) fn session(tag: &str) -> T {
     let mut ops = Fake::default();
     let light = Light::new(&mut ops, true, cfg.light_levels, 1);
     let (outbox, _) = Outbox::load(&dir.join("outbox.json"));
-    let mut s = Session::new(
+    let shelf_starts = Arc::new(AtomicUsize::new(0));
+    let s = Session::new(
         cfg,
         Cache::new(dir.join("cache")),
         &State::default(),
         light,
-        Box::new(ops),
+        Sys {
+            ops: Box::new(ops),
+            fx,
+            shelf: Box::new(RecordShelf(Arc::clone(&shelf_starts))),
+        },
         Arc::new(Mutex::new(outbox)),
         dir.join("state.json"),
     );
-    let shelf_starts = Arc::new(AtomicUsize::new(0));
-    s.shelf = Box::new(RecordShelf(Arc::clone(&shelf_starts)));
     T {
         s,
         dir,
         shelf_starts,
+        fx_done: Arc::default(),
     }
 }
 
@@ -182,6 +209,15 @@ pub(super) fn cache_long_item(s: &Session, id: &str, paragraphs: usize) {
     s.cache.write(&item_key(id), &body).unwrap();
 }
 
+/// Test seams around `ops`: the inline effects executor and a recording Bookshelf starter.
+pub(super) fn sys(ops: Fake) -> Sys {
+    Sys {
+        ops: Box::new(ops),
+        fx: Box::new(Inline::new(Fake::default())),
+        shelf: Box::new(RecordShelf(Arc::default())),
+    }
+}
+
 /// A new session on the state file the first one saved (a relaunch), same cache.
 pub(super) fn relaunch(t: &T) -> Session {
     let (st, err) = State::load(&t.dir.join("state.json"));
@@ -196,7 +232,7 @@ pub(super) fn relaunch(t: &T) -> Session {
         Cache::new(t.dir.join("cache")),
         &st,
         light,
-        Box::new(ops),
+        sys(ops),
         Arc::new(Mutex::new(outbox)),
         t.dir.join("state.json"),
     )

@@ -41,22 +41,18 @@ pub fn classify<T>(r: Result<Option<Cached<T>>, CacheError>, stale_after: u64) -
 /// Fetch jobs `(cache key, url, bearer)` for one refresh.
 pub fn jobs(cfg: &Config, mode: AwayMode, today: &str) -> Vec<(String, String, Option<String>)> {
     let mut v = Vec::new();
-    // An unconfigured (empty) URL is not fetched.
-    if !cfg.weather_url.is_empty() {
-        v.push((K_WEATHER.into(), cfg.weather_url.clone(), None));
+    // An unconfigured URL is not fetched.
+    if let Some(u) = &cfg.weather_url {
+        v.push((K_WEATHER.into(), u.clone(), None));
     }
-    if !cfg.rate_limits_url.is_empty() {
-        v.push((K_RATE.into(), cfg.rate_limits_url.clone(), None));
+    if let Some(u) = &cfg.rate_limits_url {
+        v.push((K_RATE.into(), u.clone(), None));
     }
-    if !cfg.daily_url.is_empty() {
-        v.push((
-            K_DAILY.into(),
-            format!("{}?from={today}&to={today}", cfg.daily_url),
-            None,
-        ));
+    if let Some(u) = &cfg.daily_url {
+        v.push((K_DAILY.into(), format!("{u}?from={today}&to={today}"), None));
     }
-    if !cfg.astro_url.is_empty() {
-        v.push((K_ASTRO.into(), cfg.astro_url.clone(), None));
+    if let Some(u) = &cfg.astro_url {
+        v.push((K_ASTRO.into(), u.clone(), None));
     }
     if let Some(base) = cfg.reading_base() {
         v.push((
@@ -530,10 +526,10 @@ mod tests {
     }
 
     fn with_urls(c: &mut Config) {
-        c.weather_url = "http://192.0.2.2:4770/api/forecast/summary".into();
-        c.rate_limits_url = "http://192.0.2.2:4710/api/rate-limits/current".into();
-        c.daily_url = "http://192.0.2.2:4710/api/daily".into();
-        c.astro_url = "http://192.0.2.2:4770/api/forecast".into();
+        c.weather_url = Some("http://192.0.2.2:4770/api/forecast/summary".into());
+        c.rate_limits_url = Some("http://192.0.2.2:4710/api/rate-limits/current".into());
+        c.daily_url = Some("http://192.0.2.2:4710/api/daily".into());
+        c.astro_url = Some("http://192.0.2.2:4770/api/forecast".into());
     }
 
     #[test]
@@ -549,8 +545,8 @@ mod tests {
     #[test]
     fn jobs_mixed_config_only_configured_in_order() {
         let mut c = Config {
-            weather_url: "http://192.0.2.2:1/w".into(),
-            astro_url: "http://192.0.2.2:2/a".into(),
+            weather_url: Some("http://192.0.2.2:1/w".into()),
+            astro_url: Some("http://192.0.2.2:2/a".into()),
             ..Config::default()
         };
         let j = jobs(&c, AwayMode::None, "2026-11-12");
@@ -563,7 +559,7 @@ mod tests {
             ]
         );
         // an empty daily URL never becomes a bare "?from=" job
-        c.rate_limits_url = "http://192.0.2.2:3/r".into();
+        c.rate_limits_url = Some("http://192.0.2.2:3/r".into());
         let j = jobs(&c, AwayMode::None, "2026-11-12");
         let keys: Vec<_> = j.iter().map(|x| x.0.as_str()).collect();
         assert_eq!(keys, [K_WEATHER, K_RATE, K_ASTRO]);

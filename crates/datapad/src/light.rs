@@ -55,39 +55,39 @@ impl Light {
 
     /// Apply the selected level (level 0, the dark preset, is fully off, like away): submitted to
     /// `fx`, which returns at once on the worker.
-    pub fn apply(&self, fx: &mut dyn Effects, ops: &mut dyn SystemOps) {
-        self.submit(fx, ops, false, self.level());
+    pub fn apply(&self, fx: &mut dyn Effects) {
+        self.submit(fx, false, self.level());
     }
 
     /// Select segment `i` (0..=2) and apply it.
-    pub fn select(&mut self, fx: &mut dyn Effects, ops: &mut dyn SystemOps, i: u8) {
+    pub fn select(&mut self, fx: &mut dyn Effects, i: u8) {
         self.selected = i.min(2);
-        self.apply(fx, ops);
+        self.apply(fx);
     }
 
     /// A power-key press: toggle away, apply the step's light; the caller draws/logs.
-    pub fn power(&mut self, fx: &mut dyn Effects, ops: &mut dyn SystemOps) -> AwayStep {
+    pub fn power(&mut self, fx: &mut dyn Effects) -> AwayStep {
         let step = power_press(self.away, self.level());
         self.away = step.away;
         logf!("power key: {}", if self.away { "away" } else { "back" });
-        self.submit(fx, ops, self.away, step.light);
+        self.submit(fx, self.away, step.light);
         step
     }
 
     /// Without a valid snapshot light control is off: nothing is written.
-    fn submit(&self, fx: &mut dyn Effects, ops: &mut dyn SystemOps, away: bool, level: u8) {
+    fn submit(&self, fx: &mut dyn Effects, away: bool, level: u8) {
         if !self.ok {
             logf!("light {level}: skipped (no valid snapshot, control off)");
             return;
         }
-        fx.light(ops, away, level);
+        fx.light(away, level);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::effects::Inline;
+    use crate::effects::tests::Inline;
     use crate::sysops::tests::Fake;
 
     #[test]
@@ -98,13 +98,13 @@ mod tests {
         };
         let mut l = Light::new(&mut ops, true, [0, 12, 30], 1);
         assert_eq!(l.levels, [0, 12, 20]);
-        ops.calls.clear();
-        assert!(l.power(&mut Inline, &mut ops).draw_away);
+        let mut fx = Inline::new(Fake::default());
+        assert!(l.power(&mut fx).draw_away);
         assert!(l.away());
-        assert!(!l.power(&mut Inline, &mut ops).draw_away);
+        assert!(!l.power(&mut fx).draw_away);
         assert!(!l.away());
         assert_eq!(
-            ops.calls,
+            fx.ops.calls,
             [
                 "set com.lab126.powerd flIntensity 0",
                 "backlight off",
@@ -112,9 +112,9 @@ mod tests {
             ]
         );
         let mut off = Light::new(&mut ops, false, [0, 12, 30], 0);
-        ops.calls.clear();
-        off.select(&mut Inline, &mut ops, 2);
+        let mut fx = Inline::new(Fake::default());
+        off.select(&mut fx, 2);
         assert_eq!(off.selected(), 2);
-        assert!(ops.calls.is_empty(), "control off writes nothing");
+        assert!(fx.ops.calls.is_empty(), "control off writes nothing");
     }
 }

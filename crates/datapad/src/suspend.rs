@@ -132,6 +132,17 @@ fn batt(ops: &mut dyn SystemOps) -> String {
     }
 }
 
+/// What the loop iteration reports for the suspend point.
+#[derive(Debug, Clone, Copy)]
+pub struct Idle {
+    /// The receive timed out with nothing held, no contact down, no gesture and no power press.
+    pub quiet: bool,
+    /// No network window is open or queued.
+    pub net: bool,
+    /// No light write is pending or in flight.
+    pub light: bool,
+}
+
 /// Per-session suspend state; one away interval at a time.
 pub struct Suspender {
     enabled: bool,
@@ -190,15 +201,7 @@ impl Suspender {
         false
     }
 
-    fn inputs(
-        &self,
-        quiet: bool,
-        net_idle: bool,
-        light_idle: bool,
-        now: Instant,
-        radio: Radio,
-        driver: Driver,
-    ) -> Inputs {
+    fn inputs(&self, idle: Idle, now: Instant, radio: Radio, driver: Driver) -> Inputs {
         let since = |t: Option<Instant>, g: Duration| t.is_none_or(|t| now.duration_since(t) >= g);
         Inputs {
             away: self.away_at.is_some(),
@@ -207,9 +210,9 @@ impl Suspender {
                 .away_at
                 .is_some_and(|t| now.duration_since(t) >= AWAY_GRACE)
                 && since(self.resumed_at, RESUME_GRACE),
-            quiet,
-            net_idle,
-            light_idle,
+            quiet: idle.quiet,
+            net_idle: idle.net,
+            light_idle: idle.light,
             backoff: self.retry_at.is_some_and(|t| now < t),
             failures: self.failures,
             radio: if self.radio_on { Radio::NotOff } else { radio },
@@ -255,29 +258,19 @@ impl Suspender {
 
     /// One loop iteration's suspend point. Returns true when a suspend write returned (the device has
     /// resumed, or the write failed). `wall` is wall-clock seconds; `beat` the heartbeat.
-    #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
         ops: &mut dyn SystemOps,
-        quiet: bool,
-        net_idle: bool,
-        light_idle: bool,
+        idle: Idle,
         now: Instant,
         wall: &dyn Fn() -> u64,
         beat: &dyn Fn(),
     ) -> bool {
-        if !net_idle {
+        if !idle.net {
             // A window may have the radio up: any earlier "driver gone" observation is void.
             self.driver_gone_at = None;
         }
-        let mut d = decide(&self.inputs(
-            quiet,
-            net_idle,
-            light_idle,
-            now,
-            Radio::Unread,
-            Driver::Unread,
-        ));
+        let mut d = decide(&self.inputs(idle, now, Radio::Unread, Driver::Unread));
         if d == Decision::ReadRadio {
             let r = ops.lipc_get(CMD, "wirelessEnable");
             let radio = radio_of(&r);
@@ -285,11 +278,11 @@ impl Suspender {
                 logf!("suspend: wirelessEnable {r:?}, not 0; staying awake this away interval");
                 self.radio_on = true;
             }
-            d = decide(&self.inputs(quiet, net_idle, light_idle, now, radio, Driver::Unread));
+            d = decide(&self.inputs(idle, now, radio, Driver::Unread));
         }
         if d == Decision::ReadDriver {
             let driver = self.read_driver(ops, now);
-            d = decide(&self.inputs(quiet, net_idle, light_idle, now, Radio::Off, driver));
+            d = decide(&self.inputs(idle, now, Radio::Off, driver));
             self.gate_log(d, now);
         }
         if d != Decision::Suspend {
@@ -333,6 +326,10 @@ impl Suspender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idle_of(quiet: bool, net: bool, light: bool) -> Idle {
+        Idle { quiet, net, light }
+    }
     use crate::sysops::tests::Fake;
 
     const OK: Inputs = Inputs {
@@ -440,7 +437,7 @@ mod tests {
 
     /// Enter away at `t0` and step at `t0 + secs`.
     fn step(s: &mut Suspender, f: &mut Fake, at: Instant, net_idle: bool) -> bool {
-        s.step(f, true, net_idle, true, at, &|| 1000, &|| {})
+        s.step(f, idle_of(true, net_idle, true), at, &|| 1000, &|| {})
     }
 
     #[test]
@@ -457,7 +454,7 @@ mod tests {
         let late = t0 + AWAY_GRACE;
         assert!(!step(&mut s, &mut f, late, false), "window open");
         assert!(
-            !s.step(&mut f, false, true, true, late, &|| 1000, &|| {}),
+            !s.step(&mut f, idle_of(false, true, true), late, &|| 1000, &|| {}),
             "busy"
         );
         assert_eq!(suspends(&f), 0);
@@ -641,12 +638,12 @@ mod tests {
         let mut f = radio("0");
         let mut s = Suspender::new(true);
         // Away entry: the light off is submitted, the write is gated (in flight).
-        k.w.light(&mut f, true, 0);
+        k.w.light(true, 0);
         assert_eq!(k.started.recv_timeout(Duration::from_secs(5)), Ok(0));
         s.track(true, t0, 1000, None);
         let late = t0 + AWAY_GRACE;
         let st = |s: &mut Suspender, f: &mut Fake, at: Instant, idle: bool| {
-            s.step(f, true, true, idle, at, &|| 1000, &|| {})
+            s.step(f, idle_of(true, true, idle), at, &|| 1000, &|| {})
         };
         assert!(
             !st(&mut s, &mut f, late, k.w.light_idle()),
