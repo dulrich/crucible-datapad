@@ -40,13 +40,14 @@ mod pgm;
 
 pub use chrome::BarNav;
 use chrome::*;
+pub(crate) use chrome::{back_rect, pages_of};
 pub use item::{note_page, ItemLayout};
 use layout::*;
 pub use lists::{
     bookshelf_index, bookshelf_index_page_of, reading_index, reading_index_clamp_page,
     reading_index_page_of, toc_index, IndexMarks,
 };
-pub(crate) use lists::{draw_row, row_height, wrap_title};
+pub(crate) use lists::{draw_row, draw_rows, row_height, wrap_title};
 pub use panel::ReaderControls;
 use pgm::*;
 pub use pgm::{parse_pgm, Gray};

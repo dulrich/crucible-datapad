@@ -1,6 +1,6 @@
 use super::panel::*;
 use super::*;
-use crate::controls::TOP_STRIP_H;
+use crate::strip::TOP_STRIP_H;
 
 /// An item laid out once for one orientation: wrapped lines, page breaks and decoded images.
 /// Draw any page from it with [`ItemLayout::page_frame`]; a different item or orientation needs
@@ -228,12 +228,13 @@ impl ItemLayout {
         let count = self.pages.len();
         let page = page.min(count - 1);
         let mut c = Canvas::new(fonts, g.o);
-        let chrome = chrome(&mut c, g, page, count, Head { title: &self.title });
+        let back = back_header(&mut c, &self.title);
+        let zones = pager_footer(&mut c, g, page, count);
         let notes = self.draw_lines(&mut c, page);
         // Controls first, then note targets, then the page zones (first match wins).
-        c.targets.extend(chrome.controls);
+        c.targets.push(back);
         c.targets.extend(notes);
-        c.targets.extend(chrome.zones);
+        c.targets.extend(zones);
         c.finish(Vec::new(), count)
     }
 
@@ -256,16 +257,8 @@ impl ItemLayout {
                 let [top, bottom] = bands(g);
                 c.targets.extend([top, bottom]);
                 c.targets.extend(notes);
-                let third = (g.w / 3) as u32;
-                let zone_top = TOP_STRIP_H;
-                let zone_h = (g.h - INFO_H - zone_top) as u32;
-                c.targets.extend([
-                    (Rect::new(0, zone_top, third, zone_h), Target::PrevPage),
-                    (
-                        Rect::new(g.w - third as i32, zone_top, third, zone_h),
-                        Target::NextPage,
-                    ),
-                ]);
+                let zone_h = (g.h - INFO_H - TOP_STRIP_H) as u32;
+                c.targets.extend(page_zones(g.w, TOP_STRIP_H, zone_h));
             }
             Some(ctl) => {
                 let t = draw_shown(&mut c, g, kind, ctl, nav, page, count);

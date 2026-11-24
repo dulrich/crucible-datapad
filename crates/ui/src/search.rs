@@ -4,8 +4,9 @@
 //! [`SearchRow`]s and draws [`search_view`]; a keystroke redraws only [`search_rects`].
 
 use crate::canvas::Canvas;
-use crate::controls::{outline_button, top_strip, StripLeft};
-use crate::reader::{draw_row, row_height, wrap_title, MEASURE, TITLE_W};
+use crate::controls::outline_button;
+use crate::reader::{draw_row, draw_rows, pages_of, row_height, wrap_title, MEASURE, TITLE_W};
+use crate::strip::{strip_heading, top_strip, Strip, StripLeft};
 use crate::text::{Fonts, Weight};
 use crate::{size, Frame, Orientation, QueueId, Target};
 use screen::Rect;
@@ -214,20 +215,6 @@ fn keys(g: &Geo) -> Vec<(Rect, Target, String)> {
     out
 }
 
-/// Row start index of each page for rows of the given heights in `avail` px (at least one page).
-fn pages_of(heights: &[i32], avail: i32) -> Vec<usize> {
-    let mut starts = vec![0];
-    let mut used = 0;
-    for (i, h) in heights.iter().enumerate() {
-        if used + h > avail && used > 0 {
-            starts.push(i);
-            used = 0;
-        }
-        used += h;
-    }
-    starts
-}
-
 /// The tail of `q` that fits `max_w` at 40 px bold (a long query scrolls under the cursor).
 fn visible_query(fonts: &Fonts, q: &str, max_w: i32) -> String {
     let mut s = q;
@@ -260,14 +247,16 @@ pub fn search_view(
     let rows: &[SearchRow] = if query.trim().is_empty() { &[] } else { rows };
 
     // The strip and its title.
-    let d = top_strip(&mut c.s, g.w, light, StripLeft::Home);
-    let tw = d.text_end - d.text_x;
-    c.fit(Weight::Bold, "Search", 28.0, d.text_x, 42, tw, 0);
-    if !rows.is_empty() {
+    let strip = Strip {
+        left: StripLeft::Home,
+        slots: &[],
+    };
+    let d = top_strip(&mut c.s, fonts, orientation, light, strip);
+    let count_line = (!rows.is_empty()).then(|| {
         let n = rows.len();
-        let t = format!("{n} {}", if n == 1 { "match" } else { "matches" });
-        c.fit(Weight::Regular, &t, 24.0, d.text_x, 76, tw, 0x50);
-    }
+        format!("{n} {}", if n == 1 { "match" } else { "matches" })
+    });
+    strip_heading(&mut c, &d, "Search", count_line.as_deref());
     let mut targets = d.targets;
 
     // Results, paged. Landscape rows are one title line (cut with an ellipsis), so three always
@@ -275,59 +264,41 @@ pub fn search_view(
     // the paging takes each row's line count from one width measure (wrapping every match on each
     // key cost over a second on the device).
     let one_line = orientation == Orientation::Landscape;
-    let pair = [String::new(), String::new()];
     let heights: Vec<i32> = rows
         .iter()
         .map(|r| {
             let two = !one_line && fonts.measure(Weight::Bold, &r.title, 34.0) > TITLE_W;
-            row_height(orientation, &pair[..1 + usize::from(two)])
+            row_height(orientation, 1 + usize::from(two))
         })
         .collect();
     let starts = pages_of(&heights, g.results_bottom() - RESULTS_Y);
     let count = starts.len();
     let page = page.min(count - 1);
     let end = starts.get(page + 1).copied().unwrap_or(rows.len());
-    let mut y = RESULTS_Y;
-    let mut row_targets = Vec::new();
-    for k in starts[page]..end {
-        let r = &rows[k];
-        let lines = if one_line {
-            vec![fonts.ellipsize(Weight::Bold, &r.title, 34.0, TITLE_W)]
-        } else {
-            wrap_title(fonts, &r.title)
-        };
-        draw_row(
-            &mut c,
-            g.tx,
-            y,
-            heights[k],
-            &lines,
-            &r.meta(),
-            false,
-            r.read,
-        );
-        row_targets.push((
-            Rect::new(g.tx, y, MEASURE as u32, heights[k] as u32),
-            r.target(),
-        ));
-        y += heights[k];
-    }
+    let row_targets = draw_rows(
+        &mut c,
+        RESULTS_Y,
+        &heights,
+        starts[page]..end,
+        (g.tx, MEASURE),
+        |c, k, y| {
+            let r = &rows[k];
+            let lines = if one_line {
+                vec![fonts.ellipsize(Weight::Bold, &r.title, 34.0, TITLE_W)]
+            } else {
+                wrap_title(fonts, &r.title)
+            };
+            draw_row(c, g.tx, y, heights[k], &lines, &r.meta(), false, r.read);
+            r.target()
+        },
+    );
     if rows.is_empty() {
         let (t, ink) = if query.trim().is_empty() {
             ("Type to search titles", 0x70)
         } else {
             ("no matches", 0x50)
         };
-        let w = fonts.measure(Weight::Medium, t, 36.0);
-        fonts.draw(
-            &mut c.s,
-            Weight::Medium,
-            t,
-            36.0,
-            (g.w - w) / 2,
-            RESULTS_Y + 70,
-            ink,
-        );
+        c.center_in(Weight::Medium, t, 36.0, 0, g.w, RESULTS_Y + 70, ink);
     }
 
     // The query line: the field, the cursor, the pager.

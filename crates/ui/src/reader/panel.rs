@@ -2,7 +2,7 @@
 //! controls panel (the WP-2a top strip plus the bottom panel), drawn over the same page text.
 
 use super::*;
-use crate::controls::{top_strip, StripLeft, TOP_STRIP_H};
+use crate::strip::{top_strip, Strip, StripLeft, TOP_STRIP_H};
 
 /// Height of a panel button row.
 const PANEL_BTN: i32 = 80;
@@ -173,7 +173,11 @@ pub(super) fn draw_shown(
         PageKind::Note { .. } => ("\u{2039} Prev item", "Next item \u{203a}"),
         PageKind::Book => ("\u{2039} Section", "Section \u{203a}"),
     };
-    let mut t = top_strip(&mut c.s, g.w, ctl.light, StripLeft::HomeList).targets;
+    let strip = Strip {
+        left: StripLeft::HomeList,
+        slots: &[],
+    };
+    let mut t = top_strip(&mut c.s, c.f, g.o, ctl.light, strip).targets;
     t.extend(outline_button(
         &mut c.s,
         c.f,

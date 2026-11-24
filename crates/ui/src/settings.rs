@@ -4,6 +4,7 @@
 
 use crate::canvas::Canvas;
 use crate::controls::{outline_button, seg_control};
+use crate::reader::back_rect;
 use crate::text::{Fonts, Weight};
 use crate::{
     AfterNav, BurnStyle, Density, Frame, Orientation, ReaderSize, Setting, Target, UsbMode,
@@ -77,7 +78,7 @@ pub struct SettingsInput {
 pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) -> Frame {
     let mut c = Canvas::new(fonts, orientation);
     let wi = c.s.width() as i32;
-    c.button(Rect::new(M, 40, 200, 80), "‹ Back", 32.0, Target::Back);
+    c.button(back_rect(), "‹ Back", 32.0, Target::Back);
     c.text(Weight::Bold, "Settings", 46.0, M + 240, 98, 0);
 
     let refresh: Vec<String> = REFRESH_CHOICES_MIN

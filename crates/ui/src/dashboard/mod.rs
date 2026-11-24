@@ -2,11 +2,9 @@
 //! bottom control row. Layout follows the WP-1 pick (queues variant B, sun/moon variant A).
 
 use crate::canvas::Canvas;
-use crate::controls::{
-    refresh_button, refresh_rect, search_button, search_x, seg_cells, top_strip, usb_control,
-    StripLeft, TOP_STRIP_H,
-};
+use crate::controls::seg_cells;
 use crate::gauge::{draw_gauge, ARC_BAND, ARC_R, FILL_5H, FILL_WEEK, RING_BAND, RING_R};
+use crate::strip::{refresh_rect, text_end, top_strip, Slot, Strip, StripLeft, TOP_STRIP_H};
 use crate::text::{Fonts, Weight};
 use crate::BurnStyle;
 use crate::{size, BookEntry, CardId, Feed, Frame, Orientation, QueueId, Target};
@@ -101,11 +99,14 @@ pub struct DashboardInput {
     pub burn_style: BurnStyle,
 }
 
+/// Buttons the dashboard strip carries left of the cluster: Refresh, USB, search.
+const STRIP_SLOTS: usize = 3;
+
 /// Right edge of the strip's text area in a `width`-wide frame: it stops before the search
 /// button, which sits left of the USB slot whether or not the USB control is drawn, so the status
 /// rect (redrawn by the minute tick and the busy update) never touches a button.
 fn header_end(width: i32) -> i32 {
-    search_x(width) - 16
+    text_end(width, STRIP_SLOTS)
 }
 
 /// The strip's status line (second line): the only strip text that changes with `busy`.
@@ -344,12 +345,23 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
     let content_bottom = hi - BOTTOM_MARGIN;
 
     // The strip first: its targets win over everything below.
-    let strip = top_strip(&mut c.s, wi, input.light, StripLeft::Text);
+    let slots: [Slot; STRIP_SLOTS] = [
+        Slot::Refresh { busy: input.busy },
+        Slot::Usb(input.usb),
+        Slot::Search,
+    ];
+    let left = StripLeft::Text;
+    let strip = top_strip(
+        &mut c.s,
+        fonts,
+        orientation,
+        input.light,
+        Strip {
+            left,
+            slots: &slots,
+        },
+    );
     c.targets.extend(strip.targets);
-    c.targets.extend(refresh_button(&mut c.s, wi, input.busy));
-    c.targets.extend(search_button(&mut c.s, wi));
-    c.targets
-        .extend(usb_control(&mut c.s, fonts, wi, input.usb));
 
     // Strip text: the clock (dynamic) and date (static) on the first line, the device status
     // (dynamic) on the second. The strip's whole left is the clock card.

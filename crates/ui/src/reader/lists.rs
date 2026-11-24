@@ -1,5 +1,5 @@
 use super::*;
-use crate::controls::{top_strip, StripLeft};
+use crate::strip::{strip_heading, top_strip, Slot, Strip, StripLeft};
 
 /// One index row: a wrapped bold title, a meta line and the target a tap opens.
 pub(super) struct IdxRow {
@@ -22,11 +22,39 @@ pub(super) enum Blank<'a> {
     Centre(&'a str),
 }
 
+/// The header of a [`paged_list`]: the Back button and a title (the contents), or the shared top
+/// strip (`home`, the title with page n / N, the magnifier and the light / rotate / Settings
+/// cluster) with `light` the selected light segment.
+#[derive(Clone, Copy)]
+pub(super) enum ListHead {
+    Back,
+    Strip { light: u8 },
+}
+
+/// Draw rows `range` of `heights` from `y0`, one per `row(canvas, k, y)` call, each row's hit rect
+/// spanning `x..x + w` and its height; returns the rects with the targets `row` gave. Shared by the
+/// lists and the search results.
+pub(crate) fn draw_rows(
+    c: &mut Canvas,
+    y0: i32,
+    heights: &[i32],
+    range: std::ops::Range<usize>,
+    (x, w): (i32, i32),
+    mut row: impl FnMut(&mut Canvas, usize, i32) -> Target,
+) -> Vec<(Rect, Target)> {
+    let mut y = y0;
+    let mut hits = Vec::new();
+    for k in range {
+        let target = row(c, k, y);
+        hits.push((Rect::new(x, y, w as u32, heights[k] as u32), target));
+        y += heights[k];
+    }
+    hits
+}
+
 /// The paginated list frame shared by the reading queues, the Bookshelf and the contents: the
-/// chrome, the empty-list note and the row loop. `heights` is each row's height; `row` draws row
-/// `k` at `y` and returns the target a tap on it opens. `light` `Some(segment)` replaces the
-/// chrome's Back and heading with the shared top strip (`home`, the title with page n / N, and the
-/// light / rotate / Settings cluster); `None` keeps them (the contents).
+/// header (`head`), the pager footer, the empty-list note and the row loop. `heights` is each
+/// row's height; `row` draws row `k` at `y` and returns the target a tap on it opens.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paged_list(
     fonts: &Fonts,
@@ -34,44 +62,42 @@ pub(super) fn paged_list(
     header: &str,
     heights: &[i32],
     page: usize,
-    light: Option<u8>,
+    head: ListHead,
     blank: Blank,
     mut row: impl FnMut(&mut Canvas, Geo, usize, i32) -> Target,
 ) -> Frame {
     let g = Geo::new(orientation);
     let mut c = Canvas::new(fonts, orientation);
-    let starts = row_pages(g, heights);
+    let starts = g.pages(heights);
     let count = starts.len();
     let page = page.min(count - 1);
     let end = starts.get(page + 1).copied().unwrap_or(heights.len());
-    let mut chrome = chrome(&mut c, g, page, count, Head { title: header });
-    let mut strip_targets = Vec::new();
-    if let Some(light) = light {
-        // The strip replaces the chrome's Back button and heading (both sit above `BODY_TOP`).
-        c.fill(0, 0, g.w, BODY_TOP, 255);
-        chrome.controls.clear();
-        let d = top_strip(&mut c.s, g.w, light, StripLeft::HomeSearch);
-        let w = d.text_end - d.text_x;
-        c.fit(Weight::Bold, header, 28.0, d.text_x, 42, w, 0);
-        c.fit(
-            Weight::Regular,
-            &format!("page {} / {}", page + 1, count),
-            24.0,
-            d.text_x,
-            76,
-            w,
-            0x50,
-        );
-        strip_targets = d.targets;
-        // The page label opens search too.
-        strip_targets.push((Rect::new(d.text_x, 56, w.max(0) as u32, 40), Target::Search));
+    // The strip's controls win over the rows and the zones; Back is checked after the rows.
+    let (mut front, mut back) = (Vec::new(), Vec::new());
+    match head {
+        ListHead::Back => back.push(back_header(&mut c, header)),
+        ListHead::Strip { light } => {
+            let strip = Strip {
+                left: StripLeft::Home,
+                slots: &[Slot::Search],
+            };
+            let d = top_strip(&mut c.s, fonts, orientation, light, strip);
+            strip_heading(
+                &mut c,
+                &d,
+                header,
+                Some(&format!("page {} / {}", page + 1, count)),
+            );
+            front = d.targets;
+            // The page label opens search too.
+            let w = (d.text_end - d.text_x).max(0) as u32;
+            front.push((Rect::new(d.text_x, 56, w, 40), Target::Search));
+        }
     }
-    // Row targets are checked before the page zones (first match wins).
+    let zones = pager_footer(&mut c, g, page, count);
     match blank {
         Blank::Unavailable(reason) => {
-            let t = "unavailable";
-            let w = fonts.measure(Weight::Bold, t, 44.0);
-            fonts.draw(&mut c.s, Weight::Bold, t, 44.0, (g.w - w) / 2, 600, 0x50);
+            c.center_in(Weight::Bold, "unavailable", 44.0, 0, g.w, 600, 0x50);
             if let Some(reason) = reason {
                 let r = fonts.ellipsize(Weight::Regular, reason, 26.0, MEASURE);
                 fonts.draw(&mut c.s, Weight::Regular, &r, 26.0, g.tx, 660, 0x70);
@@ -82,28 +108,27 @@ pub(super) fn paged_list(
         }
         Blank::Centre(t) if heights.is_empty() => {
             let t = fonts.ellipsize(Weight::Medium, t, 36.0, MEASURE);
-            let w = fonts.measure(Weight::Medium, &t, 36.0);
-            fonts.draw(&mut c.s, Weight::Medium, &t, 36.0, (g.w - w) / 2, 600, 0x50);
+            c.center_in(Weight::Medium, &t, 36.0, 0, g.w, 600, 0x50);
         }
         _ => {}
     }
-    let mut y = BODY_TOP;
-    for (k, &row_h) in heights.iter().enumerate().take(end).skip(starts[page]) {
-        let target = row(&mut c, g, k, y);
-        // Landscape: only the text column opens a row; the margins page-turn.
-        let row_rect = if orientation == Orientation::Landscape {
-            Rect::new(g.tx, y, MEASURE as u32, row_h as u32)
-        } else {
-            Rect::new(0, y, g.w as u32, row_h as u32)
-        };
-        c.targets.push((row_rect, target));
-        y += row_h;
-    }
-    // The strip's controls win over the rows and the zones.
-    let mut targets = strip_targets;
-    targets.append(&mut c.targets);
-    c.targets = targets;
-    chrome.push_into(&mut c);
+    // Landscape: only the text column opens a row; the margins page-turn.
+    let span = match orientation {
+        Orientation::Landscape => (g.tx, MEASURE),
+        Orientation::Portrait => (0, g.w),
+    };
+    let hits = draw_rows(
+        &mut c,
+        BODY_TOP,
+        heights,
+        starts[page]..end,
+        span,
+        |c, k, y| row(c, g, k, y),
+    );
+    front.extend(hits);
+    front.extend(back);
+    front.extend(zones);
+    c.targets = front;
     c.finish(Vec::new(), count)
 }
 
@@ -174,12 +199,12 @@ pub(crate) fn wrap_title(fonts: &Fonts, title: &str) -> Vec<String> {
 
 /// An index row's height from its wrapped title: one or two title lines.
 fn title_row_h(g: Geo, lines: &[String]) -> i32 {
-    row_height(g.o, lines)
+    row_height(g.o, lines.len())
 }
 
-/// A list row's height in `o` from its wrapped title lines (one or two shown).
-pub(crate) fn row_height(o: Orientation, lines: &[String]) -> i32 {
-    Geo::new(o).row_h() - TITLE_LINE * (2 - lines.len().clamp(1, 2) as i32)
+/// A list row's height in `o` for `lines` wrapped title lines (one or two shown).
+pub(crate) fn row_height(o: Orientation, lines: usize) -> i32 {
+    Geo::new(o).row_h() - TITLE_LINE * (2 - lines.clamp(1, 2) as i32)
 }
 
 /// The paginated index frame shared by the reading queues and the Bookshelf.
@@ -205,7 +230,7 @@ pub(super) fn index_frame(
         header,
         &heights,
         page,
-        Some(light),
+        ListHead::Strip { light },
         blank,
         |c, g, k, y| {
             let (e, lines, row_h) = (&rows_in[k], &titles[k], heights[k]);
@@ -259,7 +284,7 @@ pub fn reading_index_page_of(
         .map(|e| title_row_h(g, &wrap_title(fonts, &e.title)))
         .collect();
     // A page's start depends only on the rows before it, so the prefix pages exactly as the whole.
-    Some(row_pages(g, &heights).len() - 1)
+    Some(g.pages(&heights).len() - 1)
 }
 
 /// `page` clamped to the [`reading_index`] page count, from layout alone. Titles are wrapped only
@@ -276,11 +301,11 @@ pub fn reading_index_clamp_page(
     let mut heights = Vec::new();
     for e in index_entries(feed, queue, read) {
         heights.push(title_row_h(g, &wrap_title(fonts, &e.title)));
-        if row_pages(g, &heights).len() > page {
+        if g.pages(&heights).len() > page {
             return page;
         }
     }
-    row_pages(g, &heights).len() - 1
+    g.pages(&heights).len() - 1
 }
 
 /// The reading index: one paginated list of items (title, publication, minutes).
@@ -348,7 +373,7 @@ pub fn bookshelf_index_page_of(
         .iter()
         .map(|b| title_row_h(g, &wrap_title(fonts, &b.title)))
         .collect();
-    Some(row_pages(g, &heights).len() - 1)
+    Some(g.pages(&heights).len() - 1)
 }
 
 /// The Bookshelf list: one paginated list of books (title, "author · NN%"), each row a
@@ -448,7 +473,7 @@ pub fn toc_index(fonts: &Fonts, toc: &[TocEntry], page: usize, orientation: Orie
         &header,
         &heights,
         page,
-        None,
+        ListHead::Back,
         Blank::Centre("No contents"),
         |c, g, k, y| {
             let e = &toc[k];

@@ -1,7 +1,8 @@
 //! The drawing canvas every frame builder shares: the surface, the fonts and the hit targets being
 //! collected, with the text, fill, shape and button helpers on top.
 
-use crate::controls::{disk, outline_button, ring};
+use crate::controls::{centered_x, outline_button};
+use crate::icons::{disk, ring};
 use crate::text::{Fonts, Weight};
 use crate::{frame_rect, size, Frame, Orientation, Target};
 use screen::{Rect, Surface};
@@ -51,6 +52,21 @@ impl<'a> Canvas<'a> {
     pub(crate) fn center2(&mut self, w: Weight, t: &str, px: f32, mid2: i32, y: i32, g: u8) {
         let tw = self.f.measure(w, t, px);
         self.text(w, t, px, (mid2 - tw) / 2, y, g);
+    }
+    /// `t` centred in the span `x..x + width`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn center_in(
+        &mut self,
+        w: Weight,
+        t: &str,
+        px: f32,
+        x: i32,
+        width: i32,
+        y: i32,
+        g: u8,
+    ) {
+        let x = centered_x(self.f, w, t, px, x, width);
+        self.text(w, t, px, x, y, g);
     }
     /// Draw `t` ellipsized to `max_w`.
     #[allow(clippy::too_many_arguments)]

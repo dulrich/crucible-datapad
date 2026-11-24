@@ -6,9 +6,11 @@ mod canvas;
 mod controls;
 mod dashboard;
 mod gauge;
+mod icons;
 mod reader;
 mod search;
 mod settings;
+mod strip;
 mod text;
 
 use feeds::cache::Cached;
