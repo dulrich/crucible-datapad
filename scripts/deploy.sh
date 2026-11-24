@@ -26,13 +26,9 @@ Refuses (non-zero) when none is mounted. Never unmounts or powers off anything.
 USAGE
     exit 0 ;;
 esac
-# tool-scoped build id: last commit touching the repo root outside the control-plane paths, plus -dirty if a non-excluded tracked file is modified
+# the one shell copy of the build id lives in gates.sh, called as a child so its exec guard sees its own path
 build_id() {
-  root=$(dirname "$0")/..
-  id=$(git -C "$root" --no-optional-locks log -1 --format=%H -- . ':(exclude)plans' ':(exclude)references' ':(exclude,glob)**/FEEDBACK.md' ':(exclude,glob)**/INITIATIVE.md' 2>/dev/null) || id=
-  [ -n "$id" ] || id=unknown
-  if [ "$id" != unknown ] && [ -n "$(git -C "$root" --no-optional-locks status --porcelain --untracked-files=no -- . ':(exclude)plans' ':(exclude)references' ':(exclude,glob)**/FEEDBACK.md' ':(exclude,glob)**/INITIATIVE.md' 2>/dev/null)" ]; then id=$id-dirty; fi
-  echo "$id"
+  sh "$(dirname "$0")/gates.sh" --build
 }
 case "${1:-}" in
   --build|--version)

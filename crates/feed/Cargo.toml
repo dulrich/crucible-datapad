@@ -3,7 +3,7 @@ name = "datapad-feed"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-build = "build.rs"
+build = "../build-id.rs"
 
 [lib]
 name = "datapad_feed"
