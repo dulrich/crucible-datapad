@@ -370,13 +370,12 @@ impl Session {
         // Every open starts hidden; a prev/next step under the stay-shown setting shows them after.
         self.controls = false;
         self.read = Some(Reading::note(images));
-        self.view = View::Item {
+        self.go(View::Item {
             item: Box::new(item),
             page: 0,
             origin,
             queue,
-        };
-        self.policy.view_changed();
+        });
     }
 
     /// Open `id` as a tapped index row does: from the cache (refreshing a stale copy in the

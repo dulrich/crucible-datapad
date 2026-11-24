@@ -187,13 +187,9 @@ pub struct Session {
     pub overlay_quiet: Option<Instant>,
     /// The reader controls of the open item or book are shown (session state, not a `View`).
     pub controls: bool,
-    /// The tap being handled changed `controls`: its redraw is a [`Draw::Overlay`].
-    overlay_draw: bool,
-    /// The search view's memory (in memory only): the last query, its page and the view it was
-    /// opened from, and the row set snapshot the frame and the hit map both come from.
+    /// The search view's memory (in memory only): the last search view whole (query, page, the view
+    /// it was opened from), and the row set snapshot the frame and the hit map both come from.
     search: feeds::Search,
-    /// The tap being handled edited the search query or page: its redraw is a [`Draw::Search`].
-    search_draw: bool,
     /// The id of an uncached prev/next open waiting on its fetch: the deferred open follows the
     /// after-nav setting (a list tap or a cancelled fetch clears it, then the open starts hidden).
     pending_nav: Option<String>,
@@ -281,9 +277,7 @@ impl Session {
             turn_quiet: None,
             overlay_quiet: None,
             controls: false,
-            overlay_draw: false,
             search: feeds::Search::default(),
-            search_draw: false,
             pending_nav: None,
             power_quiet: None,
             power_run: false,
@@ -477,9 +471,7 @@ impl Session {
         // The page is clamped here, where the page count is known: a remembered page opens
         // unclamped (`open_item`) and lands on the last page when the item got shorter.
         self.view.clamp_page(frame.pages);
-        if let View::Search { query, page, from } = &self.view {
-            self.search.remember(query, *page, from);
-        }
+        self.search.keep(&self.view);
         if let View::Index { queue, page } = &self.view {
             if *queue == QueueId::Bookshelf {
                 self.shelf_page = *page;
@@ -510,6 +502,12 @@ impl Session {
         if let Some(b) = self.fx.battery(self.ops.as_mut()) {
             self.battery = b;
         }
+    }
+
+    /// Show `view`: the one place a view change also tells the redraw policy.
+    pub(super) fn go(&mut self, view: View) {
+        self.view = view;
+        self.policy.view_changed();
     }
 
     /// The session is ending: persist the open item's or book's anchor with the rest of the state

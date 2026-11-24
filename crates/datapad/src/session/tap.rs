@@ -12,8 +12,56 @@ use screen::Orientation;
 use std::time::Instant;
 use ui::{QueueId, Setting, Target, AUTO_AWAY_CHOICES_MIN, REFRESH_CHOICES_MIN};
 
-/// What a tap redraws: the wave, and whether it turned a page (`None` = no redraw).
-type Redraw = Option<(Wave, bool)>;
+/// What a tap redraws: nothing, the whole frame (with its wave, and whether it turned a page), the
+/// reader-controls overlay, or only the search rects. `on_tap` maps it to a [`Draw`] in one place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Redraw {
+    None,
+    Whole { wave: Wave, turned: bool },
+    Overlay,
+    Search,
+}
+
+impl Redraw {
+    /// A navigation redraw: the whole frame on the nav wave, no page turned.
+    const NAV: Redraw = Redraw::Whole {
+        wave: Wave::Nav,
+        turned: false,
+    };
+
+    /// A navigation redraw on `wave`; none when the handler produced no wave.
+    fn nav(wave: Option<Wave>) -> Redraw {
+        wave.map_or(Redraw::None, |wave| Redraw::Whole {
+            wave,
+            turned: false,
+        })
+    }
+}
+
+/// A page-turn drain: folds the already-queued turns of the session into `(net delta, turns)`.
+trait Drain: FnOnce(&Session, i32) -> (i32, usize) {}
+impl<F: FnOnce(&Session, i32) -> (i32, usize)> Drain for F {}
+
+/// The tap being dispatched: its target, when the finger came down, the time, the request being
+/// built and the page-turn drain.
+struct Tap<'a, D> {
+    t: &'a Target,
+    t_down: Instant,
+    now: u64,
+    req: &'a mut Req,
+    drain: D,
+}
+
+/// Where a reader exit goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    /// Home: the dashboard.
+    Home,
+    /// List: the list the reader was opened from, at the page holding it.
+    List,
+    /// Back: the view it was opened from.
+    Back,
+}
 
 impl Session {
     /// A tap or swipe resolved to `target` (touched down at `t_down`). A page turn calls
@@ -35,8 +83,6 @@ impl Session {
             logf!("tap: dropped (touched during the controls redraw)");
             return req;
         }
-        self.overlay_draw = false;
-        self.search_draw = false;
         // Any tap abandons a pending uncached open (a row tap below may set a new one).
         let abandoned = self.pending.take();
         self.pending_nav = None;
@@ -48,47 +94,51 @@ impl Session {
             t => t,
         };
         let home = matches!(target, Some(Target::Home)) && !matches!(self.view, View::Dashboard);
-        let mut draw = match target {
+        let mut redraw = match target {
             Some(t) => match self.tap_any(t, now, &mut req) {
                 Some(d) => d,
-                None => match &self.view {
-                    View::Dashboard => self.tap_dashboard(t, t_down, now, &mut req, drain),
-                    View::Item { .. } => self.tap_item(t, t_down, now, &mut req, drain),
-                    View::Book { .. } => self.tap_book(t, t_down, drain),
-                    View::Search { .. } => self.tap_search(t),
-                    View::Toc { .. } => self.tap_toc(t, t_down, now, &mut req, drain),
-                    View::Note { .. } => self.tap_note(t, t_down, now, &mut req, drain),
-                    View::Index { .. } | View::Settings { .. } => {
-                        self.tap_paged(t, t_down, now, &mut req, drain)
+                None => {
+                    let k = Tap {
+                        t,
+                        t_down,
+                        now,
+                        req: &mut req,
+                        drain,
+                    };
+                    match &self.view {
+                        View::Dashboard => self.tap_dashboard(k),
+                        View::Item { .. } => self.tap_item(k),
+                        View::Book { .. } => self.tap_book(k),
+                        View::Search { .. } => self.tap_search(k.t),
+                        View::Toc { .. } => self.tap_toc(k),
+                        View::Note { .. } => self.tap_note(k),
+                        View::Index { .. } | View::Settings { .. } => self.tap_paged(k),
                     }
-                },
+                }
             },
-            None => None,
+            None => Redraw::None,
         };
-        if draw.is_none() && abandoned.is_some() && self.pending.is_none() {
-            draw = Some((Wave::Nav, false)); // clear the abandoned row's busy state
+        if redraw == Redraw::None && abandoned.is_some() && self.pending.is_none() {
+            redraw = Redraw::NAV; // clear the abandoned row's busy state
         }
         if matches!(self.view, View::Book { .. }) {
             self.book_hints(&mut req);
         }
-        if let (Some(_), true) = (draw, self.overlay_draw) {
-            req.draws.push(Draw::Overlay);
-        } else if let (Some(_), true) = (draw, self.search_draw) {
-            req.draws.push(Draw::Search);
-        } else if let Some((wave, turned)) = draw {
-            req.draws.push(Draw::Whole {
+        match redraw {
+            Redraw::None => {}
+            Redraw::Overlay => req.draws.push(Draw::Overlay),
+            Redraw::Search => req.draws.push(Draw::Search),
+            Redraw::Whole { wave, turned } => req.draws.push(Draw::Whole {
                 wave,
                 turned,
                 prefetch_index: true,
-            });
+            }),
         }
         // Home onto the dashboard (a list, an item or a book: every path lands here): on power, refresh
-        // when stale. The dashboard is redrawn whole anyway, so the Busy partial is dropped.
+        // when stale. The dashboard is redrawn whole anyway, so no Busy partial is requested.
         if home && matches!(self.view, View::Dashboard) {
-            self.home_landed(now, &mut req);
-            if req.draws.iter().any(|d| matches!(d, Draw::Whole { .. })) {
-                req.draws.retain(|d| *d != Draw::Busy);
-            }
+            let whole = req.draws.iter().any(|d| matches!(d, Draw::Whole { .. }));
+            self.home_landed(now, &mut req, whole);
         }
         req
     }
@@ -96,18 +146,17 @@ impl Session {
     /// The targets that mean the same in whatever view they are tapped (controls, rows, the exit
     /// intents): `None` = a per-view target. A control whose value is refused draws nothing.
     fn tap_any(&mut self, t: &Target, now: u64, req: &mut Req) -> Option<Redraw> {
-        let nav = |w: Option<Wave>| w.map(|w| (w, false));
         Some(match t {
-            Target::Card(c) if !self.card_needs_refresh(c, now) => None,
+            Target::Card(c) if !self.card_needs_refresh(c, now) => Redraw::None,
             Target::Card(_) | Target::Refresh => {
-                self.start_refresh(req);
+                self.start_refresh(req, true);
                 self.sched.refreshed(now);
-                None
+                Redraw::None
             }
             Target::Light(i) if *i <= 2 => {
                 self.light.select(self.fx.as_mut(), self.ops.as_mut(), *i);
                 self.persist();
-                Some((Wave::Nav, false))
+                Redraw::NAV
             }
             Target::AwayMode(i) if AwayMode::from_index(*i).is_some() => {
                 self.away_mode = AwayMode::from_index(*i);
@@ -117,29 +166,29 @@ impl Session {
                     self.effective_mode().index()
                 );
                 self.persist();
-                Some((Wave::Nav, false))
+                Redraw::NAV
             }
-            Target::Light(_) | Target::AwayMode(_) => None,
-            Target::Rotate => Some((self.rotate(), false)),
+            Target::Light(_) | Target::AwayMode(_) => Redraw::None,
+            Target::Rotate => Redraw::nav(Some(self.rotate())),
             // The strip's magnifier (dashboard) or a list's page label opens search.
             Target::Search if matches!(self.view, View::Dashboard | View::Index { .. }) => {
                 self.open_search(self.view.clone());
-                Some((Wave::Nav, false))
+                Redraw::NAV
             }
-            Target::Set(s) => nav(self.apply(*s)),
-            Target::ReadingRow(id) => nav(self.open_row(id, req)),
-            Target::OpenBook(id) => nav(self.open_book(id, req)),
+            Target::Set(s) => Redraw::nav(self.apply(*s)),
+            Target::ReadingRow(id) => Redraw::nav(self.open_row(id, req)),
+            Target::OpenBook(id) => Redraw::nav(self.open_book(id, req)),
             Target::Book(path) => {
                 // The event loop ends the session; `run` opens the book after the restore.
                 logf!("bookshelf: open requested {path}");
                 self.after = After::OpenBook(path.clone());
-                None
+                Redraw::None
             }
             Target::Exit => {
                 // Settings' `Exit Datapad`: the event loop ends the session like the exit hold.
                 logf!("exit button");
                 self.after = After::Exit;
-                None
+                Redraw::None
             }
             Target::Usb => {
                 if crate::usb::button_acts(self.cfg.usb, crate::usb::link()) {
@@ -151,7 +200,7 @@ impl Session {
                         crate::usb::link()
                     );
                 }
-                None
+                Redraw::None
             }
             _ => return None,
         })
@@ -205,16 +254,10 @@ impl Session {
     }
 
     /// The dashboard: a queue tab selects it, the selected one opens its list.
-    fn tap_dashboard(
-        &mut self,
-        t: &Target,
-        t_down: Instant,
-        now: u64,
-        req: &mut Req,
-        drain: impl FnOnce(&Session, i32) -> (i32, usize),
-    ) -> Redraw {
+    fn tap_dashboard<D: Drain>(&mut self, k: Tap<'_, D>) -> Redraw {
+        let (t, now) = (k.t, k.now);
         let Target::Queue(q) = t else {
-            return self.tap_paged(t, t_down, now, req, drain);
+            return self.tap_paged(k);
         };
         if *q == self.queue_tab {
             // The selected tab (or its "open list" affordance) opens the list.
@@ -234,12 +277,11 @@ impl Session {
                 _ if *q == QueueId::Bookshelf => self.shelf_page,
                 _ => 0,
             };
-            self.view = View::Index { queue: *q, page };
-            self.policy.view_changed();
+            self.go(View::Index { queue: *q, page });
         } else {
             self.queue_tab = *q;
         }
-        Some((Wave::Nav, false))
+        Redraw::NAV
     }
 
     /// The search view: a key edits the query and a page tap or swipe turns the results page; both
@@ -247,63 +289,94 @@ impl Session {
     /// page-turn quiet window. The rest (Home, Back, Settings) is the view's navigation.
     fn tap_search(&mut self, t: &Target) -> Redraw {
         if matches!(t, Target::Key(_) | Target::KeyBackspace | Target::KeyClear) {
-            if !self.search_key(t) {
-                return None;
-            }
-            self.search_draw = true;
-            return Some((Wave::Nav, false));
+            return if self.search_key(t) {
+                Redraw::Search
+            } else {
+                Redraw::None
+            };
         }
         if let Some(p) = self.view.turned_page(t, self.pages()) {
             self.view.set_page(p);
-            self.search_draw = true;
-            return Some((Wave::Nav, false));
+            return Redraw::Search;
         }
         self.tap_navigate(t)
     }
 
-    /// An open item: its read mark and Back (to the page of the queue's index that holds it).
-    fn tap_item(
-        &mut self,
-        t: &Target,
-        t_down: Instant,
-        now: u64,
-        req: &mut Req,
-        drain: impl FnOnce(&Session, i32) -> (i32, usize),
-    ) -> Redraw {
-        let View::Item {
-            item,
-            origin,
-            queue,
-            ..
-        } = &self.view
-        else {
-            return None;
+    /// Leave the open item or book for `to`: store its anchor (a book is also closed and the
+    /// Bookshelf rows rebuilt, so a list resolved after it sees the book moved to the top), then
+    /// follow the `Origin` the reader was opened from.
+    ///
+    /// The two orders the exit used to be written in (a book's Back computed its target view before
+    /// `close_book(); rejoin()`, List after) are equivalent: `View::navigate` reads only the view,
+    /// which neither call touches, and a book's Back target is the raw origin page. Everything that
+    /// reads the rebuilt rows (the Bookshelf page of a List) runs after them, as before.
+    fn leave_reader(&mut self, to: Leave, now: u64) -> Redraw {
+        let (is_book, id, origin, queue) = match &self.view {
+            View::Item {
+                item,
+                origin,
+                queue,
+                ..
+            } => (false, item.id.clone(), *origin, *queue),
+            View::Book { id, origin, .. } => (true, id.clone(), *origin, QueueId::Bookshelf),
+            _ => return Redraw::None,
         };
-        match t {
-            Target::ShowControls | Target::HideControls => return self.set_controls(t),
-            Target::Home => {
-                self.leave_reading();
-                self.view = View::Dashboard;
-                self.policy.view_changed();
+        self.leave_reading();
+        if is_book {
+            self.close_book();
+            // Opening moved the book to the top of the shelf: resolve its row now.
+            self.rejoin();
+        }
+        if to == Leave::Home {
+            self.go(View::Dashboard);
+            return Redraw::NAV;
+        }
+        if origin == Origin::Search {
+            self.back_to_search();
+            return Redraw::NAV;
+        }
+        let page = match (to, origin, is_book) {
+            (Leave::Back, Origin::Dashboard | Origin::Search, _) => {
+                self.go(View::Dashboard);
+                return Redraw::NAV;
             }
-            Target::List => {
-                let (id, origin, queue) = (item.id.clone(), *origin, *queue);
+            // The item last shown may sit on another index page than the one it was opened from
+            // (next/prev), so find its page in the queue's current index.
+            (Leave::Back, Origin::Index(from), false) => self.index_page_of(queue, &id, from, now),
+            (Leave::Back, Origin::Index(from), true) => from,
+            (_, _, true) => {
+                ui::bookshelf_index_page_of(&self.fonts, &self.books, self.orientation, &id)
+                    .unwrap_or_else(|| match origin {
+                        Origin::Dashboard | Origin::Search => 0,
+                        Origin::Index(p) => {
+                            p.min(self.index_frame(QueueId::Bookshelf, 0, 0).pages.max(1) - 1)
+                        }
+                    })
+            }
+            (_, _, false) => {
                 let from = match origin {
                     Origin::Dashboard | Origin::Search => 0,
                     Origin::Index(p) => p,
                 };
-                self.leave_reading();
-                if origin == Origin::Search {
-                    self.back_to_search();
-                } else {
-                    self.view = View::Index {
-                        queue,
-                        page: self.list_page_of(queue, &id, from, now),
-                    };
-                    self.policy.view_changed();
-                }
+                self.list_page_of(queue, &id, from, now)
             }
+        };
+        self.go(View::Index { queue, page });
+        Redraw::NAV
+    }
+
+    /// An open item: its read mark and Back (to the page of the queue's index that holds it).
+    fn tap_item<D: Drain>(&mut self, k: Tap<'_, D>) -> Redraw {
+        let (t, now) = (k.t, k.now);
+        match t {
+            Target::ShowControls | Target::HideControls => return self.set_controls(t),
+            Target::Home => return self.leave_reader(Leave::Home, now),
+            Target::List => return self.leave_reader(Leave::List, now),
+            Target::Back => return self.leave_reader(Leave::Back, now),
             Target::MarkRead => {
+                let View::Item { item, .. } = &self.view else {
+                    return Redraw::None;
+                };
                 let mut o = net::lock(&self.outbox);
                 let m = o.toggle(&item.id);
                 let t = Instant::now();
@@ -313,87 +386,26 @@ impl Session {
                 }
                 drop(o);
                 logf!("mark-read {}: {m}", item.id);
-                req.net.push(NetCmd::OutboxChanged);
+                k.req.net.push(NetCmd::OutboxChanged);
             }
-            Target::Back => {
-                // The item last shown may sit on another index page than the one it was
-                // opened from (next/prev), so find its page in the queue's current index.
-                let (id, origin, queue) = (item.id.clone(), *origin, *queue);
-                self.leave_reading();
-                match origin {
-                    Origin::Search => self.back_to_search(),
-                    Origin::Dashboard => {
-                        self.view = View::Dashboard;
-                        self.policy.view_changed();
-                    }
-                    Origin::Index(from) => {
-                        self.view = View::Index {
-                            queue,
-                            page: self.index_page_of(queue, &id, from, now),
-                        };
-                        self.policy.view_changed();
-                    }
-                }
-            }
-            _ => return self.tap_paged(t, t_down, now, req, drain),
+            _ => return self.tap_paged(k),
         }
-        Some((Wave::Nav, false))
+        Redraw::NAV
     }
 
     /// An open book: section steps, contents, a note reference, Back (closing it) and page turns
     /// across sections.
-    fn tap_book(
-        &mut self,
-        t: &Target,
-        t_down: Instant,
-        drain: impl FnOnce(&Session, i32) -> (i32, usize),
-    ) -> Redraw {
-        let View::Book {
-            section,
-            id,
-            origin,
-            ..
-        } = &self.view
-        else {
-            return None;
+    fn tap_book<D: Drain>(&mut self, k: Tap<'_, D>) -> Redraw {
+        let (t, t_down, now, drain) = (k.t, k.t_down, k.now, k.drain);
+        let View::Book { section, .. } = &self.view else {
+            return Redraw::None;
         };
-        let (section, book_id, origin) = (*section, id.clone(), *origin);
+        let section = *section;
         match t {
             Target::ShowControls | Target::HideControls => return self.set_controls(t),
-            Target::Home => {
-                self.leave_reading();
-                self.close_book();
-                self.rejoin();
-                self.view = View::Dashboard;
-                self.policy.view_changed();
-            }
-            Target::List => {
-                self.leave_reading();
-                self.close_book();
-                // Opening moved the book to the top of the shelf: resolve its row now.
-                self.rejoin();
-                if origin == Origin::Search {
-                    self.back_to_search();
-                    return Some((Wave::Nav, false));
-                }
-                let page = ui::bookshelf_index_page_of(
-                    &self.fonts,
-                    &self.books,
-                    self.orientation,
-                    &book_id,
-                )
-                .unwrap_or_else(|| match origin {
-                    Origin::Dashboard | Origin::Search => 0,
-                    Origin::Index(p) => {
-                        p.min(self.index_frame(QueueId::Bookshelf, 0, 0).pages.max(1) - 1)
-                    }
-                });
-                self.view = View::Index {
-                    queue: QueueId::Bookshelf,
-                    page,
-                };
-                self.policy.view_changed();
-            }
+            Target::Home => return self.leave_reader(Leave::Home, now),
+            Target::List => return self.leave_reader(Leave::List, now),
+            Target::Back => return self.leave_reader(Leave::Back, now),
             Target::PrevItem | Target::NextItem => {
                 let n = self
                     .open_book_src()
@@ -410,58 +422,38 @@ impl Session {
                     }
                     _ => {
                         logf!("book nav: no such section");
-                        return None;
+                        return Redraw::None;
                     }
                 }
             }
             Target::Toc => {
                 self.controls = false;
-                self.view = View::Toc {
+                self.go(View::Toc {
                     page: 0,
                     from: Box::new(self.view.clone()),
-                };
-                self.policy.view_changed();
+                });
             }
             Target::Note(id) => return self.open_note(id),
-            Target::Back => {
-                self.leave_reading();
-                if origin == Origin::Search {
-                    self.close_book();
-                    self.rejoin();
-                    self.back_to_search();
-                    return Some((Wave::Nav, false));
-                }
-                let v = self.view.navigate(&Target::Back, 1)?;
-                self.close_book();
-                self.rejoin();
-                self.view = v;
-                self.policy.view_changed();
-            }
             _ => {
                 return match coalesce::turn_of(t) {
                     Some(_) if is_stale(self.turn_quiet, t_down) => {
                         logf!("page turn: dropped (touched during redraw)");
-                        None
+                        Redraw::None
                     }
-                    Some(first) => self.book_turn(first, drain).map(|w| (w, true)),
+                    Some(first) => self
+                        .book_turn(first, drain)
+                        .map_or(Redraw::None, |wave| Redraw::Whole { wave, turned: true }),
                     None => self.tap_navigate(t),
                 };
             }
         }
-        Some((Wave::Nav, false))
+        Redraw::NAV
     }
 
     /// The book's contents: an entry jumps to its anchor.
-    fn tap_toc(
-        &mut self,
-        t: &Target,
-        t_down: Instant,
-        now: u64,
-        req: &mut Req,
-        drain: impl FnOnce(&Session, i32) -> (i32, usize),
-    ) -> Redraw {
-        let Target::TocEntry(n) = t else {
-            return self.tap_paged(t, t_down, now, req, drain);
+    fn tap_toc<D: Drain>(&mut self, k: Tap<'_, D>) -> Redraw {
+        let Target::TocEntry(n) = k.t else {
+            return self.tap_paged(k);
         };
         let jump = match (self.open_book_src(), self.view.base()) {
             (
@@ -486,31 +478,23 @@ impl Session {
         };
         let Some((v, section, block, char)) = jump else {
             logf!("toc: no entry {n}");
-            return None;
+            return Redraw::None;
         };
         self.controls = false;
-        self.view = v;
         self.resume = Some(Resume {
             section,
             block,
             char,
         });
-        self.policy.view_changed();
-        Some((Wave::Nav, false))
+        self.go(v);
+        Redraw::NAV
     }
 
     /// A footnote: a note reference inside it follows that note.
-    fn tap_note(
-        &mut self,
-        t: &Target,
-        t_down: Instant,
-        now: u64,
-        req: &mut Req,
-        drain: impl FnOnce(&Session, i32) -> (i32, usize),
-    ) -> Redraw {
-        match t {
+    fn tap_note<D: Drain>(&mut self, k: Tap<'_, D>) -> Redraw {
+        match k.t {
             Target::Note(id) => self.open_note(id),
-            _ => self.tap_paged(t, t_down, now, req, drain),
+            _ => self.tap_paged(k),
         }
     }
 
@@ -521,38 +505,36 @@ impl Session {
             .is_some_and(|b| b.book.notes.iter().any(|x| x.id == id))
         {
             logf!("note {id}: not in the book");
-            return None;
+            return Redraw::None;
         }
-        self.view = View::Note {
+        self.go(View::Note {
             id: id.to_string(),
             page: 0,
             from: Box::new(self.view.clone()),
-        };
-        self.policy.view_changed();
-        Some((Wave::Nav, false))
+        });
+        Redraw::NAV
     }
 
     /// Show or hide the reader controls (a partial overlay redraw, not a navigation).
     fn set_controls(&mut self, t: &Target) -> Redraw {
         let show = *t == Target::ShowControls;
         if self.controls == show {
-            return None;
+            return Redraw::None;
         }
         self.controls = show;
-        self.overlay_draw = true;
-        Some((Wave::Nav, false))
+        Redraw::Overlay
     }
 
     /// What every view but a book does with the rest: next/prev item (the queue's neighbour),
     /// then page turns (the queued ones folded in, then one render) and navigation.
-    fn tap_paged(
-        &mut self,
-        t: &Target,
-        t_down: Instant,
-        now: u64,
-        req: &mut Req,
-        drain: impl FnOnce(&Session, i32) -> (i32, usize),
-    ) -> Redraw {
+    fn tap_paged<D: Drain>(&mut self, k: Tap<'_, D>) -> Redraw {
+        let Tap {
+            t,
+            t_down,
+            now,
+            req,
+            drain,
+        } = k;
         if let Target::PrevItem | Target::NextItem = t {
             let step = if *t == Target::PrevItem { -1 } else { 1 };
             return match self.neighbour(step, now) {
@@ -567,18 +549,18 @@ impl Session {
                             self.controls = self.prefs.after_nav_preset() == 0;
                         }
                     }
-                    w.map(|w| (w, false))
+                    Redraw::nav(w)
                 }
                 None => {
                     logf!("item nav: no neighbour");
-                    None
+                    Redraw::None
                 }
             };
         }
         match coalesce::turn_of(t) {
             Some(_) if is_stale(self.turn_quiet, t_down) => {
                 logf!("page turn: dropped (touched during redraw)");
-                None
+                Redraw::None
             }
             Some(first) if self.view.turned_page(t, self.pages()).is_some() => {
                 let p0 = self.view.page();
@@ -588,11 +570,14 @@ impl Session {
                     logf!("page turn: coalesced {n} -> page {p}");
                 }
                 if p == p0 {
-                    return None;
+                    return Redraw::None;
                 }
                 self.view.set_page(p);
                 // Full-cadence page turns never touch the nav cadence.
-                Some((self.policy.page_turn(), true))
+                Redraw::Whole {
+                    wave: self.policy.page_turn(),
+                    turned: true,
+                }
             }
             _ => self.tap_navigate(t),
         }
@@ -601,15 +586,16 @@ impl Session {
     /// The view's own navigation for `t` (Settings, Back from a list or a sub-view); entering
     /// Settings leaves the reading position held.
     fn tap_navigate(&mut self, t: &Target) -> Redraw {
-        let v = self.view.navigate(t, self.pages())?;
+        let Some(v) = self.view.navigate(t, self.pages()) else {
+            return Redraw::None;
+        };
         // Settings, the contents and footnotes return to a hidden page.
         self.controls = false;
         if matches!(v, View::Settings { .. }) {
             self.leave_reading();
             self.hold();
         }
-        self.view = v;
-        self.policy.view_changed();
-        Some((Wave::Nav, false))
+        self.go(v);
+        Redraw::NAV
     }
 }

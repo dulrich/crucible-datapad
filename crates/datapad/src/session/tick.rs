@@ -30,14 +30,15 @@ pub enum Drawn {
 }
 
 impl Session {
-    /// Queue a Refresh on the worker and show busy at once (partials of the busy rects only).
-    pub(super) fn start_refresh(&mut self, req: &mut Req) {
+    /// Queue a Refresh on the worker and show busy at once (partials of the busy rects only; `busy_partial`
+    /// false = none requested, the caller draws the whole dashboard).
+    pub(super) fn start_refresh(&mut self, req: &mut Req, busy_partial: bool) {
         req.net.push(NetCmd::Refresh);
         if self.busy {
             return;
         }
         self.busy = true;
-        if matches!(self.view, View::Dashboard) {
+        if busy_partial && matches!(self.view, View::Dashboard) {
             req.draws.push(Draw::Busy);
         }
     }
@@ -146,11 +147,11 @@ impl Session {
     /// A refresh trigger of the power logic (plug, Home): the manual Refresh rule (`start_refresh`, then the
     /// scheduler's last-refresh time moves), so that time is the single refresh age. Nothing starts while
     /// one is in flight.
-    fn power_refresh(&mut self, now: u64, req: &mut Req) {
+    fn power_refresh(&mut self, now: u64, req: &mut Req, busy_partial: bool) {
         if self.busy {
             return;
         }
-        self.start_refresh(req);
+        self.start_refresh(req, busy_partial);
         self.sched.refreshed(now);
     }
 
@@ -170,29 +171,28 @@ impl Session {
         } else if self.light.away() {
             self.plug_pending = true;
         } else {
-            self.stale_power_refresh(now, &mut req);
+            self.stale_power_refresh(now, &mut req, true);
         }
         req
     }
 
     /// The view just became the dashboard from a Home target: on power, refresh when the last refresh is
-    /// older than [`HOME_REFRESH_AGE_SECS`]. The Busy partial is dropped when the whole dashboard is
-    /// redrawn anyway.
-    pub(super) fn home_landed(&mut self, now: u64, req: &mut Req) {
+    /// older than [`HOME_REFRESH_AGE_SECS`]. `whole_coming`: the whole dashboard is redrawn anyway, so no Busy partial is requested.
+    pub(super) fn home_landed(&mut self, now: u64, req: &mut Req, whole_coming: bool) {
         if self.powered {
-            self.stale_power_refresh(now, req);
+            self.stale_power_refresh(now, req, !whole_coming);
         }
     }
 
     /// A power-logic refresh (plug, Home) only when the last refresh is older than
     /// [`HOME_REFRESH_AGE_SECS`] or there was none yet: a replug or a Home right after a refresh starts none.
-    fn stale_power_refresh(&mut self, now: u64, req: &mut Req) {
+    fn stale_power_refresh(&mut self, now: u64, req: &mut Req, busy_partial: bool) {
         let stale = self
             .sched
             .refresh_age(now)
             .is_none_or(|a| a > HOME_REFRESH_AGE_SECS);
         if stale {
-            self.power_refresh(now, req);
+            self.power_refresh(now, req, busy_partial);
         }
     }
 
@@ -211,7 +211,7 @@ impl Session {
             // A plug seen while away: its refresh runs on the first active tick, if still powered and stale.
             self.plug_pending = false;
             if self.powered {
-                self.stale_power_refresh(now, &mut req);
+                self.stale_power_refresh(now, &mut req, true);
             }
         }
         let plan = self.sched.tick(Tick {
@@ -225,7 +225,7 @@ impl Session {
         if plan.refresh_feeds {
             // The status line shows the last known level; the fresh read lands as an `FxDone`.
             self.request_battery();
-            self.start_refresh(&mut req);
+            self.start_refresh(&mut req, true);
         }
         if let Some(due) = plan.due {
             let (wave, dynamic) = self.policy.due(due);

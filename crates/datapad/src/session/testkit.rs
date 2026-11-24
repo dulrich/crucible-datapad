@@ -383,3 +383,32 @@ pub(super) fn result_targets(s: &Session) -> Vec<Target> {
         .map(|(_, t)| t.clone())
         .collect()
 }
+
+/// A shelf of `n` index-only books `bk00..` (titles sort in id order), each on disk.
+pub(super) fn shelf_of(root: &std::path::Path, s: &mut Session, n: usize) {
+    let mut entries = Vec::new();
+    for i in 0..n {
+        let id = format!("bk{i:02}");
+        put_book(
+            root,
+            &id,
+            "r1",
+            &[text_section(0, 150), text_section(1, 5)],
+            json!([]),
+            json!([]),
+        );
+        entries.push(json!({"id": id, "title": format!("Book {i:02}"), "stem": format!("s{i}"), "rev": "r1"}));
+    }
+    std::fs::write(
+        root.join("index.json"),
+        json!({ "books": entries }).to_string(),
+    )
+    .unwrap();
+    s.rejoin();
+}
+
+pub(super) fn rows(ids: &[&str]) -> Vec<Target> {
+    ids.iter()
+        .map(|i| Target::ReadingRow((*i).into()))
+        .collect()
+}

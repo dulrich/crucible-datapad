@@ -78,14 +78,13 @@ impl Session {
             images_for: None,
         });
         self.controls = false;
-        self.view = View::Book {
+        self.go(View::Book {
             id,
             rev,
             section,
             page: 0,
             origin,
-        };
-        self.policy.view_changed();
+        });
         self.persist();
         true
     }

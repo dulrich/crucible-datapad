@@ -14,13 +14,13 @@ use ui::{
     AUTO_AWAY_CHOICES_MIN, REFRESH_CHOICES_MIN,
 };
 
-/// The search view's memory: the last query, page and origin (kept in the session, in memory
-/// only, so reopening search shows them again) and the row set of the current search view.
+/// The search view's memory: the last search view whole (query, page as rendered, origin; kept in
+/// the session, in memory only, so reopening search shows them again) and the row set of the
+/// current search view.
 #[derive(Debug, Default)]
 pub(super) struct Search {
-    query: String,
-    page: usize,
-    from: Option<View>,
+    /// The last `View::Search` rendered (its page is clamped by then); `None` before the first.
+    last: Option<View>,
     /// Every searchable row, read once when the view opens (`None` = rebuild on the next render).
     /// The frame and the hit map both come from this one snapshot; a refresh or a Bookshelf read
     /// that lands while search is open changes nothing here until search is reopened.
@@ -28,11 +28,11 @@ pub(super) struct Search {
 }
 
 impl Search {
-    /// Remember the view as rendered (its page is clamped by then).
-    pub(super) fn remember(&mut self, query: &str, page: usize, from: &View) {
-        self.query = query.to_string();
-        self.page = page;
-        self.from = Some(from.clone());
+    /// Remember `view` when it is the search view (called after each render).
+    pub(super) fn keep(&mut self, view: &View) {
+        if matches!(view, View::Search { .. }) {
+            self.last = Some(view.clone());
+        }
     }
 }
 
@@ -46,18 +46,24 @@ impl Session {
     /// page; the row set is read again on the next render.
     pub(super) fn open_search(&mut self, from: View) {
         self.search.rows = None;
-        self.view = View::Search {
-            query: self.search.query.clone(),
-            page: self.search.page,
-            from: Box::new(from),
+        let (query, page) = match &self.search.last {
+            Some(View::Search { query, page, .. }) => (query.clone(), *page),
+            _ => (String::new(), 0),
         };
-        self.policy.view_changed();
+        self.go(View::Search {
+            query,
+            page,
+            from: Box::new(from),
+        });
     }
 
     /// Back to the search view from a reader opened off it: the remembered query and page, the
     /// origin it was first opened from, the row set read again.
     pub(super) fn back_to_search(&mut self) {
-        let from = self.search.from.clone().unwrap_or(View::Dashboard);
+        let from = match &self.search.last {
+            Some(View::Search { from, .. }) => (**from).clone(),
+            _ => View::Dashboard,
+        };
         self.open_search(from);
     }
 

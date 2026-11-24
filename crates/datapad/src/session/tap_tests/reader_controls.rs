@@ -1,0 +1,618 @@
+//! Tap tests: the reader controls overlay, book steps and the reader exits.
+
+use crate::input::{Dir, Gesture, Recogniser};
+use crate::net::NetDone;
+use crate::sched::Wave;
+use crate::session::testkit::*;
+use crate::session::{Draw, NetCmd, Req, Session};
+use crate::view::{drain_step, resolve};
+use crate::view::{Origin, View};
+use evdev::{RawEvent, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_SLOT, ABS_MT_TRACKING_ID};
+use feeds::cache::now_secs;
+use screen::Orientation;
+use serde_json::json;
+use std::time::Instant;
+use ui::{QueueId, Target};
+
+fn raw(typ: u16, code: u16, value: i32) -> RawEvent {
+    RawEvent {
+        sec: 0,
+        usec: 0,
+        typ,
+        code,
+        value,
+    }
+}
+
+/// A touch-down at physical (x, y) at `t` ms, as the recogniser sees it.
+fn rec_down(r: &mut Recogniser, x: i32, y: i32, t: u64) -> Option<Gesture> {
+    r.event(raw(evdev::EV_ABS, ABS_MT_SLOT, 0), t);
+    r.event(raw(evdev::EV_ABS, ABS_MT_TRACKING_ID, 7), t);
+    r.event(raw(evdev::EV_ABS, ABS_MT_POSITION_X, x), t);
+    r.event(raw(evdev::EV_ABS, ABS_MT_POSITION_Y, y), t);
+    r.event(raw(evdev::EV_SYN, evdev::SYN_REPORT, 0), t)
+}
+
+fn rec_up(r: &mut Recogniser, t: u64) -> Option<Gesture> {
+    r.event(raw(evdev::EV_ABS, ABS_MT_TRACKING_ID, -1), t);
+    r.event(raw(evdev::EV_SYN, evdev::SYN_REPORT, 0), t)
+}
+
+/// A long item `long` opened from a Backlog index page, laid out and drawn.
+fn open_long(s: &mut Session) {
+    cache_long_item(s, "long", 120);
+    open(s, "long");
+    s.render(now_secs());
+    assert!(s.pages() > 5, "multi-page fixture");
+}
+
+fn has_target(s: &Session, want: &Target) -> bool {
+    s.frame
+        .as_ref()
+        .is_some_and(|f| f.targets.iter().any(|(_, t)| t == want))
+}
+
+fn centre_of(s: &Session, want: &Target) -> (i32, i32) {
+    let (r, _) = s
+        .frame
+        .as_ref()
+        .unwrap()
+        .targets
+        .iter()
+        .find(|(_, t)| t == want)
+        .unwrap_or_else(|| panic!("no target {want:?}"));
+    (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2)
+}
+
+#[test]
+fn controls_start_hidden_show_and_hide_with_an_overlay_redraw() {
+    let mut t = session("ctl-show");
+    let s = &mut t.s;
+    let now = Instant::now();
+    open_long(s);
+    assert!(!s.controls_shown(), "an open starts hidden");
+    assert!(has_target(s, &Target::ShowControls));
+    assert!(!has_target(s, &Target::HideControls));
+    let r = s.on_tap(Some(&Target::ShowControls), now, now_secs(), no_drain);
+    assert_eq!(
+        r.draws,
+        [Draw::Overlay],
+        "a partial overlay, not a whole draw"
+    );
+    assert!(s.controls_shown());
+    s.render(now_secs());
+    assert!(has_target(s, &Target::HideControls) && has_target(s, &Target::Home));
+    assert!(
+        !has_target(s, &Target::NextPage),
+        "no page turn while shown"
+    );
+    let r = s.on_tap(Some(&Target::HideControls), now, now_secs(), no_drain);
+    assert_eq!(r.draws, [Draw::Overlay]);
+    assert!(!s.controls_shown());
+    s.render(now_secs());
+    assert!(has_target(s, &Target::NextPage) && !has_target(s, &Target::Home));
+    // Neither redraw touched the position.
+    assert_eq!(item_page(s), 0);
+}
+
+#[test]
+fn body_tap_and_swipe_while_shown_hide_without_turning() {
+    let mut t = session("ctl-noturn");
+    let s = &mut t.s;
+    let now = Instant::now();
+    open_long(s);
+    goto_page(s, 2);
+    for how in ["tap", "swipe", "stray page target"] {
+        s.on_tap(Some(&Target::ShowControls), now, now_secs(), no_drain);
+        s.render(now_secs());
+        assert!(s.controls_shown());
+        let g = Gesture::Swipe(Dir::Left);
+        let target = match how {
+            "tap" => Some(Target::HideControls),
+            "swipe" => resolve(&s.view, s.frame.as_ref(), s.controls_shown(), g),
+            _ => Some(Target::NextPage),
+        };
+        // The gesture path: a swipe resolves to hide, and the drain would not fold it as a turn.
+        if how == "swipe" {
+            assert_eq!(target, Some(Target::HideControls));
+            let step = drain_step(&s.view, s.frame.as_ref(), true, None, Some(g), now, |g| g);
+            assert!(!matches!(step, crate::coalesce::Step::Turn(_)));
+        }
+        let r = s.on_tap(target.as_ref(), now, now_secs(), |_, _| panic!("no drain"));
+        assert_eq!(r.draws, [Draw::Overlay], "{how}");
+        assert!(!s.controls_shown(), "{how}");
+        assert_eq!(item_page(s), 2, "{how}: no page turned");
+        s.render(now_secs());
+    }
+}
+
+#[test]
+fn page_turns_and_note_references_work_while_hidden() {
+    let (mut t, root) = book_session("ctl-hidden");
+    let s = &mut t.s;
+    let now = Instant::now();
+    put_book(
+        &root,
+        "bk1",
+        "r1",
+        &[text_section(0, 150)],
+        json!([]),
+        json!([{"id": "n1", "blocks": [{"kind": "paragraph", "text": "A footnote."}]}]),
+    );
+    open_bk(s, "bk1");
+    assert!(!s.controls_shown());
+    let r = s.on_tap(Some(&Target::NextPage), now, now_secs(), no_drain);
+    assert!(matches!(
+        r.draws.as_slice(),
+        [Draw::Whole { turned: true, .. }]
+    ));
+    assert_eq!(at(s), (0, 1));
+    let r = s.on_tap(Some(&Target::PrevPage), now, now_secs(), no_drain);
+    assert!(matches!(
+        r.draws.as_slice(),
+        [Draw::Whole { turned: true, .. }]
+    ));
+    // A note reference opens its footnote, drawn as before; Back returns hidden to that page.
+    s.on_tap(Some(&Target::NextPage), now, now_secs(), no_drain);
+    let page = at(s).1;
+    s.on_tap(Some(&Target::Note("n1".into())), now, now_secs(), no_drain);
+    assert!(matches!(s.view, View::Note { .. }));
+    s.on_tap(Some(&Target::Back), now, now_secs(), no_drain);
+    assert_eq!((at(s).1, s.controls_shown()), (page, false));
+}
+
+#[test]
+fn stale_touch_never_lands_on_a_newly_shown_control_and_the_hold_still_exits() {
+    let mut t = session("ctl-stale");
+    let s = &mut t.s;
+    let wall = now_secs();
+    open_long(s);
+    // The finger comes down on the top band's spot; the strip is about to be shown.
+    let (lx, ly) = {
+        s.on_tap(Some(&Target::ShowControls), Instant::now(), wall, no_drain);
+        s.render(wall);
+        let p = centre_of(s, &Target::Light(2));
+        s.on_tap(Some(&Target::HideControls), Instant::now(), wall, no_drain);
+        s.render(wall);
+        p
+    };
+    let g = (ui::WIDTH, ui::HEIGHT);
+    let mut rec = Recogniser::new(g.0, g.1, ui::EXIT_SIZE, s.orientation);
+    let light_before = s.light.selected();
+    // Down is buffered ...
+    assert_eq!(rec_down(&mut rec, lx, ly, 0), Some(Gesture::Down(lx, ly)));
+    let t_down = Instant::now();
+    // ... then a show redraw (a tap by another finger, say) finishes and stamps its quiet window.
+    s.on_tap(Some(&Target::ShowControls), Instant::now(), wall, no_drain);
+    s.render(wall);
+    s.overlay_quiet = Some(Instant::now());
+    // ... and the release arrives after it: the tap resolves against the NEW frame to Light(2).
+    let tap = rec_up(&mut rec, 40).expect("a tap");
+    assert_eq!(tap, Gesture::Tap(lx, ly));
+    let target = resolve(&s.view, s.frame.as_ref(), s.controls_shown(), tap);
+    assert_eq!(
+        target,
+        Some(Target::Light(2)),
+        "the new control is under the finger"
+    );
+    let r = s.on_tap(target.as_ref(), t_down, wall, no_drain);
+    assert_eq!(r, Req::default(), "dropped before it is resolved");
+    assert_eq!(s.light.selected(), light_before, "the light did not change");
+    assert!(s.controls_shown());
+    // A touch that comes down after the redraw works.
+    let r = s.on_tap(target.as_ref(), Instant::now(), wall, no_drain);
+    assert!(!r.draws.is_empty());
+    assert_eq!(s.light.selected(), 2);
+    // The exit hold in the top-left zone fires whatever the quiet window says, shown or hidden.
+    for shown in [true, false] {
+        s.controls = shown;
+        s.overlay_quiet = Some(Instant::now() + std::time::Duration::from_secs(60));
+        let mut rec = Recogniser::new(g.0, g.1, ui::EXIT_SIZE, s.orientation);
+        rec_down(&mut rec, 50, 50, 0);
+        assert_eq!(rec.poll(crate::input::HOLD_MS), Some(Gesture::Exit));
+        // The loop's Exit arm runs `on_exit` before any quiet check: it saves the position.
+        s.on_exit();
+        assert!(s.prefs.note_anchor("long").is_some());
+    }
+}
+
+#[test]
+fn show_and_hide_zones_get_no_touch_down_highlight() {
+    let mut t = session("ctl-nohl");
+    let s = &mut t.s;
+    open_long(s);
+    let (x, y) = centre_of(s, &Target::ShowControls);
+    assert!(s.on_down(x, y, Instant::now()).draws.is_empty());
+    s.on_tap(
+        Some(&Target::ShowControls),
+        Instant::now(),
+        now_secs(),
+        no_drain,
+    );
+    s.render(now_secs());
+    let (x, y) = centre_of(s, &Target::HideControls);
+    assert!(s.on_down(x, y, Instant::now()).draws.is_empty());
+    let (x, y) = centre_of(s, &Target::MarkRead);
+    assert_eq!(
+        s.on_down(x, y, Instant::now()).draws,
+        [Draw::Highlight(x, y)]
+    );
+}
+
+#[test]
+fn prev_next_item_follows_the_after_nav_setting() {
+    let mut t = session("ctl-nav");
+    let s = &mut t.s;
+    let (now, wall) = (Instant::now(), now_secs());
+    cache_index(s, 5, |_| None);
+    for i in 0..5 {
+        cache_item(s, &format!("e{i:02}"));
+    }
+    open(s, "e01");
+    assert!(!s.controls_shown());
+    s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+    // Setting 0 (default): stay shown after the step.
+    s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
+    assert_eq!(item_id(s), "e02");
+    assert!(s.controls_shown());
+    // Setting 1: hide.
+    s.prefs.after_nav = Some(1);
+    s.on_tap(Some(&Target::PrevItem), now, wall, no_drain);
+    assert_eq!(item_id(s), "e01");
+    assert!(!s.controls_shown());
+    // A list row open is always hidden.
+    s.prefs.after_nav = Some(0);
+    s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+    s.view = View::Index {
+        queue: QueueId::Backlog,
+        page: 0,
+    };
+    s.on_tap(Some(&Target::ReadingRow("e03".into())), now, wall, no_drain);
+    assert!(!s.controls_shown());
+}
+
+#[test]
+fn uncached_next_note_follows_the_setting_when_it_opens_and_opens_hidden_when_abandoned() {
+    for (setting, want) in [(0u8, true), (1, false)] {
+        let mut t = session("ctl-defer");
+        let s = &mut t.s;
+        let (now, wall) = (Instant::now(), now_secs());
+        s.prefs.after_nav = Some(setting);
+        cache_index(s, 4, |_| None);
+        cache_item(s, "e01");
+        open(s, "e01");
+        s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+        // e02 is not cached: the open is pending, the cause is kept.
+        let r = s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
+        assert_eq!(r.net, [NetCmd::Fetch("e02".into())]);
+        assert_eq!(s.pending_nav.as_deref(), Some("e02"));
+        cache_item(s, "e02");
+        s.on_net(NetDone::Fetched {
+            id: "e02".into(),
+            ok: true,
+        });
+        assert_eq!(item_id(s), "e02");
+        assert_eq!(s.controls_shown(), want, "setting {setting}");
+        assert_eq!(s.pending_nav, None);
+    }
+    // Abandoned (any tap), or a failed fetch: the cause is gone, and a later ordinary open is hidden.
+    let mut t = session("ctl-defer2");
+    let s = &mut t.s;
+    let (now, wall) = (Instant::now(), now_secs());
+    cache_index(s, 4, |_| None);
+    cache_item(s, "e01");
+    open(s, "e01");
+    s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+    s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
+    assert!(s.pending_nav.is_some());
+    s.on_tap(None, now, wall, no_drain);
+    assert_eq!(s.pending_nav, None, "a tap abandons the open and its cause");
+    cache_item(s, "e02");
+    s.on_net(NetDone::Fetched {
+        id: "e02".into(),
+        ok: true,
+    });
+    assert_eq!(
+        item_id(s),
+        "e01",
+        "a late fetch of an abandoned open is ignored"
+    );
+    s.view = View::Index {
+        queue: QueueId::Backlog,
+        page: 0,
+    };
+    s.on_tap(Some(&Target::ReadingRow("e02".into())), now, wall, no_drain);
+    assert!(!s.controls_shown(), "an ordinary open is hidden");
+    // A failed deferred open clears the cause too.
+    s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+    s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
+    assert_eq!(s.pending_nav.as_deref(), Some("e03"));
+    s.on_net(NetDone::Fetched {
+        id: "e03".into(),
+        ok: false,
+    });
+    assert_eq!(s.pending_nav, None);
+}
+
+#[test]
+fn book_section_steps_follow_the_setting_and_toc_returns_hidden() {
+    let (mut t, _root) = three_sections("ctl-sec");
+    let s = &mut t.s;
+    let (now, wall) = (Instant::now(), now_secs());
+    s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+    s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
+    assert_eq!(at(s), (1, 0));
+    assert!(s.controls_shown(), "stay shown by default");
+    s.prefs.after_nav = Some(1);
+    s.on_tap(Some(&Target::PrevItem), now, wall, no_drain);
+    assert!(!s.controls_shown());
+    // Contents and back: hidden, same page.
+    s.prefs.after_nav = Some(0);
+    s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+    s.render(wall);
+    goto_page(s, 2);
+    s.on_tap(Some(&Target::Toc), now, wall, no_drain);
+    assert!(matches!(s.view, View::Toc { .. }));
+    s.on_tap(Some(&Target::Back), now, wall, no_drain);
+    assert_eq!((at(s), s.controls_shown()), ((0, 2), false));
+}
+
+#[test]
+fn home_from_a_note_and_from_a_book_go_to_the_dashboard_and_save_the_anchor() {
+    let mut t = session("ctl-home");
+    let s = &mut t.s;
+    let (now, wall) = (Instant::now(), now_secs());
+    open_long(s);
+    goto_page(s, 3);
+    let a = anchor_at(s, 3);
+    s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+    let r = s.on_tap(Some(&Target::Home), now, wall, no_drain);
+    assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+    assert_eq!(s.view, View::Dashboard);
+    assert_eq!(note_anchor_of(s, "long"), a, "saved as Back does");
+    // A book.
+    let (mut t, _root) = three_sections("ctl-home2");
+    let s = &mut t.s;
+    goto_page(s, 2);
+    s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+    s.on_tap(Some(&Target::Home), now, wall, no_drain);
+    assert_eq!(s.view, View::Dashboard);
+    assert!(s.open_book_src().is_none(), "closed");
+    assert_eq!(s.prefs.book_anchor("bk1", "r1").map(|a| a.section), Some(0));
+    assert!(s.prefs.book_anchor("bk1", "r1").unwrap().block > 0);
+}
+
+#[test]
+fn list_from_a_note_opens_the_page_that_holds_it() {
+    let mut t = session("ctl-list");
+    let s = &mut t.s;
+    let (now, wall) = (Instant::now(), now_secs());
+    cache_index(s, 200, |_| None);
+    s.view = View::Index {
+        queue: QueueId::Backlog,
+        page: 3,
+    };
+    s.render(wall);
+    let id = s.visible_rows()[0].clone();
+    cache_item(s, &id);
+    // Opened from the dashboard (it is not on screen there): list still opens its page.
+    s.queue_tab = QueueId::Backlog;
+    s.view = View::Dashboard;
+    s.on_tap(Some(&Target::ReadingRow(id.clone())), now, wall, no_drain);
+    assert!(matches!(
+        &s.view,
+        View::Item {
+            origin: Origin::Dashboard,
+            ..
+        }
+    ));
+    s.on_tap(Some(&Target::List), now, wall, no_drain);
+    assert_eq!(
+        s.view,
+        View::Index {
+            queue: QueueId::Backlog,
+            page: 3
+        }
+    );
+    // Marked read while open: the page it would be on if it were still listed.
+    s.on_tap(Some(&Target::ReadingRow(id.clone())), now, wall, no_drain);
+    s.on_tap(Some(&Target::MarkRead), now, wall, no_drain);
+    s.on_tap(Some(&Target::List), now, wall, no_drain);
+    assert_eq!(
+        s.view,
+        View::Index {
+            queue: QueueId::Backlog,
+            page: 3
+        }
+    );
+    // Gone from the feed: the clamped page it was opened from, or page 1 from the dashboard.
+    cache_item(s, "gone");
+    s.on_tap(
+        Some(&Target::ReadingRow("gone".into())),
+        now,
+        wall,
+        no_drain,
+    );
+    s.on_tap(Some(&Target::List), now, wall, no_drain);
+    assert_eq!(s.view.page(), 3, "from index page 3");
+    s.view = View::Dashboard;
+    s.on_tap(
+        Some(&Target::ReadingRow("gone".into())),
+        now,
+        wall,
+        no_drain,
+    );
+    s.on_tap(Some(&Target::List), now, wall, no_drain);
+    assert_eq!(s.view.page(), 0, "from the dashboard");
+    // From a page past the end the origin clamps.
+    s.view = View::Index {
+        queue: QueueId::Backlog,
+        page: 900,
+    };
+    s.on_tap(
+        Some(&Target::ReadingRow("gone".into())),
+        now,
+        wall,
+        no_drain,
+    );
+    s.on_tap(Some(&Target::List), now, wall, no_drain);
+    let last = {
+        s.render(wall);
+        s.pages() - 1
+    };
+    assert_eq!(s.view.page(), last);
+}
+
+#[test]
+fn list_from_a_book_rejoins_the_shelf_and_finds_its_new_row() {
+    let (mut t, root) = book_session("ctl-blist");
+    let s = &mut t.s;
+    let (now, wall) = (Instant::now(), now_secs());
+    shelf_of(&root, s, 40);
+    // Open the last book from a late shelf page; opening moves it to the top of the shelf.
+    let pages = s.index_frame(QueueId::Bookshelf, 0, wall).pages;
+    assert!(pages > 3, "multi-page shelf");
+    s.view = View::Index {
+        queue: QueueId::Bookshelf,
+        page: pages - 1,
+    };
+    s.on_tap(Some(&Target::OpenBook("bk39".into())), now, wall, no_drain);
+    assert!(matches!(&s.view, View::Book { origin: Origin::Index(p), .. } if *p == pages - 1));
+    s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+    s.on_tap(Some(&Target::List), now, wall, no_drain);
+    assert_eq!(
+        s.view,
+        View::Index {
+            queue: QueueId::Bookshelf,
+            page: 0
+        },
+        "the row moved to page 1 on the rejoin"
+    );
+    assert!(s.open_book_src().is_none());
+    // A row that cannot be resolved: the clamped origin page, or page 1 from the dashboard.
+    s.view = View::Dashboard;
+    s.on_tap(Some(&Target::OpenBook("bk05".into())), now, wall, no_drain);
+    assert!(matches!(
+        &s.view,
+        View::Book {
+            origin: Origin::Dashboard,
+            ..
+        }
+    ));
+    std::fs::remove_file(root.join("index.json")).unwrap();
+    s.on_tap(Some(&Target::List), now, wall, no_drain);
+    assert_eq!(s.view.page(), 0);
+}
+
+#[test]
+fn light_and_rotate_keep_position_and_the_shown_state() {
+    let mut t = session("ctl-lr");
+    let s = &mut t.s;
+    let (now, wall) = (Instant::now(), now_secs());
+    open_long(s);
+    goto_page(s, 4);
+    let a = anchor_at(s, 4);
+    s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+    s.on_tap(Some(&Target::Light(2)), now, wall, no_drain);
+    assert!(s.controls_shown());
+    assert_eq!(item_page(s), 4);
+    s.on_tap(Some(&Target::Rotate), now, wall, no_drain);
+    s.render(wall);
+    assert!(s.controls_shown(), "rotate keeps the controls");
+    assert_eq!(s.orientation, Orientation::Landscape);
+    let l = s.layout().unwrap();
+    assert_eq!(item_page(s), l.page_of(a.0, a.1), "same text position");
+    // A book too.
+    let (mut t, _root) = three_sections("ctl-lr2");
+    let s = &mut t.s;
+    goto_page(s, 3);
+    let (sec, b, c, _) = s.position().unwrap();
+    s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+    s.on_tap(Some(&Target::Light(0)), now, wall, no_drain);
+    s.on_tap(Some(&Target::Rotate), now, wall, no_drain);
+    s.render(wall);
+    assert!(s.controls_shown());
+    assert_eq!(at(s), (sec, sec_layout(s).page_of(b, c)));
+}
+
+#[test]
+fn settings_round_trip_and_wake_return_hidden_to_the_same_page() {
+    let mut t = session("ctl-rt");
+    let s = &mut t.s;
+    let (now, wall) = (Instant::now(), now_secs());
+    open_long(s);
+    goto_page(s, 3);
+    s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+    s.on_tap(Some(&Target::Settings), now, wall, no_drain);
+    s.on_tap(Some(&Target::Back), now, wall, no_drain);
+    s.render(wall);
+    assert!(matches!(s.view, View::Item { .. }));
+    assert_eq!((item_page(s), s.controls_shown()), (3, false));
+    // Away and wake with the controls shown: hidden after the wake.
+    s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
+    s.on_power(wall);
+    assert!(s.light.away());
+    s.on_power(wall);
+    assert!(!s.light.away());
+    assert_eq!((item_page(s), s.controls_shown()), (3, false));
+}
+
+#[test]
+fn late_image_reflow_keeps_the_shown_state_and_the_text_position() {
+    let (mut t, root) = book_session("ctl-img");
+    let (w, h) = (300usize, 1200usize);
+    let mut sec = text_section(0, 100);
+    sec.insert(
+        2,
+        json!({"kind": "image", "src": "bk1/r1/img/0.pgm", "alt": "pic", "w": w, "h": h}),
+    );
+    put_book(&root, "bk1", "r1", &[sec], json!([]), json!([]));
+    let s = &mut t.s;
+    open_bk(s, "bk1");
+    let target_page = sec_layout(s).page_of(61, 0);
+    goto_page(s, target_page);
+    let (_, b, c, _) = s.position().unwrap();
+    s.on_tap(
+        Some(&Target::ShowControls),
+        Instant::now(),
+        now_secs(),
+        no_drain,
+    );
+    let mut pgm = format!("P5\n{w} {h}\n255\n").into_bytes();
+    pgm.extend(vec![0x80u8; w * h]);
+    std::fs::write(root.join("bk1/r1/img/0.pgm"), pgm).unwrap();
+    assert!(s.refresh_images());
+    s.render(now_secs());
+    assert!(s.controls_shown(), "still shown after the reflow");
+    assert!(has_target(s, &Target::HideControls));
+    assert_eq!(at(s).1, sec_layout(s).page_of(b, c), "text did not move");
+}
+
+#[test]
+fn a_slow_light_write_does_not_delay_the_next_tap() {
+    use crate::effects::tests::kit;
+    use std::time::Duration;
+    let mut t = session("slowlight");
+    let s = &mut t.s;
+    let k = kit();
+    s.fx = Box::new(k.w);
+    // The first light write blocks on the gate; the second tap is handled while it is in flight.
+    tap(s, Target::Light(2));
+    assert!(k.started.recv_timeout(Duration::from_secs(5)).is_ok());
+    tap(s, Target::Light(0));
+    assert_eq!(s.light.selected(), 0, "the second tap was handled");
+    assert!(!s.fx.light_idle(), "its write is pending");
+    k.release.send(()).unwrap();
+    k.release.send(()).unwrap();
+    for _ in 0..2 {
+        let d = k.done.recv_timeout(Duration::from_secs(5)).unwrap();
+        s.on_fx(d);
+    }
+    assert!(s.fx.light_idle());
+    s.fx.close();
+    let calls = k.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls[calls.len() - 2..],
+        ["set flIntensity 0", "backlight off"]
+    );
+}
