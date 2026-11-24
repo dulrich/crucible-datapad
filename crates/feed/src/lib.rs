@@ -38,30 +38,20 @@ pub fn run_source(
     source: &Source,
     today: i64,
 ) -> Result<(Vec<Candidate>, SourceStat), String> {
-    let mut stat = SourceStat::default();
-    let mut lists = Vec::new();
-    let results: Vec<cv::ViewResult> = if source.per_day {
-        let mut v = Vec::new();
-        // Today's note only. Rollover: the exporter rebuilds by generation/age, not at local
-        // midnight, so the list can lag the date change until the next rebuild.
-        let p = bundle::day_note_path(today);
-        let r = client.view_run(&source.view_id, Some(&p))?;
-        stat.days_queried += 1;
-        if r.row_count() > 0 {
-            stat.days_with_rows += 1;
-        }
-        v.push(r);
-        v
-    } else {
-        vec![client.view_run(&source.view_id, None)?]
+    // Per-day: today's note only. Rollover: the exporter rebuilds by generation/age, not at
+    // local midnight, so the list can lag the date change until the next rebuild.
+    let day_note = source.per_day.then(|| bundle::day_note_path(today));
+    let r = client.view_run(&source.view_id, day_note.as_deref())?;
+    let (raw, open) = bundle::row_counts(&r);
+    let mut stat = SourceStat {
+        raw,
+        open,
+        days_queried: usize::from(source.per_day),
+        days_with_rows: usize::from(source.per_day && r.row_count() > 0),
+        ..SourceStat::default()
     };
-    for r in &results {
-        let (raw, open) = bundle::row_counts(r);
-        stat.raw += raw;
-        stat.open += open;
-        lists.push(bundle::candidates(r));
-    }
-    let mut cands = bundle::dedupe(lists);
+    // `candidates` is already deduplicated by path within the one result
+    let mut cands = bundle::candidates(&r);
     if source.created_desc {
         bundle::sort_created_desc(&mut cands);
     }

@@ -69,7 +69,7 @@ fn is_invisible(c: char) -> bool {
 }
 
 /// Drops invisible characters and maps U+2007 / U+00A0 to a plain space.
-fn normalise_chars(s: &str) -> String {
+pub(crate) fn normalise_chars(s: &str) -> String {
     s.chars()
         .filter(|&c| !is_invisible(c))
         .map(|c| {

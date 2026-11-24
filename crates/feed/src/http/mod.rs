@@ -56,7 +56,6 @@ impl Response {
     }
 }
 
-pub const DEFAULT_FLEET_URL: &str = "http://127.0.0.1:4730/api/fleet";
 /// A fleet projection (or a failed attempt) younger than this is not refetched (seconds).
 pub const FLEET_TTL_SECS: u64 = 30;
 /// Upstream fetch timeout (connect and each read); bounds how long one request can block.
@@ -132,6 +131,22 @@ impl Fleet {
         }
     }
 
+    /// The serve wiring: with `url`, spawns the `fleet-producer` thread polling it every
+    /// [`FLEET_TTL_SECS`] and returns its slot for [`Server::with_fleet`]; without one (Fleet is
+    /// opt-in) nothing is spawned and `None` leaves `/fleet.json` at its pre-first-fetch 503.
+    pub fn spawn(url: Option<String>, clock: Clock) -> Result<Option<FleetSlot>, String> {
+        let Some(url) = url else {
+            return Ok(None);
+        };
+        let slot: FleetSlot = Arc::new(Mutex::new(None));
+        let fleet = Fleet::new(Fleet::upstream(url), clock, FLEET_TTL_SECS, slot.clone());
+        std::thread::Builder::new()
+            .name("fleet-producer".into())
+            .spawn(move || fleet.run(Duration::from_secs(FLEET_TTL_SECS)))
+            .map_err(|e| format!("spawn fleet producer: {e}"))?;
+        Ok(Some(slot))
+    }
+
     /// Producer loop; never returns.
     pub fn run(mut self, every: Duration) {
         loop {
@@ -174,6 +189,15 @@ impl Server {
     pub fn with_fleet(mut self, slot: FleetSlot) -> Server {
         self.fleet = Some(slot);
         self
+    }
+
+    /// [`Server::with_fleet`] when a producer was spawned ([`Fleet::spawn`]); `None` keeps the
+    /// unwired 503.
+    pub fn with_fleet_opt(self, slot: Option<FleetSlot>) -> Server {
+        match slot {
+            Some(slot) => self.with_fleet(slot),
+            None => self,
+        }
     }
 
     /// Serves `/books/*` from `lib` (without one the index is empty and every book 404s).
@@ -572,6 +596,21 @@ mod tests {
         // without a producer: 503
         let (mut bare, ..) = fresh();
         assert_eq!(bare.handle("GET", "/fleet.json", AUTH).status, 503);
+    }
+
+    #[test]
+    fn fleet_without_url_spawns_nothing_and_answers_like_before_a_fetch() {
+        // built the way `main.rs` builds it without `--fleet-url`
+        let fslot = Fleet::spawn(None, Box::new(|| 0)).unwrap();
+        assert!(fslot.is_none(), "no producer, no slot");
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let mut s = Server::new("tok".into(), slot).with_fleet_opt(fslot);
+        assert_eq!(s.handle("GET", "/fleet.json", None).status, 401);
+        let r = s.handle("GET", "/fleet.json", AUTH);
+        assert_eq!(
+            (r.status, r.text()),
+            (503, "{\"error\":\"source unavailable\"}".into())
+        );
     }
 
     #[test]

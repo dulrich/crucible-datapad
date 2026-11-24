@@ -843,3 +843,27 @@ fn away_index_and_image_round_trip() {
     assert_eq!(&raw[split + 4..], sheet.as_slice());
     h.join().unwrap();
 }
+
+/// Audit pin (WP-R8): the fixed-input `/reading/index.json` body, captured before the WP-R8
+/// exporter edits; the reading path must keep these bytes.
+#[test]
+fn reading_index_bytes_are_pinned() {
+    let root = tmpdir("index-pin");
+    let vault = root.join("vault");
+    write_vault(&vault);
+    let sock = root.join("cv.sock");
+    fake_cv(
+        &sock,
+        Arc::new(Mutex::new(Vec::new())),
+        vault.to_string_lossy().into_owned(),
+    );
+    let slot = bundle_for(&sock, None);
+    let b = slot.lock().unwrap().clone().unwrap();
+    let fnv = b
+        .index_json
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, x| {
+            (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
+        });
+    assert_eq!((b.index_json.len(), fnv), (1081, 0x7fc9_a532_3511_36d4));
+}

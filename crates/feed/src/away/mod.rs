@@ -71,6 +71,8 @@ pub struct AwayBuilder {
     prev: Option<Arc<Away>>,
     stale: bool,
     quote_window: usize,
+    /// The day's window as dedupe keys, pinned at its first pick (in memory only).
+    pinned: Option<(i64, Vec<String>)>,
 }
 
 impl AwayBuilder {
@@ -81,6 +83,7 @@ impl AwayBuilder {
             prev: None,
             stale: false,
             quote_window: DEFAULT_QUOTE_WINDOW,
+            pinned: None,
         }
     }
 
@@ -88,6 +91,33 @@ impl AwayBuilder {
     pub fn with_quote_window(mut self, n: usize) -> AwayBuilder {
         self.quote_window = n;
         self
+    }
+
+    /// The window served on `day` from `pool`. The first pick of a day ([`quote_window`]) is
+    /// pinned by dedupe key; later rounds that day re-resolve those keys against the new pool,
+    /// so notes only being added never move it (even a window that wraps the pool's end). A
+    /// pinned quote gone from the pool (removed or its text changed) re-picks; a new day picks
+    /// anew. Nothing persists: a restart may pick a different window for the same day.
+    fn window(&mut self, pool: &[Quote], day: i64) -> Vec<Quote> {
+        let n = self.quote_window;
+        if n == 0 || n >= pool.len() {
+            self.pinned = None;
+            return pool.to_vec();
+        }
+        if let Some((_, keys)) = self.pinned.as_ref().filter(|(d, _)| *d == day) {
+            let by_key: HashMap<String, &Quote> =
+                pool.iter().map(|q| (dedupe_key(&q.text), q)).collect();
+            let kept: Vec<Quote> = keys
+                .iter()
+                .filter_map(|k| by_key.get(k).map(|q| (*q).clone()))
+                .collect();
+            if kept.len() == keys.len() {
+                return kept;
+            }
+        }
+        let w = quote_window(pool, n, day);
+        self.pinned = Some((day, w.iter().map(|q| dedupe_key(&q.text)).collect()));
+        w
     }
 
     /// One round on the host's current local day; returns the snapshot to publish.
@@ -118,9 +148,10 @@ impl AwayBuilder {
         self.stale = keep;
         let quotes = match (&scan, keep, &self.prev) {
             (_, true, Some(p)) => p.index.quotes.clone(),
-            (Some(s), ..) => quote_window(&s.quotes, self.quote_window, day),
+            (Some(s), ..) => self.window(&s.quotes, day),
             _ => Vec::new(),
         };
+        let served = quotes.len();
         let a = assemble(gallery, quotes, images);
         let changed = self
             .prev
@@ -131,7 +162,7 @@ impl AwayBuilder {
                 eprintln!(
                     "datapad-feed: quotes: {} in pool, {} served, {} skipped from {} notes",
                     s.quotes.len(),
-                    quote_window(&s.quotes, self.quote_window, day).len(),
+                    served,
                     s.skipped,
                     s.notes
                 );
@@ -227,5 +258,34 @@ mod tests {
         assert_eq!(whos(&w.step_on(Some(&empty), 2)), ["W2", "W3"]);
         // never any quotes: stays empty
         assert!(AwayBuilder::new(g).step(None).index.quotes.is_empty());
+    }
+
+    #[test]
+    fn window_holds_through_a_day_as_notes_are_added_then_moves_next_day() {
+        let d = tmp("pin");
+        let (g, v) = (d.join("g"), d.join("v"));
+        fs::create_dir_all(&g).unwrap();
+        let note =
+            |i: usize| format!("## 2 QUOTES FROM OTHERS\n\nI.\n\n**W{i}** on x:\n\n“q{i}”\n");
+        for i in 0..5 {
+            let p = v.join(format!("daily/day/2026-01-0{}", i + 1));
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("3-2-1 N.md"), note(i)).unwrap();
+        }
+        let whos =
+            |a: &Away| -> Vec<String> { a.index.quotes.iter().map(|q| q.who.clone()).collect() };
+        let mut b = AwayBuilder::new(g).with_quote_window(3);
+        // pool newest first: W4 W3 W2 W1 W0; day 1 starts at 3: wraps the end
+        let first = whos(&b.step_on(Some(&v), 1));
+        assert_eq!(first, ["W1", "W0", "W4"]);
+        let p = v.join("daily/day/2026-02-01");
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("3-2-1 N.md"), note(5)).unwrap();
+        assert_eq!(
+            whos(&b.step_on(Some(&v), 1)),
+            first,
+            "a newer note keeps the window"
+        );
+        assert_ne!(whos(&b.step_on(Some(&v), 2)), first, "a new day picks anew");
     }
 }

@@ -33,7 +33,7 @@ and the EPUB library GET /books/index.json, /books/<id>/<rev>/book.json, /books/
   --vault DIR      vault root (default: the root the cv daemon reports)\n\
   --token-file     bearer token file, mode 0600 (default $XDG_CONFIG_HOME/datapad-feed/token)\n\
   --socket PATH    cv daemon socket (default $CV_SOCKET, else $XDG_RUNTIME_DIR/crucible-vault/daemon.sock)\n\
-  --fleet-url URL  Command Center fleet endpoint (default http://127.0.0.1:4730/api/fleet)\n\
+  --fleet-url URL  Command Center fleet endpoint; polled every 30 s only when given (without it /fleet.json is 503)\n\
   --gallery DIR    away gallery images, png/jpg/webp/gif or panel-sized P5 pgm, first 48 by name\n\
                    (default $HOME/Pictures/datapad-gallery; missing = empty gallery)\n\
   --quote-window N  quotes served per day from the merged pool, rotating daily (default 120; 0 = all)\n\
@@ -83,7 +83,7 @@ pub struct ServeOpts {
     pub vault: Option<PathBuf>,
     pub token_file: PathBuf,
     pub socket: PathBuf,
-    pub fleet_url: String,
+    pub fleet_url: Option<String>,
     pub gallery: PathBuf,
     pub books: PathBuf,
     pub quote_window: usize,
@@ -329,9 +329,7 @@ fn parse_serve(rest: &[String], env: &Env) -> Result<Action, String> {
             Some(s) => PathBuf::from(s),
             None => env.socket()?,
         },
-        fleet_url: f
-            .get("--fleet-url")
-            .unwrap_or_else(|| crate::http::DEFAULT_FLEET_URL.to_string()),
+        fleet_url: f.get("--fleet-url"),
         gallery: match f.get("--gallery") {
             Some(g) => PathBuf::from(g),
             None => env.gallery()?,
@@ -410,7 +408,7 @@ mod tests {
         assert_eq!(o.token_file, PathBuf::from("/h/.config/datapad-feed/token"));
         assert_eq!(o.socket, PathBuf::from("/run/u/crucible-vault/daemon.sock"));
         assert_eq!(o.vault, None);
-        assert_eq!(o.fleet_url, crate::http::DEFAULT_FLEET_URL);
+        assert_eq!(o.fleet_url, None);
         assert_eq!(o.gallery, PathBuf::from("/h/Pictures/datapad-gallery"));
         let Ok(Action::Serve(o)) = decide(&v(&["serve", "--gallery", "/g"]), &env()) else {
             panic!()

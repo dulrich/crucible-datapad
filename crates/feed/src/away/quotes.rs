@@ -1,6 +1,7 @@
 //! Quote extraction from the vault's 3-2-1 notes.
 
 use super::*;
+use crate::markdown::{clean_inline, normalise_chars};
 use crate::timeutil::parse_day;
 
 /// Bounds on the quote walk over `<vault>/daily/day/<date>/`.
@@ -13,29 +14,24 @@ fn roman(line: &str) -> bool {
         .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b"IVXLC".contains(&b)))
 }
 
-/// `[x](y)` -> `x` (one level, enough for `*Source:* [*Title*](url)`).
-fn strip_links(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find('[') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 1..];
-        match after
-            .find("](")
-            .and_then(|j| after[j..].find(')').map(|k| (j, j + k)))
-        {
-            Some((j, k)) => {
-                out.push_str(&after[..j]);
-                rest = &after[k + 1..];
-            }
-            None => {
-                out.push('[');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+/// One quote field for the wire, through the reading-note cleaner: invisible characters dropped
+/// ([`normalise_chars`]), then links and emphasis stripped and whitespace collapsed
+/// ([`clean_inline`]) line by line, so the breaks between quote paragraphs stay (`\n`-joined,
+/// empty lines dropped).
+fn clean_field(s: &str) -> String {
+    normalise_chars(s)
+        .lines()
+        .map(clean_inline)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A source-marker line, `*Source: X*` or `*Source:* [*X*](url)` (a glued `---` allowed), as `X`.
+fn source_of(line: &str) -> String {
+    let cleaned = clean_field(line.trim_end_matches('-'));
+    let c = cleaned.trim_start_matches('*');
+    c.strip_prefix("Source:").unwrap_or(c).trim().to_string()
 }
 
 /// True when a `*Source:*` line is editorial prose rather than a citation: it runs on past a
@@ -59,8 +55,8 @@ fn editorial(source: &str) -> bool {
 fn parse_quote(lines: &[&str]) -> Option<Quote> {
     let who_line = lines.iter().find(|l| l.contains("**"))?;
     let after = who_line.split_once("**")?.1;
-    let who = after.split_once("**")?.0;
-    let who = who.trim().trim_end_matches([',', ':', ';', '.']).trim();
+    let who = clean_field(after.split_once("**")?.0);
+    let who = who.trim_end_matches([',', ':', ';', '.']).trim();
     let start = lines.iter().position(|l| l.trim_start().starts_with('“'))?;
     let end = (start..lines.len()).find(|&i| lines[i].trim_end().ends_with('”'))?;
     let paras: Vec<&str> = lines[start..=end]
@@ -69,11 +65,7 @@ fn parse_quote(lines: &[&str]) -> Option<Quote> {
         .filter(|l| !l.is_empty())
         .collect();
     let joined = paras.join("\n");
-    let text = joined
-        .strip_prefix('“')?
-        .strip_suffix('”')?
-        .trim()
-        .to_string();
+    let text = clean_field(joined.strip_prefix('“')?.strip_suffix('”')?);
     if who.is_empty() || text.is_empty() {
         return None;
     }
@@ -81,11 +73,7 @@ fn parse_quote(lines: &[&str]) -> Option<Quote> {
         .iter()
         .map(|l| l.trim())
         .find(|l| l.starts_with("*Source:"))
-        .map(|l| {
-            let l = l.trim_end_matches('-').trim_end();
-            let l = strip_links(l.strip_prefix("*Source:").unwrap_or(l));
-            l.replace('*', "").trim().to_string()
-        })
+        .map(source_of)
         .filter(|s| !s.is_empty() && !editorial(s));
     Some(Quote {
         text,
@@ -138,12 +126,19 @@ const READ_FACTOR: usize = 4;
 pub const MAX_QUOTE_TEXT_BYTES: usize = 4096;
 pub const MAX_QUOTE_FIELD_BYTES: usize = 512;
 
-/// Injectable archive caps (tests shrink them).
+/// Injectable walk caps (tests shrink them).
 #[derive(Clone, Copy)]
-struct ArchiveCaps {
+struct WalkCaps {
+    day_dirs: usize,
     collections: usize,
     files: usize,
 }
+
+const CAPS: WalkCaps = WalkCaps {
+    day_dirs: MAX_DAY_DIRS,
+    collections: MAX_COLLECTIONS,
+    files: MAX_FILES_PER_COLLECTION,
+};
 
 /// One note's quotes with its sort date (`yyyy-mm-dd`) and source rank (daily 0, archive 1).
 struct NoteQuotes {
@@ -172,41 +167,65 @@ fn read_note(path: &Path, scan: &mut QuoteScan) -> Option<Vec<Quote>> {
     Some(keep)
 }
 
-/// Daily 3-2-1 notes `<vault>/daily/day/<date>/*3-2-1*.md`, newest day first.
-fn daily_notes(vault: &Path, scan: &mut QuoteScan) -> Vec<NoteQuotes> {
+/// `dir`'s entries as `(entry name, canonical path)`, at most `read` raw entries examined; an
+/// entry whose canonical path leaves `root` (a symlink leading out) contributes nothing.
+fn entries_under(dir: &Path, root: &Path, read: usize) -> Vec<(String, PathBuf)> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.filter_map(Result::ok)
+        .take(read)
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let canon = std::fs::canonicalize(e.path()).ok()?;
+            canon.starts_with(root).then_some((name, canon))
+        })
+        .collect()
+}
+
+/// A regular file within the note size cap.
+fn is_note(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= MAX_QUOTE_NOTE_BYTES)
+}
+
+/// The dated-notes walker for both trees: `dir`'s entries under `root` ([`entries_under`],
+/// `cap * READ_FACTOR` examined) whose date, `date_of(name, canonical path)`, is a real
+/// `yyyy-mm-dd` day ([`parse_day`]); sorted newest first, then the newest `cap` kept.
+fn dated(
+    dir: &Path,
+    root: &Path,
+    cap: usize,
+    date_of: impl Fn(&str, &Path) -> Option<String>,
+) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = entries_under(dir, root, cap.saturating_mul(READ_FACTOR))
+        .into_iter()
+        .filter_map(|(name, p)| {
+            let date = date_of(&name, &p)?;
+            (date.len() == 10 && parse_day(&date).is_some()).then_some((date, p))
+        })
+        .collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.truncate(cap);
+    out
+}
+
+/// Daily 3-2-1 notes `<vault>/daily/day/<yyyy-mm-dd>/*3-2-1*.md`, newest day first, through
+/// [`dated`] (canonicalized, under `<vault>/daily/day`).
+fn daily_notes(vault: &Path, caps: WalkCaps, scan: &mut QuoteScan) -> Vec<NoteQuotes> {
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(vault.join("daily/day")) else {
+    let Ok(root) = std::fs::canonicalize(vault.join("daily/day")) else {
         return out;
     };
-    let mut days: Vec<PathBuf> = rd
-        .filter_map(Result::ok)
-        .take(MAX_DAY_DIRS)
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    days.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-    for day in days {
-        let date = day
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let Ok(rd) = std::fs::read_dir(&day) else {
-            continue;
-        };
-        let mut notes: Vec<PathBuf> = rd
-            .filter_map(Result::ok)
-            .take(MAX_FILES_PER_DAY)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.contains("3-2-1") && n.ends_with(".md"))
-                    && std::fs::metadata(p)
-                        .is_ok_and(|m| m.is_file() && m.len() <= MAX_QUOTE_NOTE_BYTES)
-            })
+    let days = dated(&root, &root, caps.day_dirs, |name, p| {
+        p.is_dir().then(|| name.to_string())
+    });
+    for (date, day) in days {
+        let mut notes: Vec<(String, PathBuf)> = entries_under(&day, &root, MAX_FILES_PER_DAY)
+            .into_iter()
+            .filter(|(n, p)| n.contains("3-2-1") && n.ends_with(".md") && is_note(p))
             .collect();
         notes.sort();
-        for n in notes {
+        for (_, n) in notes {
             if let Some(quotes) = read_note(&n, scan) {
                 out.push(NoteQuotes {
                     date: date.clone(),
@@ -221,46 +240,27 @@ fn daily_notes(vault: &Path, scan: &mut QuoteScan) -> Vec<NoteQuotes> {
 
 /// Archive notes `<vault>/quotes/<collection>/<yyyy-mm-dd>.md`, independent of `daily/day`.
 /// Everything is canonicalized and must stay under `<vault>/quotes`; each collection keeps its
-/// newest `caps.files` dated notes.
-fn archive_notes(vault: &Path, caps: ArchiveCaps, scan: &mut QuoteScan) -> Vec<NoteQuotes> {
+/// newest `caps.files` dated notes ([`dated`]).
+fn archive_notes(vault: &Path, caps: WalkCaps, scan: &mut QuoteScan) -> Vec<NoteQuotes> {
     let mut out = Vec::new();
     let Ok(root) = std::fs::canonicalize(vault.join("quotes")) else {
         return out;
     };
-    let Ok(rd) = std::fs::read_dir(&root) else {
-        return out;
-    };
-    let mut cols: Vec<PathBuf> = rd
-        .filter_map(Result::ok)
-        .take(caps.collections.saturating_mul(READ_FACTOR))
-        .filter_map(|e| std::fs::canonicalize(e.path()).ok())
-        .filter(|p| p.starts_with(&root) && p.is_dir())
-        .collect();
+    let mut cols: Vec<PathBuf> =
+        entries_under(&root, &root, caps.collections.saturating_mul(READ_FACTOR))
+            .into_iter()
+            .map(|(_, p)| p)
+            .filter(|p| p.is_dir())
+            .collect();
     cols.sort();
     cols.dedup();
     cols.truncate(caps.collections);
     for col in cols {
-        let Ok(rd) = std::fs::read_dir(&col) else {
-            continue;
-        };
-        let mut notes: Vec<(String, PathBuf)> = rd
-            .filter_map(Result::ok)
-            .take(caps.files.saturating_mul(READ_FACTOR))
-            .filter_map(|e| {
-                let path = e.path();
-                let stem = path.file_stem()?.to_str()?.to_string();
-                if path.extension()? != "md" || stem.len() != 10 || parse_day(&stem).is_none() {
-                    return None;
-                }
-                let canon = std::fs::canonicalize(&path).ok()?;
-                let ok = canon.starts_with(&root)
-                    && std::fs::metadata(&canon)
-                        .is_ok_and(|m| m.is_file() && m.len() <= MAX_QUOTE_NOTE_BYTES);
-                ok.then_some((stem, canon))
-            })
-            .collect();
-        notes.sort_by(|a, b| b.0.cmp(&a.0));
-        notes.truncate(caps.files);
+        let notes = dated(&col, &root, caps.files, |name, p| {
+            name.strip_suffix(".md")
+                .filter(|_| is_note(p))
+                .map(str::to_string)
+        });
         for (date, path) in notes {
             if let Some(quotes) = read_note(&path, scan) {
                 out.push(NoteQuotes {
@@ -274,18 +274,11 @@ fn archive_notes(vault: &Path, caps: ArchiveCaps, scan: &mut QuoteScan) -> Vec<N
     out
 }
 
-/// Text normalised for dedupe only: zero-width characters, link syntax, `*`/`_` emphasis and
-/// curly quote glyphs removed or mapped, whitespace collapsed, lowercased.
+/// A quote's dedupe key over its already-cleaned text ([`clean_field`]): curly quote glyphs
+/// mapped to straight ones, whitespace (including the paragraph breaks) collapsed, lowercased.
 pub fn dedupe_key(text: &str) -> String {
-    let plain: String = strip_links(text)
+    let plain: String = text
         .chars()
-        .filter(|c| {
-            !matches!(
-                c,
-                '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
-            )
-        })
-        .filter(|c| !matches!(c, '*' | '_'))
         .map(|c| match c {
             '“' | '”' => '"',
             '‘' | '’' => '\'',
@@ -299,9 +292,9 @@ pub fn dedupe_key(text: &str) -> String {
         .to_lowercase()
 }
 
-fn scan_with(vault: &Path, caps: ArchiveCaps) -> QuoteScan {
+fn scan_with(vault: &Path, caps: WalkCaps) -> QuoteScan {
     let mut scan = QuoteScan::default();
-    let mut pool = daily_notes(vault, &mut scan);
+    let mut pool = daily_notes(vault, caps, &mut scan);
     pool.extend(archive_notes(vault, caps, &mut scan));
     // newest date first; daily before archive on a tie; stable, so note and roman order hold
     pool.sort_by(|a, b| b.date.cmp(&a.date).then(a.rank.cmp(&b.rank)));
@@ -318,13 +311,7 @@ fn scan_with(vault: &Path, caps: ArchiveCaps) -> QuoteScan {
 /// `<vault>/quotes/<collection>/<yyyy-mm-dd>.md`, newest date first (daily before archive on the
 /// same date), then roman order. Bounded walks; unreadable entries are ignored.
 pub fn vault_quotes(vault: &Path) -> QuoteScan {
-    scan_with(
-        vault,
-        ArchiveCaps {
-            collections: MAX_COLLECTIONS,
-            files: MAX_FILES_PER_COLLECTION,
-        },
-    )
+    scan_with(vault, CAPS)
 }
 
 /// The `n` quotes served on local day number `day`: the whole pool when `n == 0` or
@@ -371,16 +358,17 @@ mod tests {
     #[test]
     fn editorial_source_table() {
         let dropped = [
-            "This quote is unconfirmed and has probably been modified over the years. Engels wrote in German and the more common phrasing translates to something like, “Every step of real movement is more important than a dozen programs.”",
-            "The first quote is unsourced. The second is from the USC Gould School of Law Commencement Address (May 13, 2007)",
-            "“The Center of Why?” (November 11, 2004). Later in the talk, Kay says, “You can't learn to see until you realize you are blind.”",
+            "This line is a paraphrase that drifted over the decades. The original was in Latvian and reads closer to, “Small steps beat grand plans.”",
+            "The first quote is unattributed. The second is from the Lakeside Institute Graduation Talk (June 2, 2011)",
+            "“Why Do Rivers Bend?” (March 3, 2009). Later in the lecture, Varga says, “You notice the bend only after the boat turns.”",
         ];
         let kept = [
-            "The Alchemist",
-            "WIRED Interview (March 2009)",
-            "The Testament of a Furniture Dealer (1976).",
-            "The Denisonian (April 22, 2026), paraphrased",
-            "Who Am I? And If So, How Many?",
+            "The Quiet Orchard",
+            "Harbor Radio Interview (May 2014)",
+            "Notes of a Lamp Maker (1981).",
+            "The Ridgeline Courier (April 22, 2026), paraphrased",
+            "Where Is Here? And Who Asks?",
+            "Letters from R. Ames (1990)",
         ];
         for s in dropped {
             let note = format!(
@@ -468,7 +456,10 @@ mod tests {
         );
         let s = vault_quotes(&v);
         assert_eq!(s.quotes.len(), 1);
-        assert_eq!(s.quotes[0].text, "Be *bold*,\u{200B} stay  kind.");
+        assert_eq!(
+            s.quotes[0].text, "Be bold, stay kind.",
+            "cleaned on the wire"
+        );
         assert_eq!(dedupe_key("“Hi”  ‘there’"), "\"hi\" 'there'");
     }
 
@@ -495,9 +486,10 @@ mod tests {
             );
         }
         let mut scan = QuoteScan::default();
-        let caps = ArchiveCaps {
+        let caps = WalkCaps {
             collections: 4,
             files: 3,
+            ..CAPS
         };
         let got = archive_notes(&v, caps, &mut scan);
         let dates: Vec<&str> = got.iter().map(|n| n.date.as_str()).collect();
@@ -602,17 +594,84 @@ mod tests {
     }
 
     #[test]
-    fn golden_fixture_parses() {
-        let golden = include_str!("../../testdata/quotes/golden-2019-08-15.md");
-        let (qs, skipped) = extract_quotes(golden).unwrap();
+    fn synthetic_fixture_parses() {
+        let note = include_str!("../../testdata/quotes/synthetic-3-2-1.md");
+        let (qs, skipped) = extract_quotes(note).unwrap();
         assert_eq!((qs.len(), skipped), (2, 0));
-        assert_eq!(qs[0].who, "Morgan Housel");
-        assert!(qs[0].text.starts_with("Your personal experiences"));
-        assert_eq!(qs[1].who, "Norman Douglas");
-        assert!(qs[1].text.starts_with("There are some things"));
+        assert_eq!(qs[0].who, "Edda Marlowe");
+        assert_eq!(
+            qs[0].text,
+            "Every map is a guess about where you will not get lost.\nThe good ones admit it in the margin."
+        );
+        assert_eq!(qs[0].source.as_deref(), Some("Field Notes on Getting Lost"));
+        assert_eq!(qs[1].who, "Tomas Brindle");
+        assert_eq!(qs[1].text, "The harbour never moves. You do.");
+        assert_eq!(qs[1].source.as_deref(), Some("Logbook of a Small Boat"));
+    }
+
+    #[test]
+    fn fields_are_cleaned_once_and_keep_paragraph_breaks() {
+        let note = "## 2 QUOTES FROM OTHERS\n\nI.\n\nPainter **[*Ilse Varn*](https://example.com/iv),** on light:\n\n“Paint *slowly*, see [twice](https://example.com),\u{200B} keep **one** line.”\n\n*Source: Studio \u{200B}Diary*\n\nII.\n\n**Oren Pask** on rest:\n\n“First *rest*.\n\nThen\u{2060} walk.”\n\n*Source:* [*The Bench Letters*](https://example.com/b)---\n";
+        let (qs, skipped) = extract_quotes(note).unwrap();
+        assert_eq!((qs.len(), skipped), (2, 0));
+        assert_eq!(qs[0].who, "Ilse Varn");
+        assert_eq!(qs[0].text, "Paint slowly, see twice, keep one line.");
+        assert_eq!(qs[0].source.as_deref(), Some("Studio Diary"));
+        assert_eq!(qs[1].who, "Oren Pask");
+        assert_eq!(
+            qs[1].text, "First rest.\nThen walk.",
+            "paragraph break kept"
+        );
+        assert_eq!(qs[1].source.as_deref(), Some("The Bench Letters"));
         for q in &qs {
-            assert!(!q.who.is_empty());
-            assert!(!q.text.contains(['*', '[', '\u{200B}']), "{:?}", q.text);
+            for f in [
+                q.text.as_str(),
+                q.who.as_str(),
+                q.source.as_deref().unwrap(),
+            ] {
+                assert!(
+                    !f.contains(['*', '[', ']', '(', '\u{200B}', '\u{2060}']),
+                    "{f:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn daily_walker_keeps_dated_dirs_under_the_root_newest_first() {
+        let v = tmp("daily-walk");
+        for d in 1..=5 {
+            put(
+                &v,
+                &format!("daily/day/2026-01-0{d}/3-2-1 N.md"),
+                &note_of(&format!("D{d}"), &format!("d{d}")),
+            );
+        }
+        put(
+            &v,
+            "daily/day/zzz-notes/3-2-1 N.md",
+            &note_of("X", "not a day"),
+        );
+        put(
+            &v,
+            "daily/day/2026-02-30/3-2-1 N.md",
+            &note_of("Y", "no such day"),
+        );
+        let mut scan = QuoteScan::default();
+        let caps = WalkCaps {
+            day_dirs: 3,
+            ..CAPS
+        };
+        let got = daily_notes(&v, caps, &mut scan);
+        let dates: Vec<&str> = got.iter().map(|n| n.date.as_str()).collect();
+        assert_eq!(dates, ["2026-01-05", "2026-01-04", "2026-01-03"]);
+        #[cfg(unix)]
+        {
+            let outside = tmp("daily-walk-outside");
+            put(&outside, "3-2-1 O.md", &note_of("Out", "outside day"));
+            std::os::unix::fs::symlink(&outside, v.join("daily/day/2026-03-01")).unwrap();
+            let whos: Vec<String> = vault_quotes(&v).quotes.into_iter().map(|q| q.who).collect();
+            assert_eq!(whos, ["D5", "D4", "D3", "D2", "D1"]);
         }
     }
 
