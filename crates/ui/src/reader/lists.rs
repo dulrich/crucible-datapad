@@ -8,6 +8,8 @@ pub(super) struct IdxRow {
     pub(super) target: Target,
     /// Drawn busy (filled black, `loading…`).
     pub(super) busy: bool,
+    /// Drawn read (lighter greys); only the search results carry read rows.
+    pub(super) read: bool,
 }
 
 /// What an empty page says.
@@ -48,7 +50,7 @@ pub(super) fn paged_list(
         // The strip replaces the chrome's Back button and heading (both sit above `BODY_TOP`).
         c.fill(0, 0, g.w, BODY_TOP, 255);
         chrome.controls.clear();
-        let d = top_strip(&mut c.s, g.w, light, StripLeft::Home);
+        let d = top_strip(&mut c.s, g.w, light, StripLeft::HomeSearch);
         let w = d.text_end - d.text_x;
         c.fit(Weight::Bold, header, 28.0, d.text_x, 42, w, 0);
         c.fit(
@@ -61,6 +63,8 @@ pub(super) fn paged_list(
             0x50,
         );
         strip_targets = d.targets;
+        // The page label opens search too.
+        strip_targets.push((Rect::new(d.text_x, 56, w.max(0) as u32, 40), Target::Search));
     }
     // Row targets are checked before the page zones (first match wins).
     match blank {
@@ -103,14 +107,79 @@ pub(super) fn paged_list(
     c.finish(Vec::new(), count)
 }
 
+/// Draw one list row at (`tx0`, `y`): a rule, up to two bold title lines and the grey meta line.
+/// `busy` fills the row black with inverted text and a `loading…` marker (text inset 16 px, so it
+/// stays inside the measure); `read` draws the row in lighter greys. The row's height is
+/// `row_h` (see [`row_height`]). Shared by the lists and the search results.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_row(
+    c: &mut Canvas,
+    tx0: i32,
+    y: i32,
+    row_h: i32,
+    lines: &[String],
+    meta: &str,
+    busy: bool,
+    read: bool,
+) {
+    let fonts = c.f;
+    let (inset, ink, sub) = match (busy, read) {
+        (true, _) => (16, 255, 0xD0),
+        (false, true) => (0, 0x78, 0x98),
+        (false, false) => (0, 0, 0x50),
+    };
+    if busy {
+        c.s.fill_rect(Rect::new(tx0, y + 2, MEASURE as u32, row_h as u32 - 6), 0);
+    } else {
+        c.s.fill_rect(Rect::new(tx0, y, MEASURE as u32, 2), 0xB0);
+    }
+    let (tx, tw) = (tx0 + inset, MEASURE - 2 * inset);
+    for (i, l) in lines.iter().take(2).enumerate() {
+        let l = if i == 1 && lines.len() > 2 {
+            fonts.ellipsize(Weight::Bold, &format!("{l} …"), 34.0, TITLE_W)
+        } else {
+            l.clone()
+        };
+        fonts.draw(
+            &mut c.s,
+            Weight::Bold,
+            &l,
+            34.0,
+            tx,
+            y + 46 + 42 * i as i32,
+            ink,
+        );
+    }
+    let meta_y = y + 46 + 42 * (lines.len().clamp(1, 2) as i32 - 1) + 40;
+    let meta_w = if busy { tw - 190 } else { tw };
+    let meta = fonts.ellipsize(Weight::Regular, meta, 26.0, meta_w);
+    fonts.draw(&mut c.s, Weight::Regular, &meta, 26.0, tx, meta_y, sub);
+    if busy {
+        fonts.draw_right(
+            &mut c.s,
+            Weight::Bold,
+            "loading…",
+            26.0,
+            tx0 + MEASURE - inset,
+            meta_y,
+            255,
+        );
+    }
+}
+
 /// An index row title's wrapped lines (the row shows at most 2).
-fn wrap_title(fonts: &Fonts, title: &str) -> Vec<String> {
+pub(crate) fn wrap_title(fonts: &Fonts, title: &str) -> Vec<String> {
     fonts.wrap(Weight::Bold, title, 34.0, TITLE_W)
 }
 
 /// An index row's height from its wrapped title: one or two title lines.
 fn title_row_h(g: Geo, lines: &[String]) -> i32 {
-    g.row_h() - TITLE_LINE * (2 - lines.len().clamp(1, 2) as i32)
+    row_height(g.o, lines)
+}
+
+/// A list row's height in `o` from its wrapped title lines (one or two shown).
+pub(crate) fn row_height(o: Orientation, lines: &[String]) -> i32 {
+    Geo::new(o).row_h() - TITLE_LINE * (2 - lines.len().clamp(1, 2) as i32)
 }
 
 /// The paginated index frame shared by the reading queues and the Bookshelf.
@@ -140,46 +209,7 @@ pub(super) fn index_frame(
         blank,
         |c, g, k, y| {
             let (e, lines, row_h) = (&rows_in[k], &titles[k], heights[k]);
-            let busy = e.busy;
-            // A busy row is filled black and its text inset 16 px, so it stays inside the measure.
-            let (inset, ink, sub) = if busy { (16, 255, 0xD0) } else { (0, 0, 0x50) };
-            if busy {
-                c.s.fill_rect(Rect::new(g.tx, y + 2, MEASURE as u32, row_h as u32 - 6), 0);
-            } else {
-                c.s.fill_rect(Rect::new(g.tx, y, (MEASURE) as u32, 2), 0xB0);
-            }
-            let (tx, tw) = (g.tx + inset, MEASURE - 2 * inset);
-            for (i, l) in lines.iter().take(2).enumerate() {
-                let l = if i == 1 && lines.len() > 2 {
-                    fonts.ellipsize(Weight::Bold, &format!("{l} …"), 34.0, TITLE_W)
-                } else {
-                    l.clone()
-                };
-                fonts.draw(
-                    &mut c.s,
-                    Weight::Bold,
-                    &l,
-                    34.0,
-                    tx,
-                    y + 46 + 42 * i as i32,
-                    ink,
-                );
-            }
-            let meta_y = y + 46 + 42 * (lines.len().clamp(1, 2) as i32 - 1) + 40;
-            let meta_w = if busy { tw - 190 } else { tw };
-            let meta = fonts.ellipsize(Weight::Regular, &e.meta, 26.0, meta_w);
-            fonts.draw(&mut c.s, Weight::Regular, &meta, 26.0, tx, meta_y, sub);
-            if busy {
-                fonts.draw_right(
-                    &mut c.s,
-                    Weight::Bold,
-                    "loading…",
-                    26.0,
-                    g.tx + MEASURE - inset,
-                    meta_y,
-                    255,
-                );
-            }
+            draw_row(c, g.tx, y, row_h, lines, &e.meta, e.busy, e.read);
             e.target.clone()
         },
     )
@@ -285,6 +315,7 @@ pub fn reading_index(
                 meta,
                 target: Target::ReadingRow(e.id.clone()),
                 busy: marks.pending.as_deref() == Some(e.id.as_str()),
+                read: false,
             }
         })
         .collect();
@@ -345,6 +376,7 @@ pub fn bookshelf_index(
                 meta: parts.join(" · "),
                 target: b.target(),
                 busy: false,
+                read: false,
             }
         })
         .collect();

@@ -353,3 +353,192 @@ fn dashboard_queue_rows_and_tab_counts_hide_locally_read_items() {
     }
     assert_eq!(hash(&after), hash(&dashboard(&f, &dropped, P)));
 }
+
+// ---- search: strip icon, page label, the search frame ----
+
+use common::search_rows;
+use ui::{exit_rect, hit, search_rects, search_row_queue, search_view, Orientation};
+
+fn target_rect(fr: &Frame, t: &Target) -> screen::Rect {
+    fr.targets
+        .iter()
+        .find(|(_, x)| x == t)
+        .unwrap_or_else(|| panic!("no {t:?} target"))
+        .0
+}
+
+fn overlaps(a: screen::Rect, b: screen::Rect) -> bool {
+    a.x < b.x + b.w as i32
+        && b.x < a.x + a.w as i32
+        && a.y < b.y + b.h as i32
+        && b.y < a.y + a.h as i32
+}
+
+#[test]
+fn magnifier_opens_search_on_the_dashboard_and_every_list() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let dash = dashboard(&f, &common::dashboard_input(Some(30)), o);
+        let list = reading_index(&f, &idx_feed(12), None, 0, o, &IndexMarks::default(), 0);
+        let shelf = bookshelf_index(&f, &common::bookshelf(), 0, o, None, 0);
+        for fr in [&dash, &list, &shelf] {
+            let r = target_rect(fr, &Target::Search);
+            assert_eq!(hit_test(fr, center(r).0, center(r).1), Some(Target::Search));
+            assert!(!overlaps(r, exit_rect(0)), "magnifier over the exit square");
+            // nothing else shares its pixels
+            for (rr, t) in &fr.targets {
+                if *t != Target::Search && !matches!(t, Target::Card(_)) {
+                    assert!(!overlaps(r, *rr), "{t:?} overlaps the magnifier");
+                }
+            }
+        }
+        // a list's page label opens search too
+        for fr in [&list, &shelf] {
+            let hits = fr
+                .targets
+                .iter()
+                .filter(|(_, t)| *t == Target::Search)
+                .count();
+            assert_eq!(hits, 2, "magnifier plus page label");
+            assert_eq!(hit_test(fr, 130 + 40, 76), Some(Target::Search));
+        }
+    }
+}
+
+#[test]
+fn the_cluster_and_reader_strip_do_not_move() {
+    let f = Fonts::embedded();
+    let dash = dashboard(&f, &common::dashboard_input(Some(30)), P);
+    let list = reading_index(&f, &idx_feed(12), None, 0, P, &IndexMarks::default(), 0);
+    for t in [
+        Target::Rotate,
+        Target::Settings,
+        Target::Light(0),
+        Target::Light(2),
+    ] {
+        assert_eq!(target_rect(&dash, &t), target_rect(&list, &t), "{t:?}");
+    }
+    let item = common::item("x", 20);
+    let ctl = common::controls();
+    let fr = ItemLayout::new(&f, &item, P, 1, &|_| None).page_frame(
+        &f,
+        0,
+        false,
+        &common::nav(3),
+        Some(&ctl),
+    );
+    assert!(fr.targets.iter().all(|(_, t)| *t != Target::Search));
+    // Settings and the contents carry no magnifier either.
+    let st = ui::settings(&f, &common::settings_input(), P);
+    assert!(st.targets.iter().all(|(_, t)| *t != Target::Search));
+    let toc = ui::toc_index(&f, &common::toc(), 0, P);
+    assert!(toc.targets.iter().all(|(_, t)| *t != Target::Search));
+}
+
+#[test]
+fn search_view_hits_every_key_and_clears_the_exit_square() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let fr = search_view(&f, "ab", &search_rows(), 0, o, 0);
+        let (w, h) = fr.size();
+        for ch in ('a'..='z').chain('0'..='9').chain([' ']) {
+            let r = target_rect(&fr, &Target::Key(ch));
+            assert!(r.w >= 80 && r.h >= 80, "{ch:?} {r:?}");
+            let (cx, cy) = center(r);
+            assert_eq!(hit_test(&fr, cx, cy), Some(Target::Key(ch)));
+            assert!(!overlaps(r, exit_rect(0)));
+            assert!(r.x + r.w as i32 <= w as i32 && r.y + r.h as i32 <= h as i32);
+        }
+        for t in [Target::KeyBackspace, Target::KeyClear, Target::Home] {
+            let (cx, cy) = center(target_rect(&fr, &t));
+            assert_eq!(hit_test(&fr, cx, cy), Some(t));
+        }
+        // no magnifier on the search view itself
+        assert!(fr.targets.iter().all(|(_, t)| *t != Target::Search));
+        // rects of a keystroke: the query row and the results area, clear of the keyboard
+        let rects = search_rects(o);
+        assert_eq!(fr.dynamic, rects.to_vec());
+        let kb = target_rect(&fr, &Target::Key('1'));
+        assert!(rects.iter().all(|r| !overlaps(*r, kb)));
+        assert!(!overlaps(rects[0], rects[1]));
+        assert!(rects[0].y >= 111, "below the strip");
+    }
+}
+
+#[test]
+fn search_rows_page_and_open_through_their_targets() {
+    let f = Fonts::embedded();
+    let rows = search_rows();
+    let p0 = search_view(&f, "the", &rows, 0, P, 0);
+    assert_eq!(p0.pages, 2);
+    assert_eq!(rows_of(&p0), ["item-1", "item-2", "item-3"]);
+    assert!(p0
+        .targets
+        .iter()
+        .any(|(_, t)| *t == Target::OpenBook("b-7f3a".into())));
+    assert!(p0.targets.iter().any(|(_, t)| matches!(t, Target::Book(_))));
+    assert!(p0.targets.iter().all(|(_, t)| *t != Target::PrevPage));
+    let next = target_rect(&p0, &Target::NextPage);
+    assert_eq!(
+        hit_test(&p0, center(next).0, center(next).1),
+        Some(Target::NextPage)
+    );
+    // the second page has the rest and a previous button; a page past the end clamps
+    let p1 = search_view(&f, "the", &rows, 1, P, 0);
+    assert_eq!(rows_of(&p1), ["item-4", "item-5"]);
+    assert!(p1.targets.iter().any(|(_, t)| *t == Target::PrevPage));
+    assert!(p1.targets.iter().all(|(_, t)| *t != Target::NextPage));
+    assert_eq!(hash(&search_view(&f, "the", &rows, 9, P, 0)), hash(&p1));
+    // each row's target hits at its rect's centre, and its queue reads back
+    let (r, t) = p0
+        .targets
+        .iter()
+        .find(|(_, t)| *t == Target::ReadingRow("item-2".into()))
+        .unwrap();
+    assert_eq!(
+        hit(&p0, center(*r).0, center(*r).1).map(|h| h.0),
+        Some(t.clone())
+    );
+    assert_eq!(search_row_queue(&rows, t), Some(QueueId::Works));
+    // no row overlaps the keyboard or the strip
+    let kb = target_rect(&p0, &Target::Key('1'));
+    for (rr, t) in &p0.targets {
+        if matches!(
+            t,
+            Target::ReadingRow(_) | Target::OpenBook(_) | Target::Book(_)
+        ) {
+            assert!(rr.y + rr.h as i32 <= kb.y && rr.y >= 111);
+        }
+    }
+}
+
+#[test]
+fn empty_query_draws_no_rows_and_no_match_says_so() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        for q in ["", "   "] {
+            let fr = search_view(&f, q, &search_rows(), 0, o, 0);
+            assert!(rows_of(&fr).is_empty() && fr.pages == 1);
+            // rows passed with an empty query never show
+            assert_eq!(hash(&fr), hash(&search_view(&f, q, &[], 0, o, 0)));
+        }
+        let none = search_view(&f, "zzqx", &[], 0, o, 0);
+        assert!(rows_of(&none).is_empty());
+        let empty = search_view(&f, "", &[], 0, o, 0);
+        assert_ne!(hash(&none), hash(&empty));
+    }
+}
+
+#[test]
+fn a_long_query_keeps_its_tail_inside_the_field() {
+    let f = Fonts::embedded();
+    let q = "a very long query that keeps going well past the end of the field ".repeat(2);
+    let fr = search_view(&f, &q, &[], 0, Orientation::Portrait, 0);
+    let (w, _) = fr.size();
+    // no ink in the right margin of the query row
+    for y in 124..204 {
+        for x in (w - 32)..w {
+            assert_eq!(fr.surface.pixel(x, y), Some(255));
+        }
+    }
+}

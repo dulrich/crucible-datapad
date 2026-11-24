@@ -3,8 +3,8 @@
 
 use crate::canvas::Canvas;
 use crate::controls::{
-    refresh_button, refresh_rect, refresh_x, seg_cells, top_strip, usb_control, usb_x, StripLeft,
-    TOP_STRIP_H,
+    refresh_button, refresh_rect, search_button, search_x, seg_cells, top_strip, usb_control,
+    StripLeft, TOP_STRIP_H,
 };
 use crate::gauge::{draw_gauge, ARC_BAND, ARC_R, FILL_5H, FILL_WEEK, RING_BAND, RING_R};
 use crate::text::{Fonts, Weight};
@@ -101,19 +101,11 @@ pub struct DashboardInput {
     pub burn_style: BurnStyle,
 }
 
-/// Right edge of the strip's status text area in a `width`-wide frame: it stops before the USB
-/// slot whether or not the control is drawn, so the status rect (redrawn by the minute tick and
-/// the busy update) never touches the USB control.
+/// Right edge of the strip's text area in a `width`-wide frame: it stops before the search
+/// button, which sits left of the USB slot whether or not the USB control is drawn, so the status
+/// rect (redrawn by the minute tick and the busy update) never touches a button.
 fn header_end(width: i32) -> i32 {
-    usb_x(width) - 16
-}
-
-/// Right edge of the date's area: before the USB control when it is drawn, else before Refresh.
-fn date_end(width: i32, usb: UsbControl) -> i32 {
-    match usb {
-        UsbControl::Hidden => refresh_x(width) - 16,
-        _ => header_end(width),
-    }
+    search_x(width) - 16
 }
 
 /// The strip's status line (second line): the only strip text that changes with `busy`.
@@ -136,19 +128,26 @@ pub fn busy_rects(orientation: Orientation) -> [Rect; 2] {
 }
 
 /// The date as `weekday day month` fitted to `max_w`: whole when it fits, else with the weekday
-/// and month cut to three letters (`Wed 30 Sep`), else ellipsized.
+/// and month cut to three letters (`Wed 30 Sep`), else without the weekday (`30 Sep`), else
+/// ellipsized.
 fn fit_date(fonts: &Fonts, date: &str, px: f32, max_w: i32) -> String {
     if fonts.measure(Weight::Medium, date, px) <= max_w {
         return date.to_string();
     }
     let parts: Vec<&str> = date.split_whitespace().collect();
-    let short = if let [wd, day, mon] = parts[..] {
-        let cut = |w: &str| w.chars().take(3).collect::<String>();
-        format!("{} {day} {}", cut(wd), cut(mon))
+    let cut = |w: &str| w.chars().take(3).collect::<String>();
+    let (short, day_month) = if let [wd, day, mon] = parts[..] {
+        (
+            format!("{} {day} {}", cut(wd), cut(mon)),
+            format!("{day} {}", cut(mon)),
+        )
     } else {
-        date.to_string()
+        (date.to_string(), date.to_string())
     };
-    fonts.ellipsize(Weight::Medium, &short, px, max_w)
+    if fonts.measure(Weight::Medium, &short, px) <= max_w {
+        return short;
+    }
+    fonts.ellipsize(Weight::Medium, &day_month, px, max_w)
 }
 
 fn n0(v: Option<f64>) -> String {
@@ -348,6 +347,7 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
     let strip = top_strip(&mut c.s, wi, input.light, StripLeft::Text);
     c.targets.extend(strip.targets);
     c.targets.extend(refresh_button(&mut c.s, wi, input.busy));
+    c.targets.extend(search_button(&mut c.s, wi));
     c.targets
         .extend(usb_control(&mut c.s, fonts, wi, input.usb));
 
@@ -356,7 +356,7 @@ pub fn dashboard(fonts: &Fonts, input: &DashboardInput, orientation: Orientation
     let end = header_end(wi);
     c.text(Weight::Bold, &input.clock, CLOCK_PX, M, 58, INK);
     let dx = M + CLOCK_W + 24;
-    let date_w = date_end(wi, input.usb) - dx;
+    let date_w = header_end(wi) - dx;
     let date = fit_date(fonts, &input.date, DATE_PX, date_w);
     c.text(Weight::Medium, &date, DATE_PX, dx, 56, 0x20);
     // The status line drops its two labels (`87% · Wi-Fi off · 14:02`) when the full form is too wide.
@@ -474,8 +474,12 @@ mod tests {
         assert_eq!(short, "Wed 30 Sep");
         let sw = f.measure(Weight::Medium, "Wed 30 Sep", DATE_PX);
         assert_eq!(fit_date(&f, full, DATE_PX, sw), "Wed 30 Sep");
-        let tiny = fit_date(&f, full, DATE_PX, sw - 20);
-        assert!(tiny.ends_with('…') && f.measure(Weight::Medium, &tiny, DATE_PX) <= sw - 20);
+        // Too narrow for the weekday: the day and month alone, then an ellipsis.
+        let dm = f.measure(Weight::Medium, "30 Sep", DATE_PX);
+        assert_eq!(fit_date(&f, full, DATE_PX, sw - 1), "30 Sep");
+        assert_eq!(fit_date(&f, full, DATE_PX, dm), "30 Sep");
+        let tiny = fit_date(&f, full, DATE_PX, dm - 20);
+        assert!(tiny.ends_with('…') && f.measure(Weight::Medium, &tiny, DATE_PX) <= dm - 20);
     }
 
     const CST: i64 = -6 * 3600;

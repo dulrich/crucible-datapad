@@ -34,6 +34,25 @@ pub(crate) fn usb_x(width: i32) -> i32 {
     refresh_x(width) - STRIP_GAP - USB_W
 }
 
+/// Left edge of the dashboard strip's search button (left of the USB slot, which is reserved
+/// whether or not the control is drawn).
+pub(crate) fn search_x(width: i32) -> i32 {
+    usb_x(width) - STRIP_GAP - STRIP_BTN
+}
+
+/// The dashboard strip's search (magnifier) button in a `width`-wide frame: `Target::Search`.
+pub(crate) fn search_button(s: &mut Surface, width: i32) -> Vec<(Rect, Target)> {
+    let r = Rect::new(
+        search_x(width),
+        STRIP_BTN_Y,
+        STRIP_BTN as u32,
+        STRIP_BTN as u32,
+    );
+    outlined(s, r);
+    icon_search(s, r.x + STRIP_BTN / 2, STRIP_BTN_Y + STRIP_BTN / 2);
+    vec![(r, Target::Search)]
+}
+
 /// Horizontal span fill of a disk centred at (cx, cy); `min_x` clips spans on the left.
 pub(crate) fn disk(s: &mut Surface, cx: i32, cy: i32, r: i32, min_x: i32, g: u8) {
     for dy in -r..=r {
@@ -162,6 +181,9 @@ pub(crate) enum StripLeft {
     Home,
     /// `home | list` icons (reader pages).
     HomeList,
+    /// A `home` icon, and a magnifier ([`Target::Search`]) just left of the cluster (the queue
+    /// lists and the Bookshelf); the title area ends before it.
+    HomeSearch,
 }
 
 /// What [`top_strip`] drew: its targets and the free area at the left for the caller's text.
@@ -243,6 +265,12 @@ fn icon_list(s: &mut Surface, cx: i32, cy: i32) {
         disk(s, cx - 20, cy + dy, 4, i32::MIN, 0);
         s.fill_rect(Rect::new(cx - 9, cy + dy - 2, 32, 5), 0);
     }
+}
+
+/// Magnifier: a ring with a thick handle running to the lower right.
+fn icon_search(s: &mut Surface, cx: i32, cy: i32) {
+    ring(s, cx - 6, cy - 6, 17, 5, 0, 255);
+    thick_line(s, (cx + 7, cy + 7), (cx + 22, cy + 22), 7, 0);
 }
 
 fn icon_gear(s: &mut Surface, cx: i32, cy: i32) {
@@ -358,6 +386,7 @@ pub(crate) fn top_strip(s: &mut Surface, width: i32, active: u8, left: StripLeft
     icon_gear(s, gx + STRIP_BTN / 2, y + STRIP_BTN / 2);
     targets.push((gear, Target::Settings));
     let mut text_x = STRIP_EDGE;
+    let mut text_end = lx - 16;
     let cy = y + STRIP_BTN / 2;
     let mut icon = |s: &mut Surface, x: i32, target: Target, draw: fn(&mut Surface, i32, i32)| {
         let r = Rect::new(x, y, STRIP_BTN as u32, STRIP_BTN as u32);
@@ -370,6 +399,13 @@ pub(crate) fn top_strip(s: &mut Surface, width: i32, active: u8, left: StripLeft
         StripLeft::Home => {
             icon(s, STRIP_EDGE, Target::Home, icon_home);
             text_x = STRIP_EDGE + STRIP_BTN + 18;
+        }
+        StripLeft::HomeSearch => {
+            icon(s, STRIP_EDGE, Target::Home, icon_home);
+            text_x = STRIP_EDGE + STRIP_BTN + 18;
+            let sx = refresh_x(width);
+            icon(s, sx, Target::Search, icon_search);
+            text_end = sx - 16;
         }
         StripLeft::HomeList => {
             icon(s, STRIP_EDGE, Target::Home, icon_home);
@@ -395,7 +431,7 @@ pub(crate) fn top_strip(s: &mut Surface, width: i32, active: u8, left: StripLeft
     StripDrawn {
         targets,
         text_x,
-        text_end: lx - 16,
+        text_end,
     }
 }
 

@@ -29,7 +29,7 @@ const TITLE_LINE: i32 = 42;
 /// turns busy.
 const TITLE_W: i32 = MEASURE - 32;
 /// Text measure: the portrait content width, kept in landscape so lines stay readable.
-const MEASURE: i32 = crate::WIDTH as i32 - 2 * M;
+pub(crate) const MEASURE: i32 = crate::WIDTH as i32 - 2 * M;
 
 mod chrome;
 mod item;
@@ -46,6 +46,7 @@ pub use lists::{
     bookshelf_index, bookshelf_index_page_of, reading_index, reading_index_clamp_page,
     reading_index_page_of, toc_index, IndexMarks,
 };
+pub(crate) use lists::{draw_row, row_height, wrap_title};
 pub use panel::ReaderControls;
 use pgm::*;
 pub use pgm::{parse_pgm, Gray};

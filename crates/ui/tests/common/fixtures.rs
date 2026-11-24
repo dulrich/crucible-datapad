@@ -394,6 +394,18 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         row("dashboard-compact", Os::Both, |o| {
             dashboard(f, &compact_input(), o)
         }),
+        row("search-empty", Os::Both, |o| {
+            ui::search_view(f, "", &search_rows(), 0, o, 0)
+        }),
+        row("search-results", Os::Both, |o| {
+            ui::search_view(f, "the ur", &search_rows(), 0, o, 0)
+        }),
+        row("search-results-p2", Os::Portrait, |_| {
+            ui::search_view(f, "the ur", &search_rows(), 1, P, 0)
+        }),
+        row("search-no-match", Os::Both, |o| {
+            ui::search_view(f, "zzqx", &[], 0, o, 0)
+        }),
     ];
     rows.into_iter()
         .flat_map(|(name, os, build)| expand(name, os, build))

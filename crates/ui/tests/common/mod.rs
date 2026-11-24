@@ -8,7 +8,7 @@ use ui::{
     away, away_with, bookshelf_index, dashboard, note_page, reading_index, settings, toc_index,
     AwayContent, BarNav, BookEntry, BurnStyle, DashboardInput, DeviceStatus, Feed, Fonts, Frame,
     Gray, IndexMarks, ItemLayout, Orientation, QueueId, QuoteBox, ReadingEntry, ReadingIndex,
-    SettingsInput, UsbControl,
+    SearchHit, SearchRow, SettingsInput, UsbControl,
 };
 
 mod fixtures;
@@ -672,6 +672,44 @@ pub fn converted_shelf() -> Vec<BookEntry> {
     v[0].book = Some("b-7f3a".into());
     v[2].book = Some("b-91cc".into());
     v
+}
+
+/// Search results across the queues and the shelf: a long two-line title, a read item, a
+/// converted book and a stock-reader book.
+pub fn search_rows() -> Vec<SearchRow> {
+    let reading = |i: usize, title: &str, publication: Option<&str>, queue, read| SearchRow {
+        title: title.into(),
+        byline: publication.map(str::to_string),
+        hit: SearchHit::Reading {
+            id: format!("item-{i}"),
+            queue,
+        },
+        read,
+    };
+    let book = |title: &str, author: &str, converted: Option<&str>| SearchRow {
+        title: title.into(),
+        byline: Some(author.into()),
+        hit: match converted {
+            Some(id) => SearchHit::OpenBook(id.into()),
+            None => SearchHit::Book(format!("/mnt/us/documents/{title}.azw3")),
+        },
+        read: false,
+    };
+    vec![
+        reading(
+            1,
+            "The theory of everything that must wrap across two lines of the results list",
+            Some("Quanta Magazine"),
+            QueueId::Today,
+            false,
+        ),
+        reading(2, "Urban notes", Some("The Atlantic"), QueueId::Works, true),
+        reading(3, "On the origin of lists", None, QueueId::Backlog, false),
+        book("The Dispossessed", "Ursula K. Le Guin", Some("b-7f3a")),
+        book("Theory of Games", "John von Neumann", None),
+        reading(4, "Another theory", Some("Nature"), QueueId::Backlog, false),
+        reading(5, "Third theory", Some("Nature"), QueueId::Backlog, false),
+    ]
 }
 
 pub fn progress_map() -> std::collections::HashMap<String, u8> {

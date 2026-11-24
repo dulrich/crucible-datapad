@@ -7,6 +7,7 @@ mod controls;
 mod dashboard;
 mod gauge;
 mod reader;
+mod search;
 mod settings;
 mod text;
 
@@ -32,6 +33,7 @@ pub use reader::{
     reading_index_clamp_page, reading_index_page_of, toc_index, BarNav, Gray, IndexMarks,
     ItemLayout, ReaderControls,
 };
+pub use search::{search_match, search_rects, search_row_queue, search_view, SearchHit, SearchRow};
 pub use settings::{settings, SettingsInput};
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
 
@@ -181,6 +183,14 @@ pub enum Target {
     ShowControls,
     /// Shown reader page: everything the controls do not cover; hide the controls (no page turn).
     HideControls,
+    /// The top strip's magnifier (dashboard and lists), or a list's `page n / N` label: open search.
+    Search,
+    /// A search keyboard key: a-z, 0-9 or space (lowercase; the query is case-insensitive).
+    Key(char),
+    /// The search keyboard's backspace.
+    KeyBackspace,
+    /// The search keyboard's clear.
+    KeyClear,
 }
 
 /// One Settings control segment: the setting and the segment index it picks. The session
