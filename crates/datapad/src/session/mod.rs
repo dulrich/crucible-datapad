@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+pub use tick::Drawn;
 use ui::{AwayContent, Fonts, Frame, QueueId, Target};
 
 /// Consecutive wedge-kind failed windows before the status line turns into a restart hint.
@@ -90,7 +91,7 @@ pub enum Draw {
     /// Render, then partials of the busy rects only (status GL16, refresh segment DU).
     Busy,
     /// The away screen with this clock, GC16 full; clears the highlight.
-    /// `by_press`: a power press caused it (only that draw stamps `power_quiet`; the idle timer's does not,
+    /// `by_press`: a power press caused it (only that draw stamps `power_quiet`, see [`Session::drawn`]; the idle timer's does not,
     /// or the first wake press would be dropped as stale).
     Away {
         hhmm: String,
@@ -202,7 +203,7 @@ pub struct Session {
     pub power_quiet: Option<Instant>,
     /// Away exit asked for a redraw (the scheduler's next tick, not a draw the handler returns): the
     /// whole-frame draws up to and including that tick's count as power-caused.
-    pub power_redraw: bool,
+    pub power_run: bool,
     /// Away rotation index (persisted in `state.json`).
     pub away_next: u32,
     /// The mode picked on the dashboard control (persisted); overrides `cfg.away.mode`.
@@ -285,7 +286,7 @@ impl Session {
             search_draw: false,
             pending_nav: None,
             power_quiet: None,
-            power_redraw: false,
+            power_run: false,
             away_next: state.away_next,
             away_mode: state.away_mode,
             state_path,
