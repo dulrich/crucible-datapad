@@ -1,104 +1,104 @@
-away-gallery 9e7befb1ea5b8d01
-away-gallery-quote fb31fbf40d314e84
-away-gallery-quote-bottom 03821ffa38d029f1
-away-gallery-quote-bottom-landscape 229e3d0e7f316277
-away-gallery-quote-column 34d2ed37bf91964a
-away-gallery-quote-column-landscape 63b9e7d2faed57b9
-away-gallery-quote-landscape cde768161b278243
-away-gallery-quote-top a054522eac6a9544
-away-gallery-quote-top-landscape 229e3d0e7f316277
-away-landscape 76421bf7a5f77ff4
-away-portrait 9d39c291041fa894
-away-quote 0a448ece08809e2e
-book-page-landscape adf0153c7d24027a
-book-page-noteref 863b9f003515798f
-book-page-shown 4d61fc1caddf6468
-book-page-shown-landscape 1929d8d1c80ae371
-bookshelf-index ea16c0cb3c9e385a
-bookshelf-index-converted ea16c0cb3c9e385a
-bookshelf-index-empty 6e0ec1f51b0f993d
-bookshelf-index-landscape c4003e348340efc7
-dashboard-astro-missing 5aed90ba54ba5bfb
-dashboard-astro-missing-landscape c7ca4054f5da7ac8
-dashboard-astro-partial 23f6f8fc67237206
-dashboard-before-sunrise 3df4e9bbc619ca12
-dashboard-bookshelf 0b9d5f9a91e24792
-dashboard-bookshelf-converted 0b9d5f9a91e24792
-dashboard-bookshelf-landscape 49ef2c1144595f89
-dashboard-burn-arc 24c0583464655ca6
-dashboard-burn-arc-landscape 6b770072fae05ba8
-dashboard-burn-bars 85c39831cabc3111
-dashboard-burn-bars-landscape 6398506e4ced2b29
-dashboard-burn-ring 1eb66cc28310750a
-dashboard-burn-ring-landscape 28919c5fc410a018
-dashboard-busy 4051abe3123b62a8
-dashboard-busy-landscape d1eaf92fa4980b8c
-dashboard-compact a1f750919f4dcbba
-dashboard-compact-landscape 2182a7645490a160
-dashboard-fresh 24c0583464655ca6
-dashboard-fresh-landscape 6b770072fae05ba8
-dashboard-long-title aa7cd5164d08cf90
-dashboard-missing 1f021b56e29a2b60
-dashboard-missing-landscape e15aec24aacd33d0
-dashboard-moon-waning fd65c9ec03e1a740
-dashboard-moon-waning-landscape 974c01107377a46f
-dashboard-queue-empty d6b030020a4d6cfc
-dashboard-queue-empty-landscape 31d484071513b5d1
-dashboard-queue-progress 4c21b8630a1b041e
-dashboard-stale 63d889eb2fc6faf3
-dashboard-tab-backlog-landscape a8ce43a9d621323b
-dashboard-tab-works 4fd5ff837be538c3
-dashboard-usb-button 59cd3eff4a69edab
-dashboard-usb-button-landscape 7c70ec8aa0a9f20d
-dashboard-usb-hint 528981e51d325a02
-dashboard-usb-hint-landscape 4b8a03a60407b2a4
-note-page 3a815c6215f5d934
-reading-index 615517fa0662736c
-reading-index-landscape bd7c7cb453090be4
-reading-index-missing da69b5b9d4e87487
-reading-index-pending a6a59fc70bbc407b
-reading-index-progress 16aa644429a27d22
-reading-index-read-filtered 45ee213d9e17f40d
-reading-index-today ca0a7a8e7b941b33
-reading-index-today-landscape 45b80dcc2849b35c
-reading-index-works 3fcd98d9cc85b019
-reading-item-bar-first 9a23eee559ff2d2e
-reading-item-bar-landscape e34757de4c3ddef8
-reading-item-bar-last 92fc764f8e2bb15e
-reading-item-bar-middle b5a7ea5247252eb0
-reading-item-callout 91152f06817e49cb
-reading-item-hidden-progress cb4bb3bcbadcf911
-reading-item-hidden-progress-landscape 620ab2cd156bf869
-reading-item-image 4166432436762ab9
-reading-item-image-placeholder db948e810e5751c6
-reading-item-italic 4312764d97dc9d17
-reading-item-large ab2beea1ac0e57c4
-reading-item-large-landscape 92eba788591de657
-reading-item-last 0b2eea775cf1c6c2
-reading-item-long-title 21c428c49efa4ecd
-reading-item-marked 8ac05998715ecf77
-reading-item-marked-landscape 10ae0a57eebe59c8
-reading-item-nested-list 22d5b233cf030ff0
-reading-item-p1 8ac05998715ecf77
-reading-item-p1-landscape 10ae0a57eebe59c8
-reading-item-progress fbc859dc5f24346b
-reading-item-shown 89af7b7c206a358a
-reading-item-shown-landscape 72fbc23780071a6a
-reading-item-shown-long-title 27e441c414202a45
-reading-item-shown-long-title-landscape b5a0ee4cd8e4c5d2
-reading-item-shown-short-title e2484d7c979ea883
-reading-item-shown-short-title-landscape 0ae3bcda62826310
-reading-item-small 447d15965e3dcdc8
-reading-item-small-landscape ffa4ed36d81e9174
-search-empty d017e5f4bdeac790
-search-empty-landscape 4d7d1e11ab2023c5
-search-no-match e63591c8af1cca2b
-search-no-match-landscape 4f993e080a26db32
-search-results 8039cf34e66d0c21
-search-results-landscape 616e1681c9908cdf
-search-results-p2 fb48455c7b28d620
-settings f3d9ee46fbbfe9bb
-settings-landscape 05e9214c7d186cd7
-toc-index 7b933e076747bd7d
-toc-index-empty 0f75e30c4f9e0a7a
-toc-index-page2 d00498542a17c14a
+away-gallery body=9e7befb1ea5b8d01
+away-gallery-quote body=fb31fbf40d314e84
+away-gallery-quote-bottom body=03821ffa38d029f1
+away-gallery-quote-bottom-landscape body=229e3d0e7f316277
+away-gallery-quote-column body=34d2ed37bf91964a
+away-gallery-quote-column-landscape body=63b9e7d2faed57b9
+away-gallery-quote-landscape body=cde768161b278243
+away-gallery-quote-top body=a054522eac6a9544
+away-gallery-quote-top-landscape body=229e3d0e7f316277
+away-landscape body=76421bf7a5f77ff4
+away-portrait body=9d39c291041fa894
+away-quote body=0a448ece08809e2e
+book-page-landscape body=adf0153c7d24027a
+book-page-noteref body=863b9f003515798f
+book-page-shown strip=e1edf34dfc30f8b7 body=66b24a6e2d125802
+book-page-shown-landscape strip=c461751e3c4c5dba body=ef4c360ec2870ab2
+bookshelf-index strip=2193ed6c8bb71307 body=4dd8363a15c25c58
+bookshelf-index-converted strip=2193ed6c8bb71307 body=4dd8363a15c25c58
+bookshelf-index-empty strip=d9d5bb33375f8788 body=719190c6b12cc7bc
+bookshelf-index-landscape strip=77963608135020c6 body=f028992bb4b53de8
+dashboard-astro-missing strip=0e4b09e97b0e9074 body=0a9760b7133d42e2
+dashboard-astro-missing-landscape strip=0e55de242b1e026a body=797296373233c8bb
+dashboard-astro-partial strip=0e4b09e97b0e9074 body=d057a445561dad0f
+dashboard-before-sunrise strip=4586da09e63dbd3e body=ca0c23eb1ca898e1
+dashboard-bookshelf strip=0e4b09e97b0e9074 body=6bd65f66521bebf3
+dashboard-bookshelf-converted strip=0e4b09e97b0e9074 body=6bd65f66521bebf3
+dashboard-bookshelf-landscape strip=0e55de242b1e026a body=2d4dac4b3603a616
+dashboard-burn-arc strip=0e4b09e97b0e9074 body=dd5d16b7a662d177
+dashboard-burn-arc-landscape strip=0e55de242b1e026a body=f2f1230b2bf56e33
+dashboard-burn-bars strip=0e4b09e97b0e9074 body=3f2b9c75c281cb50
+dashboard-burn-bars-landscape strip=0e55de242b1e026a body=f2db42077e270236
+dashboard-burn-ring strip=0e4b09e97b0e9074 body=0340ffc088bc9f4b
+dashboard-burn-ring-landscape strip=0e55de242b1e026a body=579529d882aa34bf
+dashboard-busy strip=f7fae44e6f7d4aee body=dd5d16b7a662d177
+dashboard-busy-landscape strip=01019ba8bdf8344e body=f2f1230b2bf56e33
+dashboard-compact strip=0e4b09e97b0e9074 body=38a40d1bfa28f5bf
+dashboard-compact-landscape strip=0e55de242b1e026a body=583c2c0a64860e47
+dashboard-fresh strip=0e4b09e97b0e9074 body=dd5d16b7a662d177
+dashboard-fresh-landscape strip=0e55de242b1e026a body=f2f1230b2bf56e33
+dashboard-long-title strip=bdd6f566436b10ab body=3abbf13b54b3983a
+dashboard-missing strip=0e4b09e97b0e9074 body=45caa545fd00fa15
+dashboard-missing-landscape strip=0e55de242b1e026a body=4d7a4ccd7423df17
+dashboard-moon-waning strip=7e809f040264677c body=c360d8ff288a5c7d
+dashboard-moon-waning-landscape strip=c01874302946ba6a body=41ed006707e8f400
+dashboard-queue-empty strip=0e4b09e97b0e9074 body=a2d32b59cd24fe1d
+dashboard-queue-empty-landscape strip=0e55de242b1e026a body=640f0020ab8e9d7e
+dashboard-queue-progress strip=0e4b09e97b0e9074 body=784c64f70a150d23
+dashboard-stale strip=0e4b09e97b0e9074 body=0e925126852aecee
+dashboard-tab-backlog-landscape strip=0e55de242b1e026a body=e20cd813376c61a4
+dashboard-tab-works strip=0e4b09e97b0e9074 body=f5746cea056c2eba
+dashboard-usb-button strip=e3ccfec7b17c7681 body=dd5d16b7a662d177
+dashboard-usb-button-landscape strip=3db8ad75f4c36e23 body=f2f1230b2bf56e33
+dashboard-usb-hint strip=f032cdadbd06d1d8 body=dd5d16b7a662d177
+dashboard-usb-hint-landscape strip=3287c98d034c63d6 body=f2f1230b2bf56e33
+note-page body=3a815c6215f5d934
+reading-index strip=b2bdc6399a2591ef body=9aae903f2d6c705a
+reading-index-landscape strip=0c9927a75460eb0f body=2e769a6f5f591d12
+reading-index-missing strip=f70bb6632202b023 body=fe8175dbf6a334ed
+reading-index-pending strip=b2bdc6399a2591ef body=e65f6a58d63679b1
+reading-index-progress strip=b2bdc6399a2591ef body=e8d094256ad249a4
+reading-index-read-filtered strip=b2bdc6399a2591ef body=438d0d8b6951378b
+reading-index-today strip=794caf3e1a0a240c body=015ccf616d2258be
+reading-index-today-landscape strip=eae2d4fee1f3d5ef body=93e5191ca38bf88a
+reading-index-works strip=35db4a5b826011e3 body=b4a4026234c29efb
+reading-item-bar-first strip=b388e56cce6087af body=5a23af96a52b8cd8
+reading-item-bar-landscape strip=fb09620be470fa1a body=110061b983750a27
+reading-item-bar-last strip=b388e56cce6087af body=44b02137cdd1b5e0
+reading-item-bar-middle strip=b388e56cce6087af body=2cd9d7300b4e171e
+reading-item-callout body=91152f06817e49cb
+reading-item-hidden-progress body=cb4bb3bcbadcf911
+reading-item-hidden-progress-landscape body=620ab2cd156bf869
+reading-item-image body=4166432436762ab9
+reading-item-image-placeholder body=db948e810e5751c6
+reading-item-italic body=4312764d97dc9d17
+reading-item-large body=ab2beea1ac0e57c4
+reading-item-large-landscape body=92eba788591de657
+reading-item-last body=0b2eea775cf1c6c2
+reading-item-long-title body=21c428c49efa4ecd
+reading-item-marked body=8ac05998715ecf77
+reading-item-marked-landscape body=10ae0a57eebe59c8
+reading-item-nested-list body=22d5b233cf030ff0
+reading-item-p1 body=8ac05998715ecf77
+reading-item-p1-landscape body=10ae0a57eebe59c8
+reading-item-progress body=fbc859dc5f24346b
+reading-item-shown strip=b388e56cce6087af body=15601059720f78dc
+reading-item-shown-landscape strip=fb09620be470fa1a body=4d0d7656a2f3a9b9
+reading-item-shown-long-title strip=b388e56cce6087af body=8f89a05db4805c53
+reading-item-shown-long-title-landscape strip=fb09620be470fa1a body=e49704f45cda9b71
+reading-item-shown-short-title strip=b388e56cce6087af body=30d642435c25bb95
+reading-item-shown-short-title-landscape strip=fb09620be470fa1a body=58d96c44fc564623
+reading-item-small body=447d15965e3dcdc8
+reading-item-small-landscape body=ffa4ed36d81e9174
+search-empty strip=70a0d97f099efbb3 body=25e9ec4b1f68d636
+search-empty-landscape strip=35fbf563cc6cb98a body=965340e4f1394c72
+search-no-match strip=70a0d97f099efbb3 body=bc3ddf4f2d4fa53d
+search-no-match-landscape strip=35fbf563cc6cb98a body=3e23ffe8141fe785
+search-results strip=8fa3b8ce5714e7c5 body=afbd0a6694d90341
+search-results-landscape strip=829856d24a6d752c body=a6090d2caf4af22a
+search-results-p2 strip=8fa3b8ce5714e7c5 body=d86a5fd698f7b8c0
+settings body=f3d9ee46fbbfe9bb
+settings-landscape body=05e9214c7d186cd7
+toc-index body=7b933e076747bd7d
+toc-index-empty body=0f75e30c4f9e0a7a
+toc-index-page2 body=d00498542a17c14a

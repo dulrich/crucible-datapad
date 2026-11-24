@@ -8,12 +8,12 @@ use ui::{
     away, away_with, bookshelf_index, dashboard, note_page, reading_index, settings, toc_index,
     AwayContent, BarNav, BookEntry, BurnStyle, DashboardInput, DeviceStatus, Feed, Fonts, Frame,
     Gray, IndexMarks, ItemLayout, Orientation, QueueId, QuoteBox, ReadingEntry, ReadingIndex,
-    SearchHit, SearchRow, SettingsInput, UsbControl,
+    SearchHit, SearchRow, SettingsInput, Target, UsbControl, TOP_STRIP_H,
 };
 
 mod fixtures;
 #[allow(unused_imports)] // the integration tests that skip the golden fixtures do not use it
-pub use fixtures::fixtures;
+pub use fixtures::{fixtures, golden_fixtures};
 
 pub fn fnv1a(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -26,6 +26,53 @@ pub fn fnv1a(data: &[u8]) -> u64 {
 
 pub fn hash(f: &Frame) -> u64 {
     fnv1a(f.surface.data())
+}
+
+/// Hashes of the top strip (rows `0..TOP_STRIP_H`) and of the body below it, over the same bytes
+/// and order as `surface.data()`.
+pub fn band_hashes(f: &Frame) -> (u64, u64) {
+    let cut = TOP_STRIP_H as usize * f.surface.width() as usize;
+    let (strip, body) = f.surface.data().split_at(cut);
+    (fnv1a(strip), fnv1a(body))
+}
+
+#[allow(dead_code)] // not every test binary filters the strip cluster
+pub fn is_cluster(t: &Target) -> bool {
+    matches!(t, Target::Light(_) | Target::Rotate | Target::Settings)
+}
+
+/// The strip's cluster targets of a frame, left to right.
+#[allow(dead_code)]
+pub fn cluster(fr: &Frame) -> Vec<(screen::Rect, Target)> {
+    let mut v: Vec<_> = fr
+        .targets
+        .iter()
+        .filter(|(_, t)| is_cluster(t))
+        .cloned()
+        .collect();
+    v.sort_by_key(|(r, _)| r.x);
+    v
+}
+
+/// `n` Bookshelf rows, every third with a title that wraps onto a second line.
+#[allow(dead_code)]
+pub fn shelf(n: usize) -> Vec<BookEntry> {
+    (0..n)
+        .map(|i| BookEntry {
+            title: if i % 3 == 0 {
+                format!(
+                    "A rather long book title number {i} that wraps onto a second line of the row"
+                )
+            } else {
+                format!("Book {i}")
+            },
+            author: Some("An Author".into()),
+            path: format!("/mnt/us/documents/b{i}.azw3"),
+            last_access: None,
+            percent: Some(10),
+            book: Some(format!("book-{i}")),
+        })
+        .collect()
 }
 
 pub fn center(r: screen::Rect) -> (i32, i32) {

@@ -1,39 +1,73 @@
 mod common;
 
-use common::{busy_input, center, fixtures, hash, ids, idx_feed, reading_item, tab_input, L, P};
+use common::{
+    band_hashes, busy_input, center, fixtures, golden_fixtures, hash, ids, idx_feed, reading_item,
+    tab_input, L, P,
+};
 use std::collections::BTreeMap;
 use ui::{
     away, busy_rects, dashboard, hit_test, reading_index, BarNav, CardId, Feed, Fonts, Frame,
-    IndexMarks, ItemLayout, QueueId, Target, UsbControl, HEIGHT, WIDTH,
+    IndexMarks, ItemLayout, QueueId, Target, UsbControl, HEIGHT, TOP_STRIP_H, WIDTH,
 };
+
+/// One golden line: `name strip=<hash> body=<hash>`, or `name body=<hash>` for a frame without a
+/// top strip.
+fn golden_line(name: &str, strip: bool, fr: &Frame) -> String {
+    let (s, b) = band_hashes(fr);
+    if strip {
+        format!("{name} strip={s:016x} body={b:016x}")
+    } else {
+        // No strip band: one hash over the whole frame.
+        format!("{name} body={:016x}", hash(fr))
+    }
+}
+
+/// Parse one golden line into `(name, strip hash text, body hash text)`; `None` when malformed.
+fn parse_golden(line: &str) -> Option<(&str, Option<&str>, &str)> {
+    fn hex16(v: &str) -> Option<&str> {
+        (v.len() == 16 && v.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))).then_some(v)
+    }
+    let mut it = line.split(' ');
+    let name = it.next().filter(|n| !n.is_empty())?;
+    let first = it.next()?;
+    match (first.strip_prefix("strip="), it.next(), it.next()) {
+        (Some(s), Some(b), None) => Some((name, Some(hex16(s)?), hex16(b.strip_prefix("body=")?)?)),
+        (None, None, None) => Some((name, None, hex16(first.strip_prefix("body=")?)?)),
+        _ => None,
+    }
+}
 
 #[test]
 fn goldens() {
     let f = Fonts::embedded();
     let path = format!("{}/tests/goldens.txt", env!("CARGO_MANIFEST_DIR"));
-    let mut got: BTreeMap<&str, u64> = BTreeMap::new();
-    for (n, fr) in fixtures(&f) {
+    let mut got: BTreeMap<&str, (bool, String)> = BTreeMap::new();
+    for (n, strip, fr) in golden_fixtures(&f) {
         // No ink in the outer margins (text overflow guard).
         let sf = &fr.surface;
         let (w, h) = fr.size();
         // Full-bleed gallery images legitimately ink the margins.
         let h = if n.starts_with("away-gallery") { 0 } else { h };
-        // The top strip (111 px) sits 16 px from the edges, inside the margin band.
-        for y in 111.min(h)..h {
+        // The top strip (TOP_STRIP_H px) sits 16 px from the edges, inside the margin band.
+        for y in (TOP_STRIP_H as u32).min(h)..h {
             for x in (0..32).chain(w - 32..w) {
                 assert_eq!(sf.pixel(x, y), Some(255), "{n}: ink in margin at ({x},{y})");
             }
         }
-        got.insert(n, hash(&fr));
+        got.insert(n, (strip, golden_line(n, strip, &fr)));
     }
     if std::env::var_os("UPDATE_GOLDENS").is_some() {
-        let body: String = got.iter().map(|(n, h)| format!("{n} {h:016x}\n")).collect();
+        let body: String = got.values().map(|(_, l)| format!("{l}\n")).collect();
         std::fs::write(&path, body).unwrap();
         return;
     }
     let text = std::fs::read_to_string(&path)
         .expect("goldens.txt (run UPDATE_GOLDENS=1 cargo test -p ui)");
-    let want: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once(' ')).collect();
+    let mut want: BTreeMap<&str, (Option<&str>, &str)> = BTreeMap::new();
+    for l in text.lines() {
+        let (n, s, b) = parse_golden(l).unwrap_or_else(|| panic!("malformed golden line {l:?}"));
+        want.insert(n, (s, b));
+    }
     let missing: Vec<&str> = got
         .keys()
         .filter(|n| !want.contains_key(*n))
@@ -48,8 +82,31 @@ fn goldens() {
         missing.is_empty() && stale.is_empty(),
         "golden keys differ: fixtures without a golden {missing:?}; goldens without a fixture {stale:?}"
     );
-    for (n, h) in &got {
-        assert_eq!(want[n], format!("{h:016x}"), "golden mismatch for {n}");
+    for (n, (strip, line)) in &got {
+        let (_, gs, gb) = parse_golden(line).unwrap();
+        let (ws, wb) = want[n];
+        assert_eq!(
+            ws.is_some(),
+            *strip,
+            "golden shape for {n}: the fixture {} a top strip but the golden line {}",
+            if *strip { "has" } else { "has no" },
+            if ws.is_some() { "has one" } else { "has none" }
+        );
+        assert_eq!(ws, gs, "golden mismatch for {n}: strip");
+        assert_eq!(wb, gb, "golden mismatch for {n}: body");
+    }
+}
+
+#[test]
+fn strip_marked_fixtures_draw_the_strip_rule() {
+    let f = Fonts::embedded();
+    for (n, strip, fr) in golden_fixtures(&f) {
+        let (w, _) = fr.size();
+        let rule = TOP_STRIP_H as u32 - 3..TOP_STRIP_H as u32;
+        let ruled = rule
+            .clone()
+            .all(|y| (32..w - 32).all(|x| fr.surface.pixel(x, y) == Some(0)));
+        assert_eq!(ruled, strip, "{n}: strip flag vs the 3 px rule");
     }
 }
 
@@ -98,7 +155,10 @@ fn dashboard_hit_testing() {
     // The dynamic rects (clock and date line, status line) sit in the top strip, left of the cluster.
     assert!(!fr.dynamic.is_empty());
     for d in &fr.dynamic {
-        assert!(d.x + d.w as i32 <= 616 && d.y + d.h as i32 <= 111, "{d:?}");
+        assert!(
+            d.x + d.w as i32 <= 616 && d.y + d.h as i32 <= TOP_STRIP_H,
+            "{d:?}"
+        );
     }
 }
 

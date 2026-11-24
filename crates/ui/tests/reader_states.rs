@@ -7,12 +7,10 @@ use common::{book_layout, book_nav, center, controls, item, nav, L, P};
 use screen::Rect;
 use ui::{
     dashboard, hit_test, note_page, reading_index, Fonts, Frame, IndexMarks, ItemLayout,
-    Orientation, QueueId, ReaderControls, Source, Target,
+    Orientation, QueueId, ReaderControls, Source, Target, TOP_STRIP_H,
 };
 
-/// The strip's height, and the tallest the panel can be (three title lines, source and position
-/// lines, bar and button row), as the rows outside of which a shown page equals a hidden one.
-const STRIP_H: usize = 111;
+/// The tallest the panel can be (three title lines, source and position lines, bar and button row), as the rows outside of which a shown page equals a hidden one.
 const PANEL_MAX_H: usize = 340;
 
 fn is_control(t: &Target) -> bool {
@@ -76,8 +74,9 @@ fn page_text_and_page_count_are_identical_hidden_and_shown() {
                 assert_eq!((a.pages, b.pages), (count, count));
                 let (w, h) = a.size();
                 let (w, h) = (w as usize, h as usize);
-                let rows =
-                    |fr: &Frame| fr.surface.data()[STRIP_H * w..(h - PANEL_MAX_H) * w].to_vec();
+                let rows = |fr: &Frame| {
+                    fr.surface.data()[TOP_STRIP_H as usize * w..(h - PANEL_MAX_H) * w].to_vec()
+                };
                 assert_eq!(
                     rows(&a),
                     rows(&b),
@@ -198,7 +197,7 @@ fn shown_controls_are_touch_sized_disjoint_and_match_the_dashboard_cluster() {
         let cluster = |fr: &Frame| -> Vec<(Rect, Target)> {
             fr.targets
                 .iter()
-                .filter(|(_, t)| matches!(t, Target::Light(_) | Target::Rotate | Target::Settings))
+                .filter(|(_, t)| common::is_cluster(t))
                 .cloned()
                 .collect()
         };
@@ -231,7 +230,7 @@ fn shown_controls_are_touch_sized_disjoint_and_match_the_dashboard_cluster() {
 fn first_diff_row(a: &Frame, b: &Frame) -> usize {
     let w = a.size().0 as usize;
     let h = a.size().1 as usize;
-    (STRIP_H..h)
+    (TOP_STRIP_H as usize..h)
         .find(|y| a.surface.data()[y * w..(y + 1) * w] != b.surface.data()[y * w..(y + 1) * w])
         .expect("differs")
 }

@@ -2,46 +2,12 @@
 //! top-left exit zone and the layout-only Bookshelf page lookup.
 mod common;
 
-use common::{center, dashboard_input, idx_feed, L, P};
+use common::{center, cluster, dashboard_input, idx_feed, is_cluster, shelf, L, P};
 use screen::Rect;
 use ui::{
-    bookshelf_index, bookshelf_index_page_of, dashboard, exit_rect, hit_test, reading_index,
-    BookEntry, Fonts, Frame, IndexMarks, Target, EXIT_SIZE,
+    bookshelf_index, bookshelf_index_page_of, dashboard, exit_rect, hit_test, reading_index, Fonts,
+    IndexMarks, Target, EXIT_SIZE, TOP_STRIP_H,
 };
-
-fn is_cluster(t: &Target) -> bool {
-    matches!(t, Target::Light(_) | Target::Rotate | Target::Settings)
-}
-
-fn cluster(fr: &Frame) -> Vec<(Rect, Target)> {
-    let mut v: Vec<_> = fr
-        .targets
-        .iter()
-        .filter(|(_, t)| is_cluster(t))
-        .cloned()
-        .collect();
-    v.sort_by_key(|(r, _)| r.x);
-    v
-}
-
-fn shelf(n: usize) -> Vec<BookEntry> {
-    (0..n)
-        .map(|i| BookEntry {
-            title: if i % 3 == 0 {
-                format!(
-                    "A rather long book title number {i} that wraps onto a second line of the row"
-                )
-            } else {
-                format!("Book {i}")
-            },
-            author: Some("An Author".into()),
-            path: format!("/mnt/us/documents/b{i}.azw3"),
-            last_access: None,
-            percent: Some(10),
-            book: Some(format!("book-{i}")),
-        })
-        .collect()
-}
 
 #[test]
 fn cluster_rects_are_identical_on_dashboard_and_both_lists() {
@@ -85,7 +51,7 @@ fn strip_controls_are_fingertip_size_inside_the_frame_and_disjoint() {
             let strip: Vec<_> = fr
                 .targets
                 .iter()
-                .filter(|(r, t)| (is_cluster(t) || *t == Target::Home) && r.y < 111)
+                .filter(|(r, t)| (is_cluster(t) || *t == Target::Home) && r.y < TOP_STRIP_H)
                 .collect();
             assert!(strip.len() >= 5);
             for (i, (r, t)) in strip.iter().enumerate() {
@@ -190,7 +156,7 @@ fn dashboard_strip_text_changes_stay_inside_dynamic_rects() {
         for y in 0..h {
             for x in 0..w {
                 // The clock also moves the sun and moon below the strip (a full redraw's business).
-                if y < 111 && a.surface.pixel(x, y) != b.surface.pixel(x, y) {
+                if y < TOP_STRIP_H as u32 && a.surface.pixel(x, y) != b.surface.pixel(x, y) {
                     changed += 1;
                     assert!(
                         a.dynamic.iter().any(|r| r.contains(x as i32, y as i32)),

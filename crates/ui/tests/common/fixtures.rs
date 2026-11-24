@@ -13,30 +13,52 @@ enum Os {
 }
 
 /// One fixture table row: the name, the orientations, and a builder taking the orientation.
-type Row<'a> = (&'static str, Os, Box<dyn Fn(Orientation) -> Frame + 'a>);
+type Row<'a> = (
+    &'static str,
+    Os,
+    bool,
+    Box<dyn Fn(Orientation) -> Frame + 'a>,
+);
 
+/// A row whose frame has no top strip (the classic header, Settings, the away screens, a hidden
+/// reader page).
 fn row<'a>(name: &'static str, os: Os, build: impl Fn(Orientation) -> Frame + 'a) -> Row<'a> {
-    (name, os, Box::new(build))
+    (name, os, false, Box::new(build))
+}
+
+/// A row whose frame draws the shared top strip (dashboard, queue lists, Bookshelf, search, a
+/// reader page with the controls shown); the flag is stated here, never inferred from the pixels.
+fn strip_row<'a>(name: &'static str, os: Os, build: impl Fn(Orientation) -> Frame + 'a) -> Row<'a> {
+    (name, os, true, Box::new(build))
 }
 
 fn expand(
     name: &'static str,
     os: Os,
+    strip: bool,
     build: Box<dyn Fn(Orientation) -> Frame + '_>,
-) -> Vec<(&'static str, Frame)> {
+) -> Vec<(&'static str, bool, Frame)> {
     match os {
-        Os::Portrait => vec![(name, build(P))],
-        Os::Landscape => vec![(name, build(L))],
+        Os::Portrait => vec![(name, strip, build(P))],
+        Os::Landscape => vec![(name, strip, build(L))],
         Os::Both => {
             // Test-only: the derived names live for the process, like the literal ones.
             let twin: &'static str = Box::leak(format!("{name}-landscape").into_boxed_str());
-            vec![(name, build(P)), (twin, build(L))]
+            vec![(name, strip, build(P)), (twin, strip, build(L))]
         }
     }
 }
 
 /// Every golden frame, by name: the single fixture list for the golden test and the preview.
 pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
+    golden_fixtures(f)
+        .into_iter()
+        .map(|(n, _, fr)| (n, fr))
+        .collect()
+}
+
+/// The fixture list with each frame's explicit top-strip flag: `(name, has_strip, frame)`.
+pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
     let long = item(
         "An extraordinarily long title that must wrap across several lines without ever overflowing the page width or colliding with anything else Supercalifragilisticexpialidocious",
         30,
@@ -58,16 +80,16 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
     let pages = reading_item(f, &item, 0, P).pages;
     assert!(pages >= 3, "fixture must span 3+ pages, got {pages}");
     let rows = vec![
-        row("dashboard-fresh", Os::Both, |o| {
+        strip_row("dashboard-fresh", Os::Both, |o| {
             dashboard(f, &dashboard_input(Some(30)), o)
         }),
-        row("dashboard-stale", Os::Portrait, |_| {
+        strip_row("dashboard-stale", Os::Portrait, |_| {
             dashboard(f, &dashboard_input(Some(7200)), P)
         }),
-        row("dashboard-missing", Os::Both, |o| {
+        strip_row("dashboard-missing", Os::Both, |o| {
             dashboard(f, &dashboard_input(None), o)
         }),
-        row("dashboard-long-title", Os::Portrait, |_| {
+        strip_row("dashboard-long-title", Os::Portrait, |_| {
             dashboard(f, &long_input, P)
         }),
         row("reading-item-long-title", Os::Portrait, |_| {
@@ -79,10 +101,10 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         row("reading-item-last", Os::Portrait, |_| {
             reading_item(f, &item, pages - 1, P)
         }),
-        row("reading-index", Os::Both, |o| {
+        strip_row("reading-index", Os::Both, |o| {
             reading_index(f, &idx_feed(12), None, 0, o, &IndexMarks::default(), 0)
         }),
-        row("reading-index-missing", Os::Portrait, |_| {
+        strip_row("reading-index-missing", Os::Portrait, |_| {
             reading_index(
                 f,
                 &Feed::Missing(None),
@@ -93,19 +115,19 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 0,
             )
         }),
-        row("dashboard-busy", Os::Both, |o| {
+        strip_row("dashboard-busy", Os::Both, |o| {
             dashboard(f, &busy_input(), o)
         }),
-        row("dashboard-usb-hint", Os::Both, |o| {
+        strip_row("dashboard-usb-hint", Os::Both, |o| {
             dashboard(f, &usb_input(UsbControl::ReplugHint), o)
         }),
-        row("dashboard-usb-button", Os::Both, |o| {
+        strip_row("dashboard-usb-button", Os::Both, |o| {
             dashboard(f, &usb_input(UsbControl::Button), o)
         }),
         row("reading-item-marked", Os::Both, |o| {
             ItemLayout::new(f, &item, o, 1, &|_| None).page_frame(f, 0, &BarNav::default(), None)
         }),
-        row("reading-index-pending", Os::Portrait, |_| {
+        strip_row("reading-index-pending", Os::Portrait, |_| {
             reading_index(
                 f,
                 &idx_feed(12),
@@ -119,7 +141,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 0,
             )
         }),
-        row("reading-index-read-filtered", Os::Portrait, |_| {
+        strip_row("reading-index-read-filtered", Os::Portrait, |_| {
             reading_index(
                 f,
                 &idx_feed(12),
@@ -133,28 +155,28 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 0,
             )
         }),
-        row("dashboard-tab-works", Os::Portrait, |_| {
+        strip_row("dashboard-tab-works", Os::Portrait, |_| {
             dashboard(f, &tab_input(QueueId::Works), P)
         }),
-        row("dashboard-tab-backlog-landscape", Os::Landscape, |_| {
+        strip_row("dashboard-tab-backlog-landscape", Os::Landscape, |_| {
             dashboard(f, &tab_input(QueueId::Backlog), L)
         }),
-        row("dashboard-bookshelf", Os::Both, |o| {
+        strip_row("dashboard-bookshelf", Os::Both, |o| {
             dashboard(f, &tab_input(QueueId::Bookshelf), o)
         }),
-        row("dashboard-queue-empty", Os::Both, |o| {
+        strip_row("dashboard-queue-empty", Os::Both, |o| {
             dashboard(f, &empty_queue_input(), o)
         }),
-        row("dashboard-astro-missing", Os::Both, |o| {
+        strip_row("dashboard-astro-missing", Os::Both, |o| {
             dashboard(f, &astro_missing_input(), o)
         }),
-        row("dashboard-moon-waning", Os::Both, |o| {
+        strip_row("dashboard-moon-waning", Os::Both, |o| {
             dashboard(f, &moon_input(astro_waning(), "20:40"), o)
         }),
-        row("dashboard-before-sunrise", Os::Portrait, |_| {
+        strip_row("dashboard-before-sunrise", Os::Portrait, |_| {
             dashboard(f, &moon_input(astro(), "05:30"), P)
         }),
-        row("dashboard-astro-partial", Os::Portrait, |_| {
+        strip_row("dashboard-astro-partial", Os::Portrait, |_| {
             dashboard(f, &astro_partial_input(), P)
         }),
         row("away-portrait", Os::Portrait, |_| away(f, P, "14:05")),
@@ -218,7 +240,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
             };
             ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, &BarNav::default(), None)
         }),
-        row("reading-index-today", Os::Both, |o| {
+        strip_row("reading-index-today", Os::Both, |o| {
             reading_index(
                 f,
                 &idx_feed(40),
@@ -229,7 +251,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 0,
             )
         }),
-        row("reading-index-works", Os::Portrait, |_| {
+        strip_row("reading-index-works", Os::Portrait, |_| {
             reading_index(
                 f,
                 &idx_feed(40),
@@ -240,10 +262,10 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 0,
             )
         }),
-        row("bookshelf-index", Os::Both, |o| {
+        strip_row("bookshelf-index", Os::Both, |o| {
             bookshelf_index(f, &bookshelf(), 0, o, None, 0)
         }),
-        row("bookshelf-index-empty", Os::Portrait, |_| {
+        strip_row("bookshelf-index-empty", Os::Portrait, |_| {
             bookshelf_index(f, &[], 0, P, None, 0)
         }),
         row("reading-item-italic", Os::Portrait, |_| {
@@ -279,10 +301,10 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
         row("note-page", Os::Portrait, |_| {
             note_page(f, &note(), 0, P, 1, &|_| None)
         }),
-        row("bookshelf-index-converted", Os::Portrait, |_| {
+        strip_row("bookshelf-index-converted", Os::Portrait, |_| {
             bookshelf_index(f, &converted_shelf(), 0, P, None, 0)
         }),
-        row("reading-index-progress", Os::Portrait, |_| {
+        strip_row("reading-index-progress", Os::Portrait, |_| {
             reading_index(
                 f,
                 &idx_feed(12),
@@ -296,26 +318,26 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 0,
             )
         }),
-        row("dashboard-bookshelf-converted", Os::Portrait, |_| {
+        strip_row("dashboard-bookshelf-converted", Os::Portrait, |_| {
             let mut i = tab_input(QueueId::Bookshelf);
             i.bookshelf = converted_shelf();
             dashboard(f, &i, P)
         }),
-        row("dashboard-queue-progress", Os::Portrait, |_| {
+        strip_row("dashboard-queue-progress", Os::Portrait, |_| {
             let mut i = dashboard_input(Some(30));
             i.progress = progress_map();
             dashboard(f, &i, P)
         }),
-        row("reading-item-bar-first", Os::Portrait, |_| {
+        strip_row("reading-item-bar-first", Os::Portrait, |_| {
             bar_frame(f, &item, P, 1, 0, nav(1))
         }),
-        row("reading-item-bar-middle", Os::Portrait, |_| {
+        strip_row("reading-item-bar-middle", Os::Portrait, |_| {
             bar_frame(f, &item, P, 1, 1, nav(50))
         }),
-        row("reading-item-bar-last", Os::Portrait, |_| {
+        strip_row("reading-item-bar-last", Os::Portrait, |_| {
             bar_frame(f, &item, P, 1, 1, nav(98))
         }),
-        row("reading-item-bar-landscape", Os::Landscape, |_| {
+        strip_row("reading-item-bar-landscape", Os::Landscape, |_| {
             bar_frame(f, &item, L, 1, 1, nav(50))
         }),
         row("reading-item-small", Os::Both, |o| {
@@ -337,7 +359,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 },
             )
         }),
-        row("reading-item-shown", Os::Both, |o| {
+        strip_row("reading-item-shown", Os::Both, |o| {
             bar_frame(
                 f,
                 &item,
@@ -350,7 +372,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
                 },
             )
         }),
-        row("reading-item-shown-long-title", Os::Both, |o| {
+        strip_row("reading-item-shown-long-title", Os::Both, |o| {
             let ctl = ui::ReaderControls {
                 title: &long.title,
                 source: ui::Source::Note {
@@ -363,7 +385,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
             };
             ItemLayout::new(f, &long, o, 1, &|_| None).page_frame(f, 0, &nav(3), Some(&ctl))
         }),
-        row("reading-item-shown-short-title", Os::Both, |o| {
+        strip_row("reading-item-shown-short-title", Os::Both, |o| {
             let ctl = ui::ReaderControls {
                 title: "Short",
                 source: ui::Source::Note {
@@ -376,7 +398,7 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
             };
             ItemLayout::new(f, &item, o, 1, &|_| None).page_frame(f, 1, &nav(3), Some(&ctl))
         }),
-        row("book-page-shown", Os::Both, |o| {
+        strip_row("book-page-shown", Os::Both, |o| {
             let ctl = ui::ReaderControls {
                 light: 0,
                 title: "Part One, Chapter 1",
@@ -386,33 +408,33 @@ pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
             };
             book_layout(f, o).page_frame(f, 0, &book_nav(), Some(&ctl))
         }),
-        row("dashboard-burn-arc", Os::Both, |o| {
+        strip_row("dashboard-burn-arc", Os::Both, |o| {
             dashboard(f, &burn_input(BurnStyle::Arc), o)
         }),
-        row("dashboard-burn-ring", Os::Both, |o| {
+        strip_row("dashboard-burn-ring", Os::Both, |o| {
             dashboard(f, &burn_input(BurnStyle::Ring), o)
         }),
-        row("dashboard-burn-bars", Os::Both, |o| {
+        strip_row("dashboard-burn-bars", Os::Both, |o| {
             dashboard(f, &burn_input(BurnStyle::Bars), o)
         }),
         row("settings", Os::Both, |o| settings(f, &settings_input(), o)),
-        row("dashboard-compact", Os::Both, |o| {
+        strip_row("dashboard-compact", Os::Both, |o| {
             dashboard(f, &compact_input(), o)
         }),
-        row("search-empty", Os::Both, |o| {
+        strip_row("search-empty", Os::Both, |o| {
             ui::search_view(f, "", &search_rows(), 0, o, 0)
         }),
-        row("search-results", Os::Both, |o| {
+        strip_row("search-results", Os::Both, |o| {
             ui::search_view(f, "the ur", &search_rows(), 0, o, 0)
         }),
-        row("search-results-p2", Os::Portrait, |_| {
+        strip_row("search-results-p2", Os::Portrait, |_| {
             ui::search_view(f, "the ur", &search_rows(), 1, P, 0)
         }),
-        row("search-no-match", Os::Both, |o| {
+        strip_row("search-no-match", Os::Both, |o| {
             ui::search_view(f, "zzqx", &[], 0, o, 0)
         }),
     ];
     rows.into_iter()
-        .flat_map(|(name, os, build)| expand(name, os, build))
+        .flat_map(|(name, os, strip, build)| expand(name, os, strip, build))
         .collect()
 }

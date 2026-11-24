@@ -36,6 +36,7 @@ pub use reader::{
 };
 pub use search::{search_match, search_rects, search_row_queue, search_view, SearchHit, SearchRow};
 pub use settings::{settings, SettingsInput};
+pub use strip::TOP_STRIP_H;
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
 
 /// Reader text size presets, in `Setting::ReaderSize` order (default `1`, Medium).

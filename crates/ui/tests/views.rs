@@ -4,7 +4,7 @@ use common::{center, hash, ids, idx_feed, tab_input, L, P};
 use ui::{
     bookshelf_index, dashboard, hit_test, reading_index, reading_index_clamp_page,
     reading_index_page_of, BarNav, Feed, Fonts, Frame, IndexMarks, ItemLayout, QueueId, Setting,
-    Target,
+    Target, TOP_STRIP_H,
 };
 
 // ---- WP-4: queue index, Bookshelf, reader control bar, Settings ----
@@ -456,7 +456,7 @@ fn search_view_hits_every_key_and_clears_the_exit_square() {
         let kb = target_rect(&fr, &Target::Key('1'));
         assert!(rects.iter().all(|r| !overlaps(*r, kb)));
         assert!(!overlaps(rects[0], rects[1]));
-        assert!(rects[0].y >= 111, "below the strip");
+        assert!(rects[0].y >= TOP_STRIP_H, "below the strip");
     }
 }
 
@@ -502,7 +502,7 @@ fn search_rows_page_and_open_through_their_targets() {
             t,
             Target::ReadingRow(_) | Target::OpenBook(_) | Target::Book(_)
         ) {
-            assert!(rr.y + rr.h as i32 <= kb.y && rr.y >= 111);
+            assert!(rr.y + rr.h as i32 <= kb.y && rr.y >= TOP_STRIP_H);
         }
     }
 }

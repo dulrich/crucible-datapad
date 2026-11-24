@@ -18,7 +18,7 @@ pub const LIGHT_SEGMENTS: u8 = 3;
 /// Width of one light segment of the top strip's cluster.
 const SEG_W: i32 = 84;
 /// Height of the top strip (a 3 px rule closes it).
-pub(crate) const TOP_STRIP_H: i32 = STRIP_BTN_Y + STRIP_BTN + STRIP_PAD_BELOW + 3;
+pub const TOP_STRIP_H: i32 = STRIP_BTN_Y + STRIP_BTN + STRIP_PAD_BELOW + 3;
 /// Side of every strip control (touch size).
 pub(crate) const STRIP_BTN: i32 = 80;
 /// Strip control top.
