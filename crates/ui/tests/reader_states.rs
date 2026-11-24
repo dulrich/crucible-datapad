@@ -7,7 +7,7 @@ use common::{book_layout, book_nav, center, controls, item, nav, L, P};
 use screen::Rect;
 use ui::{
     dashboard, hit_test, note_page, reading_index, Fonts, Frame, IndexMarks, ItemLayout,
-    Orientation, ReaderControls, Target,
+    Orientation, QueueId, ReaderControls, Source, Target,
 };
 
 /// The strip's height, and the tallest the panel can be (three title lines, source and position
@@ -47,16 +47,18 @@ fn long_book(f: &Fonts, o: Orientation) -> ItemLayout {
 fn frame(f: &Fonts, l: &ItemLayout, book: bool, page: usize, shown: bool) -> Frame {
     let ctl = ReaderControls {
         title: "A title",
-        author: Some("An Author"),
+        source: if book {
+            Source::Book {
+                author: Some("An Author"),
+            }
+        } else {
+            controls().source
+        },
         ..controls()
     };
     let c = shown.then_some(&ctl);
     let n = if book { book_nav() } else { nav(5) };
-    if book {
-        l.book_frame(f, page, &n, c)
-    } else {
-        l.page_frame(f, page, false, &n, c)
-    }
+    l.page_frame(f, page, &n, c)
 }
 
 #[test]
@@ -92,7 +94,7 @@ fn page_text_and_page_count_are_identical_hidden_and_shown() {
 fn hidden_hit_order_band_notes_then_thirds() {
     let f = Fonts::embedded();
     for o in [P, L] {
-        let fr = book_layout(&f, o).book_frame(&f, 0, &book_nav(), None);
+        let fr = book_layout(&f, o).page_frame(&f, 0, &book_nav(), None);
         let (w, h) = fr.size();
         let (w, h) = (w as i32, h as i32);
         // The top margin band (the exit zone's square included) and the info line show controls.
@@ -240,15 +242,19 @@ fn title_caps_at_three_lines_and_a_short_title_shrinks_the_panel() {
     let word = "uncomfortably ";
     for o in [P, L] {
         let l = ItemLayout::new(&f, &item("T", 30), o, 1, &|_| None);
-        let hidden = l.page_frame(&f, 1, false, &nav(5), None);
+        let hidden = l.page_frame(&f, 1, &nav(5), None);
         let shown = |t: &str, author: Option<&str>| {
             let c = ReaderControls {
                 title: t,
-                publication: author,
-                date: None,
+                source: Source::Note {
+                    queue: Some(QueueId::Today),
+                    publication: author,
+                    date: None,
+                    marked: false,
+                },
                 ..controls()
             };
-            l.page_frame(&f, 1, false, &nav(5), Some(&c))
+            l.page_frame(&f, 1, &nav(5), Some(&c))
         };
         let short = shown("Short", None);
         let long5 = shown(&word.repeat(25), None);

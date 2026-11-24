@@ -475,13 +475,18 @@ fn mark_read_target_and_states() {
         for marked in [false, true] {
             for page in 0..pages {
                 let ctl = ui::ReaderControls {
+                    light: 0,
                     title: "Three page item",
-                    ..Default::default()
+                    source: ui::Source::Note {
+                        queue: None,
+                        publication: None,
+                        date: None,
+                        marked,
+                    },
                 };
                 let fr = ItemLayout::new(&f, &item, o, 1, &|_| None).page_frame(
                     &f,
                     page,
-                    marked,
                     &BarNav::default(),
                     Some(&ctl),
                 );

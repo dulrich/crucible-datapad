@@ -11,7 +11,7 @@ use crate::view::{Origin, View};
 use feeds::models::{item_key, Book};
 use screen::Orientation;
 use std::collections::{HashMap, HashSet};
-use ui::{BarNav, Frame, ItemLayout, ReaderControls, ReadingItem};
+use ui::{BarNav, Frame, ItemLayout, ReaderControls, ReadingItem, Source};
 
 /// Raw PGM bytes of images, keyed by wire `src`.
 type Images = HashMap<String, Vec<u8>>;
@@ -151,12 +151,14 @@ impl Session {
                 let c = shown.then(|| ReaderControls {
                     light: self.light.selected(),
                     title: &item.title,
-                    queue: Some(queue.label()),
-                    publication: item.publication.as_deref(),
-                    date: date.as_deref(),
-                    author: None,
+                    source: Source::Note {
+                        queue: Some(*queue),
+                        publication: item.publication.as_deref(),
+                        date: date.as_deref(),
+                        marked,
+                    },
                 });
-                Some(l.page_frame(&self.fonts, *page, marked, &nav, c.as_ref()))
+                Some(l.page_frame(&self.fonts, *page, &nav, c.as_ref()))
             }
             (View::Book { section, page, .. }, Some(b)) => {
                 let l = r.fresh(*section, self.orientation, self.prefs.reader_preset())?;
@@ -170,12 +172,11 @@ impl Session {
                 let c = shown.then(|| ReaderControls {
                     light: self.light.selected(),
                     title: section_title(&b.book, *section),
-                    queue: None,
-                    publication: None,
-                    date: None,
-                    author: b.book.author.as_deref(),
+                    source: Source::Book {
+                        author: b.book.author.as_deref(),
+                    },
                 });
-                Some(l.book_frame(&self.fonts, *page, &nav, c.as_ref()))
+                Some(l.page_frame(&self.fonts, *page, &nav, c.as_ref()))
             }
             _ => None,
         }
@@ -488,7 +489,6 @@ mod tests {
         .page_frame(
             &s.fonts,
             0,
-            false,
             &BarNav {
                 progress: Some(0),
                 ..BarNav::default()

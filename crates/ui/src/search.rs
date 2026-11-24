@@ -5,7 +5,9 @@
 
 use crate::canvas::Canvas;
 use crate::controls::outline_button;
-use crate::reader::{draw_row, draw_rows, pages_of, row_height, wrap_title, MEASURE, TITLE_W};
+use crate::reader::{
+    draw_row, draw_rows, pages_of, row_height, wrap_title, RowInk, RowSpec, MEASURE, TITLE_W,
+};
 use crate::strip::{strip_heading, top_strip, Strip, StripLeft};
 use crate::text::{Fonts, Weight};
 use crate::{size, Frame, Orientation, QueueId, Target};
@@ -288,7 +290,18 @@ pub fn search_view(
             } else {
                 wrap_title(fonts, &r.title)
             };
-            draw_row(c, g.tx, y, heights[k], &lines, &r.meta(), false, r.read);
+            let ink = if r.read { RowInk::Read } else { RowInk::Normal };
+            draw_row(
+                c,
+                RowSpec {
+                    tx0: g.tx,
+                    y,
+                    h: heights[k],
+                    lines: &lines,
+                    meta: &r.meta(),
+                    ink,
+                },
+            );
             r.target()
         },
     );

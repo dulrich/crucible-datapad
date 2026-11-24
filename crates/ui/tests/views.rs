@@ -420,13 +420,8 @@ fn the_cluster_and_reader_strip_do_not_move() {
     }
     let item = common::item("x", 20);
     let ctl = common::controls();
-    let fr = ItemLayout::new(&f, &item, P, 1, &|_| None).page_frame(
-        &f,
-        0,
-        false,
-        &common::nav(3),
-        Some(&ctl),
-    );
+    let fr =
+        ItemLayout::new(&f, &item, P, 1, &|_| None).page_frame(&f, 0, &common::nav(3), Some(&ctl));
     assert!(fr.targets.iter().all(|(_, t)| *t != Target::Search));
     // Settings and the contents carry no magnifier either.
     let st = ui::settings(&f, &common::settings_input(), P);

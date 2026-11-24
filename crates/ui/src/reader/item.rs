@@ -188,61 +188,23 @@ impl ItemLayout {
         (self.chars_before(page) as f32 / self.total_chars as f32).clamp(0.0, 1.0)
     }
 
-    /// One note page (clamped to the last; title first on page 1), laid out for the immersive
-    /// geometry ([`ItemLayout::new`], not [`ItemLayout::for_note`]). `controls` `None` is the hidden
-    /// page: text plus the slim info line (title, `page n / N`, percent from `nav.progress`).
-    /// `Some` is the same page with the top strip (`home | list`, light, rotate, Settings) and the
-    /// bottom panel drawn over it: `Mark read` (`marked` shows `Read`), `‹ Prev item` / `Next item ›`
-    /// from `nav` (a disabled end has no target). Targets hidden, in hit order: the top band and
-    /// the info line (`ShowControls`), note references, the page-turn thirds (the middle third has
-    /// none). Shown: the strip and panel controls, then `HideControls` over everything else. The
-    /// pagination is the hidden body's in both states.
+    /// One note or book page (clamped to the last; a note's title first on page 1), laid out for
+    /// the immersive geometry ([`ItemLayout::new`], not [`ItemLayout::for_note`]). `controls`
+    /// `None` is the hidden page: text plus the slim info line (the layout's title, `page n / N`,
+    /// percent from `nav.progress`); it is the same for a note and a book. `Some` is the same page
+    /// with the top strip (`home | list`, light, rotate, Settings) and the bottom panel drawn over
+    /// it, by `controls.source`: a note's middle button is `Mark read` (`marked` shows `Read`) and
+    /// its ends `‹ Prev item` / `Next item ›`; a book's middle button is `Contents`
+    /// (`Target::Toc`), its ends `‹ Section` / `Section ›` (`PrevItem` / `NextItem`) and
+    /// `nav.position` the section "n of N". A disabled end (from `nav`) has no target. Targets
+    /// hidden, in hit order: the top band and the info line (`ShowControls`), note references,
+    /// the page-turn thirds (the middle third has none). Shown: the strip and panel controls,
+    /// then `HideControls` over everything else. The pagination is the hidden body's in both
+    /// states.
     pub fn page_frame(
         &self,
         fonts: &Fonts,
         page: usize,
-        marked: bool,
-        nav: &BarNav,
-        controls: Option<&ReaderControls>,
-    ) -> Frame {
-        self.render_page(fonts, page, PageKind::Note { marked }, nav, controls)
-    }
-
-    /// A book page: like [`ItemLayout::page_frame`] with no read mark; the panel's middle button is
-    /// `Contents` (`Target::Toc`), the ends `‹ Section` / `Section ›` (`PrevItem` / `NextItem`),
-    /// `nav.position` the section "n of N". The info line's title is the layout's header.
-    pub fn book_frame(
-        &self,
-        fonts: &Fonts,
-        page: usize,
-        nav: &BarNav,
-        controls: Option<&ReaderControls>,
-    ) -> Frame {
-        self.render_page(fonts, page, PageKind::Book, nav, controls)
-    }
-
-    /// A footnote page: the pager footer (`n / N`, arrows) and Back; note spans inside it are
-    /// targets too. Keeps the classic geometry ([`ItemLayout::for_note`] layouts).
-    pub fn note_frame(&self, fonts: &Fonts, page: usize) -> Frame {
-        let g = self.g;
-        let count = self.pages.len();
-        let page = page.min(count - 1);
-        let mut c = Canvas::new(fonts, g.o);
-        let back = back_header(&mut c, &self.title);
-        let zones = pager_footer(&mut c, g, page, count);
-        let notes = self.draw_lines(&mut c, page);
-        // Controls first, then note targets, then the page zones (first match wins).
-        c.targets.push(back);
-        c.targets.extend(notes);
-        c.targets.extend(zones);
-        c.finish(Vec::new(), count)
-    }
-
-    fn render_page(
-        &self,
-        fonts: &Fonts,
-        page: usize,
-        kind: PageKind,
         nav: &BarNav,
         controls: Option<&ReaderControls>,
     ) -> Frame {
@@ -261,7 +223,7 @@ impl ItemLayout {
                 c.targets.extend(page_zones(g.w, TOP_STRIP_H, zone_h));
             }
             Some(ctl) => {
-                let t = draw_shown(&mut c, g, kind, ctl, nav, page, count);
+                let t = draw_shown(&mut c, g, ctl, nav, page, count);
                 c.targets.extend(t);
                 c.targets.push((
                     Rect::new(0, 0, g.w as u32, g.h as u32),
@@ -269,6 +231,23 @@ impl ItemLayout {
                 ));
             }
         }
+        c.finish(Vec::new(), count)
+    }
+
+    /// A footnote page: the pager footer (`n / N`, arrows) and Back; note spans inside it are
+    /// targets too. Keeps the classic geometry ([`ItemLayout::for_note`] layouts).
+    pub fn note_frame(&self, fonts: &Fonts, page: usize) -> Frame {
+        let g = self.g;
+        let count = self.pages.len();
+        let page = page.min(count - 1);
+        let mut c = Canvas::new(fonts, g.o);
+        let back = back_header(&mut c, &self.title);
+        let zones = pager_footer(&mut c, g, page, count);
+        let notes = self.draw_lines(&mut c, page);
+        // Controls first, then note targets, then the page zones (first match wins).
+        c.targets.push(back);
+        c.targets.extend(notes);
+        c.targets.extend(zones);
         c.finish(Vec::new(), count)
     }
 

@@ -47,7 +47,7 @@ pub use lists::{
     bookshelf_index, bookshelf_index_page_of, reading_index, reading_index_clamp_page,
     reading_index_page_of, toc_index, IndexMarks,
 };
-pub(crate) use lists::{draw_row, draw_rows, row_height, wrap_title};
-pub use panel::ReaderControls;
+pub(crate) use lists::{draw_row, draw_rows, row_height, wrap_title, RowInk, RowSpec};
+pub use panel::{ReaderControls, Source};
 use pgm::*;
 pub use pgm::{parse_pgm, Gray};

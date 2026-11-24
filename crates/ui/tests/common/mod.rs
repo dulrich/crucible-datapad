@@ -43,7 +43,6 @@ pub fn reading_item(
     ItemLayout::new(fonts, item, orientation, 1, &|_| None).page_frame(
         fonts,
         page,
-        false,
         &BarNav::default(),
         None,
     )
@@ -458,10 +457,12 @@ pub fn controls() -> ui::ReaderControls<'static> {
     ui::ReaderControls {
         light: 1,
         title: "Three page item",
-        queue: Some("Today"),
-        publication: Some("Synthetic Weekly"),
-        date: Some("Nov 18"),
-        author: None,
+        source: ui::Source::Note {
+            queue: Some(ui::QueueId::Today),
+            publication: Some("Synthetic Weekly"),
+            date: Some("Nov 18"),
+            marked: false,
+        },
     }
 }
 
@@ -474,13 +475,7 @@ pub fn bar_frame(
     page: usize,
     nav: BarNav,
 ) -> Frame {
-    ItemLayout::new(f, item, o, preset, &|_| None).page_frame(
-        f,
-        page,
-        false,
-        &nav,
-        Some(&controls()),
-    )
+    ItemLayout::new(f, item, o, preset, &|_| None).page_frame(f, page, &nav, Some(&controls()))
 }
 
 /// The same page with the controls hidden.
@@ -492,7 +487,7 @@ pub fn hidden_frame(
     page: usize,
     nav: BarNav,
 ) -> Frame {
-    ItemLayout::new(f, item, o, preset, &|_| None).page_frame(f, page, false, &nav, None)
+    ItemLayout::new(f, item, o, preset, &|_| None).page_frame(f, page, &nav, None)
 }
 
 /// Settings with a different value selected in every control.

@@ -17,31 +17,30 @@ const INFO_PX: f32 = 26.0;
 const INFO_PITCH: i32 = 34;
 
 /// What the shown reader controls draw. `None` for a page frame is the hidden page.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReaderControls<'a> {
     /// The selected light segment 0..=2 (the strip's cluster).
     pub light: u8,
     /// The full title (wrapped to three lines, then an ellipsis): a note's title, a book's title
     /// or section title, as the caller chooses.
     pub title: &'a str,
-    /// A note's queue name ("Today"), first in the position line; absent leaves it out.
-    pub queue: Option<&'a str>,
-    /// A note's publication (source line); a book frame ignores it.
-    pub publication: Option<&'a str>,
-    /// A note's index date as text (source line, after the publication); a book frame ignores it.
-    pub date: Option<&'a str>,
-    /// A book's author (its whole source line); a note frame ignores it.
-    pub author: Option<&'a str>,
+    /// Which reader page this is, with its page-kind fields.
+    pub source: Source<'a>,
 }
 
-/// Which reader page a frame is.
-#[derive(Clone, Copy)]
-pub(super) enum PageKind {
-    /// A note, with its read mark.
+/// A reader page's kind and the fields only that kind draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source<'a> {
+    /// A note: its queue (first in the position line; absent leaves it out), publication and
+    /// index date as text (the source line), and its read mark (`Read` on the middle button).
     Note {
+        queue: Option<QueueId>,
+        publication: Option<&'a str>,
+        date: Option<&'a str>,
         marked: bool,
     },
-    Book,
+    /// A book: its author (the whole source line).
+    Book { author: Option<&'a str> },
 }
 
 fn known(s: Option<&str>) -> Option<&str> {
@@ -50,33 +49,31 @@ fn known(s: Option<&str>) -> Option<&str> {
 
 /// The panel's source line: a note's publication and index date, a book's author, each only when
 /// known, joined by ` · `; `None` when no field is known (the line is omitted).
-pub(super) fn source_line(kind: PageKind, c: &ReaderControls) -> Option<String> {
-    let parts: Vec<&str> = match kind {
-        PageKind::Note { .. } => [known(c.publication), known(c.date)]
+pub(super) fn source_line(src: &Source) -> Option<String> {
+    let parts: Vec<&str> = match *src {
+        Source::Note {
+            publication, date, ..
+        } => [known(publication), known(date)]
             .into_iter()
             .flatten()
             .collect(),
-        PageKind::Book => known(c.author).into_iter().collect(),
+        Source::Book { author } => known(author).into_iter().collect(),
     };
     (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
 }
 
 /// The panel's position line: a note `Today · item 3 of 7 · page 4 / 12 · 27%`, a book
 /// `section 3 of 12 · page 4 / 12 · 27%`; an unknown part is left out.
-pub(super) fn position_line(
-    kind: PageKind,
-    c: &ReaderControls,
-    nav: &BarNav,
-    page: usize,
-    count: usize,
-) -> String {
+pub(super) fn position_line(src: &Source, nav: &BarNav, page: usize, count: usize) -> String {
     let mut parts: Vec<String> = Vec::new();
-    match kind {
-        PageKind::Note { .. } => {
-            parts.extend(known(c.queue).map(str::to_string));
+    match *src {
+        Source::Note { queue, .. } => {
+            parts.extend(queue.map(|q| q.label().to_string()));
             parts.extend(nav.position.map(|(n, t)| format!("item {n} of {t}")));
         }
-        PageKind::Book => parts.extend(nav.position.map(|(n, t)| format!("section {n} of {t}"))),
+        Source::Book { .. } => {
+            parts.extend(nav.position.map(|(n, t)| format!("section {n} of {t}")))
+        }
     }
     parts.push(format!("page {} / {}", page + 1, count));
     parts.extend(nav.progress.map(|p| format!("{p}%")));
@@ -114,7 +111,6 @@ pub(super) fn draw_info(
 pub(super) fn draw_shown(
     c: &mut Canvas,
     g: Geo,
-    kind: PageKind,
     ctl: &ReaderControls,
     nav: &BarNav,
     page: usize,
@@ -124,7 +120,7 @@ pub(super) fn draw_shown(
     let row_y = g.h - PANEL_EDGE - PANEL_BTN;
     let bar_y = row_y - 14 - 10;
     let pos_top = bar_y - 8 - INFO_PITCH;
-    let src = source_line(kind, ctl);
+    let src = source_line(&ctl.source);
     let src_top = pos_top - INFO_PITCH;
     let mut tl = c.f.wrap(Weight::Bold, ctl.title, TITLE_PX, iw);
     if tl.len() > TITLE_LINES {
@@ -151,7 +147,7 @@ pub(super) fn draw_shown(
         let t = c.f.ellipsize(Weight::Regular, &src, INFO_PX, iw);
         c.text(Weight::Regular, &t, INFO_PX, x0, src_top + 26, 40);
     }
-    let pos = position_line(kind, ctl, nav, page, count);
+    let pos = position_line(&ctl.source, nav, page, count);
     let t = c.f.ellipsize(Weight::Medium, &pos, INFO_PX, iw);
     c.text(Weight::Medium, &t, INFO_PX, x0, pos_top + 26, 40);
     let bar = Rect::new(x0, bar_y, iw as u32, 10);
@@ -169,9 +165,9 @@ pub(super) fn draw_shown(
             PANEL_BTN as u32,
         )
     };
-    let (prev_l, next_l) = match kind {
-        PageKind::Note { .. } => ("\u{2039} Prev item", "Next item \u{203a}"),
-        PageKind::Book => ("\u{2039} Section", "Section \u{203a}"),
+    let (prev_l, next_l) = match ctl.source {
+        Source::Note { .. } => ("\u{2039} Prev item", "Next item \u{203a}"),
+        Source::Book { .. } => ("\u{2039} Section", "Section \u{203a}"),
     };
     let strip = Strip {
         left: StripLeft::HomeList,
@@ -186,9 +182,9 @@ pub(super) fn draw_shown(
         26.0,
         nav.prev.then_some(Target::PrevItem),
     ));
-    match kind {
-        PageKind::Note { marked } => t.extend(draw_mark(c.f, &mut c.s, btn(1), marked)),
-        PageKind::Book => t.extend(outline_button(
+    match ctl.source {
+        Source::Note { marked, .. } => t.extend(draw_mark(c.f, &mut c.s, btn(1), marked)),
+        Source::Book { .. } => t.extend(outline_button(
             &mut c.s,
             c.f,
             btn(1),
@@ -226,47 +222,49 @@ pub(super) fn bands(g: Geo) -> [(Rect, Target); 2] {
 mod tests {
     use super::*;
 
-    fn ctl<'a>(p: Option<&'a str>, d: Option<&'a str>, a: Option<&'a str>) -> ReaderControls<'a> {
-        ReaderControls {
+    fn note<'a>(p: Option<&'a str>, d: Option<&'a str>) -> Source<'a> {
+        note_in(None, p, d)
+    }
+
+    fn note_in<'a>(q: Option<QueueId>, p: Option<&'a str>, d: Option<&'a str>) -> Source<'a> {
+        Source::Note {
+            queue: q,
             publication: p,
             date: d,
-            author: a,
-            ..ReaderControls::default()
+            marked: false,
         }
+    }
+
+    fn book(a: Option<&str>) -> Source<'_> {
+        Source::Book { author: a }
     }
 
     #[test]
     fn note_source_line_has_each_known_field_only() {
-        let note = PageKind::Note { marked: false };
-        let both = ctl(Some("Synthetic Weekly"), Some("Nov 18"), Some("ignored"));
         assert_eq!(
-            source_line(note, &both).as_deref(),
+            source_line(&note(Some("Synthetic Weekly"), Some("Nov 18"))).as_deref(),
             Some("Synthetic Weekly \u{b7} Nov 18")
         );
         assert_eq!(
-            source_line(note, &ctl(Some("Synthetic Weekly"), None, None)).as_deref(),
+            source_line(&note(Some("Synthetic Weekly"), None)).as_deref(),
             Some("Synthetic Weekly")
         );
         assert_eq!(
-            source_line(note, &ctl(None, Some("Nov 18"), None)).as_deref(),
+            source_line(&note(None, Some("Nov 18"))).as_deref(),
             Some("Nov 18")
         );
         // Absent or blank: the line is omitted, nothing is invented.
-        assert_eq!(source_line(note, &ctl(None, None, Some("A"))), None);
-        assert_eq!(source_line(note, &ctl(Some("  "), Some(""), None)), None);
+        assert_eq!(source_line(&note(None, None)), None);
+        assert_eq!(source_line(&note(Some("  "), Some(""))), None);
     }
 
     #[test]
     fn book_source_line_is_the_author_and_never_a_date() {
-        let c = ctl(Some("Pub"), Some("Nov 18"), Some("George Orwell"));
         assert_eq!(
-            source_line(PageKind::Book, &c).as_deref(),
+            source_line(&book(Some("George Orwell"))).as_deref(),
             Some("George Orwell")
         );
-        assert_eq!(
-            source_line(PageKind::Book, &ctl(Some("Pub"), Some("Nov 18"), None)),
-            None
-        );
+        assert_eq!(source_line(&book(None)), None);
     }
 
     #[test]
@@ -276,21 +274,17 @@ mod tests {
             progress: Some(27),
             ..BarNav::default()
         };
-        let c = ReaderControls {
-            queue: Some("Today"),
-            ..ReaderControls::default()
-        };
-        let note = PageKind::Note { marked: false };
+        let today = note_in(Some(QueueId::Today), None, None);
         assert_eq!(
-            position_line(note, &c, &nav, 3, 12),
+            position_line(&today, &nav, 3, 12),
             "Today \u{b7} item 3 of 7 \u{b7} page 4 / 12 \u{b7} 27%"
         );
         assert_eq!(
-            position_line(PageKind::Book, &c, &nav, 3, 12),
+            position_line(&book(None), &nav, 3, 12),
             "section 3 of 7 \u{b7} page 4 / 12 \u{b7} 27%"
         );
         assert_eq!(
-            position_line(note, &ReaderControls::default(), &BarNav::default(), 0, 1),
+            position_line(&note(None, None), &BarNav::default(), 0, 1),
             "page 1 / 1"
         );
     }

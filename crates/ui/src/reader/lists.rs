@@ -8,8 +8,6 @@ pub(super) struct IdxRow {
     pub(super) target: Target,
     /// Drawn busy (filled black, `loading…`).
     pub(super) busy: bool,
-    /// Drawn read (lighter greys); only the search results carry read rows.
-    pub(super) read: bool,
 }
 
 /// What an empty page says.
@@ -132,26 +130,45 @@ pub(super) fn paged_list(
     c.finish(Vec::new(), count)
 }
 
-/// Draw one list row at (`tx0`, `y`): a rule, up to two bold title lines and the grey meta line.
-/// `busy` fills the row black with inverted text and a `loading…` marker (text inset 16 px, so it
-/// stays inside the measure); `read` draws the row in lighter greys. The row's height is
-/// `row_h` (see [`row_height`]). Shared by the lists and the search results.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_row(
-    c: &mut Canvas,
-    tx0: i32,
-    y: i32,
-    row_h: i32,
-    lines: &[String],
-    meta: &str,
-    busy: bool,
-    read: bool,
-) {
+/// How a list row is inked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowInk {
+    Normal,
+    /// Filled black with inverted text and a `loading…` marker (text inset 16 px, so it stays
+    /// inside the measure).
+    Busy,
+    /// Lighter greys; only the search results carry read rows.
+    Read,
+}
+
+/// One list row to draw: at (`tx0`, `y`), `h` high (see [`row_height`]), its wrapped title
+/// `lines` (up to two shown), the grey `meta` line and its `ink`.
+pub(crate) struct RowSpec<'a> {
+    pub(crate) tx0: i32,
+    pub(crate) y: i32,
+    pub(crate) h: i32,
+    pub(crate) lines: &'a [String],
+    pub(crate) meta: &'a str,
+    pub(crate) ink: RowInk,
+}
+
+/// Draw one list row: a rule, up to two bold title lines and the grey meta line, inked by
+/// `row.ink`. Shared by the lists and the search results.
+pub(crate) fn draw_row(c: &mut Canvas, row: RowSpec) {
+    let RowSpec {
+        tx0,
+        y,
+        h: row_h,
+        lines,
+        meta,
+        ink: row_ink,
+    } = row;
+    let busy = row_ink == RowInk::Busy;
     let fonts = c.f;
-    let (inset, ink, sub) = match (busy, read) {
-        (true, _) => (16, 255, 0xD0),
-        (false, true) => (0, 0x78, 0x98),
-        (false, false) => (0, 0, 0x50),
+    let (inset, ink, sub) = match row_ink {
+        RowInk::Busy => (16, 255, 0xD0),
+        RowInk::Read => (0, 0x78, 0x98),
+        RowInk::Normal => (0, 0, 0x50),
     };
     if busy {
         c.s.fill_rect(Rect::new(tx0, y + 2, MEASURE as u32, row_h as u32 - 6), 0);
@@ -234,7 +251,18 @@ pub(super) fn index_frame(
         blank,
         |c, g, k, y| {
             let (e, lines, row_h) = (&rows_in[k], &titles[k], heights[k]);
-            draw_row(c, g.tx, y, row_h, lines, &e.meta, e.busy, e.read);
+            let ink = if e.busy { RowInk::Busy } else { RowInk::Normal };
+            draw_row(
+                c,
+                RowSpec {
+                    tx0: g.tx,
+                    y,
+                    h: row_h,
+                    lines,
+                    meta: &e.meta,
+                    ink,
+                },
+            );
             e.target.clone()
         },
     )
@@ -340,7 +368,6 @@ pub fn reading_index(
                 meta,
                 target: Target::ReadingRow(e.id.clone()),
                 busy: marks.pending.as_deref() == Some(e.id.as_str()),
-                read: false,
             }
         })
         .collect();
@@ -401,7 +428,6 @@ pub fn bookshelf_index(
                 meta: parts.join(" · "),
                 target: b.target(),
                 busy: false,
-                read: false,
             }
         })
         .collect();

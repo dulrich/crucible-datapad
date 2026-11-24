@@ -32,7 +32,7 @@ pub use gauge::BurnStyle;
 pub use reader::{
     bookshelf_index, bookshelf_index_page_of, note_page, parse_pgm, reading_index,
     reading_index_clamp_page, reading_index_page_of, toc_index, BarNav, Gray, IndexMarks,
-    ItemLayout, ReaderControls,
+    ItemLayout, ReaderControls, Source,
 };
 pub use search::{search_match, search_rects, search_row_queue, search_view, SearchHit, SearchRow};
 pub use settings::{settings, SettingsInput};
