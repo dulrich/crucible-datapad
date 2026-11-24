@@ -44,7 +44,7 @@ and the EPUB library GET /books/index.json, /books/<id>/<rev>/book.json, /books/
                    note refs, notes, unresolved TOC/note refs and parse errors, then totals\n\
   probe-views      print per-view row counts from the cv daemon (aggregate counts only)\n\
   image-trial      write DIR/<name>-trial.pgm per SRC: a 1072x1448 sheet tiling 6 e-ink encoder variants\n\
-                   (r1c1 = current default) and print a legend of tile position -> options\n\
+                   (r1c1 = the 0.1.x encode, r3c2 = the default) and print a legend of tile position -> options\n\
   --out DIR        image-trial output directory (required)\n\
   annotate         serve the away-gallery annotation page (regions, quotiness, landscape crop; saves\n\
                    gallery.json atomically) on loopback only and pre-label with a local vision model\n\

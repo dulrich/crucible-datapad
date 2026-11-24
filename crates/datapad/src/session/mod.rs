@@ -66,8 +66,10 @@ pub enum NetCmd {
 
 /// Where the next layout of the open item or book lands: a text anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Resume {
-    Anchor { section: u32, block: u32, char: u32 },
+struct Resume {
+    section: u32,
+    block: u32,
+    char: u32,
 }
 
 /// Whole percent of `done` over `total`, rounded and clamped to 0..=100 (0 when `total` is 0).
@@ -234,7 +236,6 @@ pub fn state_path() -> PathBuf {
 }
 
 impl Session {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: Config,
         cache: Cache,
@@ -531,10 +532,9 @@ impl Session {
         let ms = t.elapsed().as_millis();
         match saved {
             Ok(()) => logf!(
-                "state saved: {} book anchors, {} note anchors, {} legacy page memos in {ms} ms",
+                "state saved: {} book anchors, {} note anchors in {ms} ms",
                 st.prefs.book_anchors.len(),
-                st.prefs.note_anchors.len(),
-                st.prefs.pages.len()
+                st.prefs.note_anchors.len()
             ),
             Err(e) => logf!("state save: {e}"),
         }

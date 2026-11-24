@@ -384,7 +384,7 @@ fn magnifier_opens_search_on_the_dashboard_and_every_list() {
         for fr in [&dash, &list, &shelf] {
             let r = target_rect(fr, &Target::Search);
             assert_eq!(hit_test(fr, center(r).0, center(r).1), Some(Target::Search));
-            assert!(!overlaps(r, exit_rect(0)), "magnifier over the exit square");
+            assert!(!overlaps(r, exit_rect()), "magnifier over the exit square");
             // nothing else shares its pixels
             for (rr, t) in &fr.targets {
                 if *t != Target::Search && !matches!(t, Target::Card(_)) {
@@ -446,7 +446,7 @@ fn search_view_hits_every_key_and_clears_the_exit_square() {
             assert!(r.w >= 80 && r.h >= 80, "{ch:?} {r:?}");
             let (cx, cy) = center(r);
             assert_eq!(hit_test(&fr, cx, cy), Some(Target::Key(ch)));
-            assert!(!overlaps(r, exit_rect(0)));
+            assert!(!overlaps(r, exit_rect()));
             assert!(r.x + r.w as i32 <= w as i32 && r.y + r.h as i32 <= h as i32);
         }
         for t in [Target::KeyBackspace, Target::KeyClear, Target::Home] {

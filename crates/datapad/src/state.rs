@@ -6,7 +6,7 @@ use std::path::Path;
 
 use screen::Orientation;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::config::{AwayMode, Config, UsbMode};
 
@@ -34,7 +34,7 @@ pub struct State {
 }
 
 /// The part of `state.json` the session keeps as one value: the Settings overrides (each
-/// `None` = the config / built-in default applies), the legacy page memory and the reading
+/// `None` = the config / built-in default applies), the reading
 /// lists. The session owns orientation, light and the away fields itself (see [`State`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Prefs {
@@ -67,11 +67,6 @@ pub struct Prefs {
     /// `ui::AFTER_NAV` (default 0, stay shown). Stored and shown; the reader consults it from WP-3.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_nav: Option<u8>,
-    /// Legacy page memory (0.7.x): where each recently left item stood, oldest leave first (see
-    /// [`PageMemo`]). A pass-through: written back unchanged on every save until an item's first
-    /// open takes its memo ([`State::take_page_memo`]); never written to by new leaves.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub pages: Vec<PageMemo>,
     /// Reading positions of books, oldest leave first (key `books`), one per book id.
     #[serde(rename = "books", skip_serializing_if = "Vec::is_empty")]
     pub book_anchors: Vec<BookAnchor>,
@@ -126,23 +121,6 @@ pub struct BookRead {
     pub id: String,
 }
 
-/// How many items the page memory keeps (the most recently left).
-pub const PAGE_MEMORY_MAX: usize = 64;
-
-/// Where an item was left: its page, under the orientation and reader preset that paginated it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PageMemo {
-    pub id: String,
-    #[serde(
-        rename = "o",
-        serialize_with = "ser_orientation",
-        deserialize_with = "de_orientation"
-    )]
-    pub orientation: Orientation,
-    pub page: usize,
-    pub preset: u8,
-}
-
 pub const READER_DEFAULT: u8 = 1;
 pub const DENSITY_DEFAULT: u8 = 1;
 
@@ -160,11 +138,6 @@ impl Default for State {
 
 fn ser_orientation<S: Serializer>(o: &Orientation, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(o.name())
-}
-
-fn de_orientation<'de, D: Deserializer<'de>>(d: D) -> Result<Orientation, D::Error> {
-    let name = String::deserialize(d)?;
-    Orientation::parse(&name).ok_or_else(|| serde::de::Error::custom("unknown orientation"))
 }
 
 fn ser_away_mode<S: Serializer>(m: &Option<AwayMode>, s: S) -> Result<S::Ok, S::Error> {
@@ -200,9 +173,6 @@ struct StateFile {
     burn_style: serde_json::Value,
     #[serde(default)]
     after_nav: serde_json::Value,
-    // Raw: a malformed page map drops only the map, never the file.
-    #[serde(default)]
-    pages: serde_json::Value,
     #[serde(default)]
     books: serde_json::Value,
     #[serde(default)]
@@ -280,11 +250,6 @@ impl State {
     pub fn parse(text: &str) -> Option<State> {
         let f: StateFile = serde_json::from_str(text).ok()?;
         let orientation = Orientation::parse(&f.orientation)?;
-        // The legacy page memory (an array, oldest first, the newest PAGE_MEMORY_MAX kept).
-        let mut pages: Vec<PageMemo> = entries(&f.pages, |_| true).collect();
-        if pages.len() > PAGE_MEMORY_MAX {
-            pages.drain(..pages.len() - PAGE_MEMORY_MAX);
-        }
         let percent_ok = |p: u8| p <= 100;
         let prefs = Prefs {
             reader_size: small_index(&f.reader_size, ui::READER_SIZES.len()),
@@ -300,7 +265,6 @@ impl State {
             usb_mode: f.usb_mode.as_str().and_then(UsbMode::parse),
             burn_style: small_index(&f.burn_style, ui::BurnStyle::ALL.len()),
             after_nav: small_index(&f.after_nav, ui::AFTER_NAV.len()),
-            pages,
             book_anchors: parse_keyed(&f.books, BOOK_ANCHORS_MAX, move |a: &BookAnchor| {
                 percent_ok(a.percent)
             }),
@@ -386,12 +350,6 @@ impl Prefs {
         push_bounded(&mut self.book_reads, r, BOOK_READS_MAX);
     }
 
-    /// Remove and return the legacy page memo of `id` (its first open converts or drops it).
-    pub fn take_page_memo(&mut self, id: &str) -> Option<PageMemo> {
-        let i = self.pages.iter().position(|m| m.id == id)?;
-        Some(self.pages.remove(i))
-    }
-
     /// The USB mode for this launch: the Settings override, else the config value.
     pub fn usb_mode(&self, cfg: &Config) -> UsbMode {
         self.usb_mode.unwrap_or(cfg.usb)
@@ -440,27 +398,6 @@ impl Prefs {
 mod tests {
     use super::*;
 
-    /// Test-only writers/readers of the legacy page memory (production never writes it).
-    impl Prefs {
-        /// Record where an item was left: the newest leave goes last, the same id replaces its
-        /// older entry, and only the newest [`PAGE_MEMORY_MAX`] are kept.
-        pub fn remember_page(&mut self, memo: PageMemo) {
-            self.pages.retain(|m| m.id != memo.id);
-            self.pages.push(memo);
-            if self.pages.len() > PAGE_MEMORY_MAX {
-                self.pages.drain(..self.pages.len() - PAGE_MEMORY_MAX);
-            }
-        }
-
-        /// The remembered page of `id`, only when it was left under this orientation and preset.
-        pub fn recall_page(&self, id: &str, orientation: Orientation, preset: u8) -> Option<usize> {
-            self.pages
-                .iter()
-                .find(|m| m.id == id && m.orientation == orientation && m.preset == preset)
-                .map(|m| m.page)
-        }
-    }
-
     #[test]
     fn state_round_trip_missing_and_malformed() {
         let d = std::env::temp_dir().join(format!("datapad-state-{}", std::process::id()));
@@ -507,69 +444,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    fn memo(id: &str, page: usize, o: Orientation, preset: u8) -> PageMemo {
-        PageMemo {
-            id: id.into(),
-            page,
-            orientation: o,
-            preset,
-        }
-    }
-
     #[test]
-    fn page_memory_is_lru_bounded_and_round_trips() {
-        let mut st = State::default();
-        for i in 0..(PAGE_MEMORY_MAX + 5) {
-            st.prefs
-                .remember_page(memo(&format!("i{i}"), i, Orientation::Portrait, 1));
-        }
-        assert_eq!(st.prefs.pages.len(), PAGE_MEMORY_MAX);
-        assert_eq!(st.prefs.pages[0].id, "i5", "the oldest leaves are evicted");
-        // Leaving an id again moves it to the newest slot and replaces its page.
-        st.prefs
-            .remember_page(memo("i5", 99, Orientation::Landscape, 2));
-        assert_eq!(st.prefs.pages.len(), PAGE_MEMORY_MAX);
-        assert_eq!(st.prefs.pages.last().unwrap().page, 99);
-        assert_eq!(st.prefs.pages[0].id, "i6");
-        assert_eq!(
-            st.prefs.recall_page("i5", Orientation::Landscape, 2),
-            Some(99)
-        );
-        assert_eq!(st.prefs.recall_page("i5", Orientation::Portrait, 2), None);
-        assert_eq!(st.prefs.recall_page("i5", Orientation::Landscape, 1), None);
-        assert_eq!(st.prefs.recall_page("zzz", Orientation::Landscape, 2), None);
-        assert_eq!(State::parse(&st.to_json()), Some(st));
-    }
-
-    #[test]
-    fn old_state_without_a_page_map_loads_and_a_bad_map_drops_only_the_map() {
-        let old =
-            State::parse(r#"{"orientation":"landscape","light":1,"away_next":3,"reader_size":2}"#)
-                .unwrap();
-        assert_eq!(old.prefs.pages, Vec::new());
-        assert_eq!(
-            (old.light, old.away_next, old.prefs.reader_size),
-            (1, 3, Some(2))
-        );
-        for bad in [r#""x""#, "5", r#"{"a":1}"#, r#"[1,"a",{"id":"q"}]"#] {
-            let t = format!(
-                r#"{{"orientation":"portrait","light":2,"away_next":9,"density":0,"pages":{bad}}}"#
-            );
-            let s = State::parse(&t).unwrap();
-            assert_eq!(s.prefs.pages, Vec::new(), "{bad}");
-            assert_eq!(
-                (s.light, s.away_next, s.prefs.density),
-                (2, 9, Some(0)),
-                "{bad}"
-            );
-        }
-        // A good entry beside a malformed one survives.
-        let s = State::parse(
-            r#"{"orientation":"portrait","light":0,"pages":[{"id":"a"},
-            {"id":"b","page":2,"o":"landscape","preset":1}]}"#,
+    fn legacy_pages_key_loads_and_the_next_save_drops_it() {
+        let st = State::parse(
+            r#"{"orientation":"portrait","light":2,"pages":[{"id":"a","page":2,"o":"portrait","preset":1}]}"#,
         )
         .unwrap();
-        assert_eq!(s.prefs.pages, vec![memo("b", 2, Orientation::Landscape, 1)]);
+        assert_eq!(st.light, 2);
+        assert!(!st.to_json().contains("pages"));
     }
 
     #[test]
@@ -637,12 +519,9 @@ mod tests {
             );
             assert_eq!(s.prefs.burn_style(), ui::BurnStyle::Arc);
         }
-        // An old file (no burn_style, with a page map) loads unchanged.
-        let old = State::parse(
-            r#"{"orientation":"landscape","light":1,"pages":[{"id":"a","page":2,"o":"portrait","preset":1}]}"#,
-        )
-        .unwrap();
-        assert_eq!((old.prefs.burn_style, old.prefs.pages.len()), (None, 1));
+        // An old file (no burn_style) loads unchanged.
+        let old = State::parse(r#"{"orientation":"landscape","light":1}"#).unwrap();
+        assert_eq!(old.prefs.burn_style, None);
         // The after-prev/next choice: a valid index loads, an old file has none (stay shown),
         // a wrong value drops only that field.
         let n = State::parse(r#"{"orientation":"portrait","light":0,"after_nav":1,"density":0}"#)
@@ -828,8 +707,7 @@ mod tests {
                      {"id":"c","rev":"r","s":1,"b":2,"c":3,"pct":101},{"id":"d","rev":"r","s":1,"b":-2,"c":3,"pct":4},
                      {"id":"e","rev":"r","s":0,"b":0,"c":0,"pct":0}],
             "notes":[{"id":"n","b":1,"c":2,"pct":9},{"id":"bad"},"x"],
-            "last_read":[{"id":"a","at":5},{"id":"b","at":"no"}],
-            "pages":[{"id":"legacy","page":2,"o":"portrait","preset":1}]}"#,
+            "last_read":[{"id":"a","at":5},{"id":"b","at":"no"}]}"#,
         )
         .unwrap();
         let ids: Vec<_> = st
@@ -841,34 +719,13 @@ mod tests {
         assert_eq!(ids, ["a", "e"]);
         assert_eq!(st.prefs.note_anchors.len(), 1);
         assert_eq!(st.prefs.book_reads.len(), 1);
-        assert_eq!(st.prefs.pages.len(), 1, "legacy memos load beside anchors");
         // Not a list at all: dropped without failing the file.
         let st =
             State::parse(r#"{"orientation":"portrait","light":0,"books":5,"notes":{}}"#).unwrap();
         assert!(st.prefs.book_anchors.is_empty() && st.prefs.note_anchors.is_empty());
-        // Legacy memos are written back unchanged beside the anchors.
-        let st = State {
-            prefs: Prefs {
-                pages: vec![PageMemo {
-                    id: "i".into(),
-                    page: 4,
-                    orientation: Orientation::Landscape,
-                    preset: 2,
-                }],
-                ..Prefs::default()
-            },
-            ..State::default()
-        };
-        assert_eq!(State::parse(&st.to_json()), Some(st));
     }
 
     fn pinned_full_state() -> State {
-        let memo = |id: &str, page, orientation, preset| PageMemo {
-            id: id.into(),
-            page,
-            orientation,
-            preset,
-        };
         let book = |id: &str, rev: &str, section, percent| BookAnchor {
             id: id.into(),
             rev: rev.into(),
@@ -897,10 +754,6 @@ mod tests {
                 usb_mode: Some(UsbMode::Handback),
                 burn_style: Some(1),
                 after_nav: None,
-                pages: vec![
-                    memo("p \"one\"", 3, Orientation::Portrait, 1),
-                    memo("p2", 0, Orientation::Landscape, 2),
-                ],
                 book_anchors: vec![book("b1", "r1", 4, 0), book("b2", "r9", 0, 100)],
                 note_anchors: vec![note("n1", 0, 0), note("n/2", 9, 63)],
                 book_reads: vec![
@@ -922,8 +775,7 @@ mod tests {
         let want = concat!(
             r#"{"orientation":"landscape","light":2,"away_next":41,"away_mode":"gallery+quote","#,
             r#""reader_size":2,"density":0,"refresh_min":15,"suspend":false,"usb_mode":"handback","#,
-            r#""burn_style":1,"pages":[{"id":"p \"one\"","o":"portrait","page":3,"preset":1},"#,
-            r#"{"id":"p2","o":"landscape","page":0,"preset":2}],"#,
+            r#""burn_style":1,"#,
             r#""books":[{"b":12,"c":345,"id":"b1","pct":0,"rev":"r1","s":4},"#,
             r#"{"b":12,"c":345,"id":"b2","pct":100,"rev":"r9","s":0}],"#,
             r#""notes":[{"b":0,"c":7,"id":"n1","pct":0},{"b":9,"c":7,"id":"n/2","pct":63}],"#,

@@ -1,6 +1,6 @@
 # device kit
 
-Measurement kit for the Kindle PW3 (datapad-foundation WP-4 device session), now **frozen** (the USB-cycle, USB and sleep probes live in the project's frozen spike references): `scripts/deploy.sh` deploys only the product launcher `datapad.sh`. To re-run a probe, copy its launcher to `/mnt/us/documents/` and any inner script to `/mnt/us/datapad/sh/` by hand, then delete them afterwards. Logs land in `/mnt/us/datapad/logs/`; every probe copies the binary to `/tmp` first and nothing writes outside `/mnt/us` and `/tmp`.
+Measurement kit for the Kindle PW3 (from the first device sessions), now **frozen** (the USB-cycle, USB and sleep probes live in the project's frozen spike references): `scripts/deploy.sh` deploys only the product launcher `datapad.sh`. To re-run a probe, copy its launcher to `/mnt/us/documents/` and any inner script to `/mnt/us/datapad/sh/` by hand, then delete them afterwards. Logs land in `/mnt/us/datapad/logs/`; every probe copies the binary to `/tmp` first and nothing writes outside `/mnt/us` and `/tmp`.
 
 ## Tap order
 

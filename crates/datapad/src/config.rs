@@ -201,7 +201,7 @@ pub struct Config {
     pub rate_limits_url: String,
     /// `?from=<today>&to=<today>` is appended.
     pub daily_url: String,
-    /// The full `/api/forecast` document (sun and moon section); default beside `weather_url`.
+    /// The full `/api/forecast` document (sun and moon section); empty by default.
     pub astro_url: String,
     pub reading: Reading,
     /// Feed refresh cadence, seconds (>= 60).
@@ -637,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn away_suspend_default_false_and_malformed() {
+    fn away_suspend_default_true_and_malformed() {
         let sus = |j: &str| {
             let c = Config::parse(j).0;
             (c.away.suspend, c.warnings.len())

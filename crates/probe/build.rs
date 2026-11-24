@@ -1,11 +1,10 @@
-// build.rs — fleet build-id helper (canonical copy-in template).
-// Copy-in template: save as the crate's `build.rs` (std only, no build-dependencies).
+// build.rs — computes the build id and embeds it at compile time.
 //
-// Embeds FLEET_BUILD_ID at build time. A non-empty GIT_SHA env value wins verbatim
-// (container builds without .git); otherwise the tool-scoped id is computed from
-// CARGO_MANIFEST_DIR (tool root = nearest ancestor holding AGENTS.md, else the repo root):
-// last commit under the tool root ignoring control-plane paths (BUILD_ID_EXCLUDES, relative
-// to the tool root), plus `-dirty` when a tracked non-excluded file is modified.
+// A non-empty GIT_SHA env value wins verbatim (container builds without .git); otherwise the
+// tool-scoped id is computed from CARGO_MANIFEST_DIR (tool root = nearest ancestor holding the
+// project contract file, else the repo root): the last commit under the tool root ignoring
+// control-plane paths (BUILD_ID_EXCLUDES, relative to the tool root), plus `-dirty` when a
+// tracked non-excluded file is modified.
 //
 // main.rs usage:
 //   let args: Vec<String> = std::env::args().skip(1).collect();

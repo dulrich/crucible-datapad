@@ -277,7 +277,7 @@ fn usb_target_only_in_button_state_both_orientations() {
     let f = Fonts::embedded();
     for o in [P, L] {
         let hidden = dashboard(&f, &common::dashboard_input(Some(30)), o);
-        let exit = ui::exit_rect(hidden.size().0);
+        let exit = ui::exit_rect();
         for state in [UsbControl::Hidden, UsbControl::ReplugHint] {
             let fr = dashboard(&f, &common::usb_input(state), o);
             assert!(

@@ -585,7 +585,6 @@ pub fn usb_input(usb: UsbControl) -> DashboardInput {
     i
 }
 
-/// Every golden frame, by name: the single fixture list for the golden test and the preview.
 /// Blocks for the book fixtures: a heading, an italic span that crosses a line break, a note
 /// reference, a multi-byte line and a second block.
 pub fn book_blocks() -> Vec<Block> {

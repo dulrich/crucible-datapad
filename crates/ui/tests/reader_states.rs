@@ -6,7 +6,7 @@ mod common;
 use common::{book_layout, book_nav, center, controls, item, nav, L, P};
 use screen::Rect;
 use ui::{
-    dashboard, hit_test, note_page, reading_index, BarNav, Fonts, Frame, IndexMarks, ItemLayout,
+    dashboard, hit_test, note_page, reading_index, Fonts, Frame, IndexMarks, ItemLayout,
     Orientation, ReaderControls, Target,
 };
 
@@ -320,5 +320,4 @@ fn footnote_list_and_toc_geometry_keeps_the_classic_chrome() {
     let classic = ItemLayout::for_note(&f, &note, P, 1, &|_| None).page_count();
     let immersive = ItemLayout::from_blocks(&f, "S", None, &many, P, 1, &|_| None).page_count();
     assert!(immersive < classic, "{immersive} vs {classic}");
-    let _ = BarNav::default();
 }

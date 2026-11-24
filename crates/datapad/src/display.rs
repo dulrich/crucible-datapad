@@ -175,7 +175,7 @@ mod tests {
             targets: vec![
                 (r, Target::Back),
                 (Rect::new(0, 100, 50, 50), Target::PrevPage),
-                (ui::exit_rect(ui::WIDTH), Target::Home),
+                (ui::exit_rect(), Target::Home),
             ],
             pages: 1,
         };
@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(target_rect(&f, ui::WIDTH as i32 - 5, 5), None, "top right");
         assert_eq!(
             target_rect(&f, 5, 5),
-            Some(ui::exit_rect(ui::WIDTH)),
+            Some(ui::exit_rect()),
             "a target in the exit zone highlights"
         );
         let mut s = f.surface;

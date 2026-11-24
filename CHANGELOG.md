@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to crucible-datapad. One version covers the whole workspace. Release rule: the `publish` skill's `## Releases` section; local specifics in `AGENTS.md`.
+All notable changes to crucible-datapad. One version covers the whole workspace. Versions are semantic and tagged `vX.Y.Z` on the release commit; `## Unreleased` collects the next release's notes.
 
 ## Unreleased
 

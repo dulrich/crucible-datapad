@@ -19,7 +19,6 @@ pub use away::{
     away, away_with, quote_fits, quote_fits_in, AwayContent, QuoteBox, CHIP_BAND, CHIP_FOOTPRINT,
     QUOTE_BOX_PAD, QUOTE_EDGE_PAD,
 };
-pub use controls::mode_strip;
 pub use dashboard::{
     busy_rects, dashboard, queue_count, queue_entries, DashboardInput, DeviceStatus, UsbControl,
 };
@@ -222,10 +221,12 @@ pub struct Frame {
     /// Logical orientation; the surface is `size(orientation)`.
     pub orientation: Orientation,
     pub surface: Surface,
-    /// Rects that change per minute (clock, status line).
+    /// Rects redrawn without a full refresh: the dashboard's clock digits and status line, or the
+    /// search view's two rects; empty for every other frame.
     pub dynamic: Vec<Rect>,
     pub targets: Vec<(Rect, Target)>,
-    /// Page count of a paged view (reader, index); 1 for every other frame.
+    /// Page count of a paged view (note or book page, queue list, Bookshelf, search results, TOC);
+    /// 1 for every other frame.
     pub pages: usize,
 }
 
@@ -281,9 +282,9 @@ impl Frame {
     }
 }
 
-/// The exit hold zone: the logical top-left `EXIT_SIZE` square of any frame (`width` is unused:
-/// the zone does not move with the orientation).
-pub fn exit_rect(_width: u32) -> Rect {
+/// The exit hold zone: the logical top-left `EXIT_SIZE` square of any frame (it does not move
+/// with the orientation).
+pub fn exit_rect() -> Rect {
     Rect::new(0, 0, EXIT_SIZE, EXIT_SIZE)
 }
 

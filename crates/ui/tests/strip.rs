@@ -104,7 +104,7 @@ fn strip_controls_are_fingertip_size_inside_the_frame_and_disjoint() {
 fn exit_zone_is_top_left_and_a_tap_there_never_exits() {
     let f = Fonts::embedded();
     for o in [P, L] {
-        let z = exit_rect(ui::size(o).0);
+        let z = exit_rect();
         assert_eq!(z, Rect::new(0, 0, EXIT_SIZE, EXIT_SIZE), "{o:?}");
         let dash = dashboard(&f, &dashboard_input(Some(30)), o);
         let list = reading_index(&f, &idx_feed(12), None, 0, o, &IndexMarks::default(), 0);

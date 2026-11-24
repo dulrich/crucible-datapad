@@ -60,7 +60,7 @@ impl Session {
         self.resume = None;
         if let Some(a) = self.prefs.book_anchor(&id, &rev) {
             section = a.section.min(n - 1);
-            self.resume = Some(Resume::Anchor {
+            self.resume = Some(Resume {
                 section,
                 block: a.block,
                 char: a.char,

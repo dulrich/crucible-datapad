@@ -490,7 +490,7 @@ impl Session {
         };
         self.controls = false;
         self.view = v;
-        self.resume = Some(Resume::Anchor {
+        self.resume = Some(Resume {
             section,
             block,
             char,

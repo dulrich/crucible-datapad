@@ -1,5 +1,6 @@
-//! Control strip: the Moon / Contrast / Sun light segments (after the N1 Console surround control,
-//! lucide icons drawn procedurally) plus a rotate toggle. Pure drawing + hit targets.
+//! Controls shared by the top strip and the reader: the Moon / Contrast / Sun light segments, the
+//! rotate toggle and the gear (lucide-style icons drawn procedurally), the USB and Refresh
+//! buttons and the reader's home / list icons. Pure drawing + hit targets.
 
 use crate::dashboard::UsbControl;
 use crate::text::{Fonts, Weight};
@@ -10,8 +11,6 @@ use screen::{Rect, Surface};
 pub const LIGHT_SEGMENTS: u8 = 3;
 /// Width of one light segment of the top strip's cluster.
 const SEG_W: i32 = 84;
-/// Height of the away-mode control.
-pub(crate) const STRIP_H: i32 = 100;
 
 /// The dashboard strip's Refresh button in a `width`-wide frame: one strip button left of the
 /// light cluster, the only button pixels that change with `busy`.
@@ -521,48 +520,6 @@ pub(crate) fn seg_control(
     })
 }
 
-/// Number of away-mode segments: none, gallery, quote, gallery+quote, mixed.
-pub const MODE_SEGMENTS: u8 = 5;
-const MODE_SEG_W: i32 = 66;
-/// Total width of the away-mode control.
-pub(crate) const MODE_W: i32 = MODE_SEG_W * MODE_SEGMENTS as i32;
-const MODE_PX: f32 = 20.0;
-/// Short segment labels, in `Target::AwayMode` order.
-const MODE_LABELS: [&str; MODE_SEGMENTS as usize] = ["Off", "Image", "Quote", "Both", "Mix"];
-
-/// The away-mode segmented control with its top-left at (x, y), `STRIP_H` tall; `active` is the
-/// selected mode (clamped), drawn inverted like the light segments. Returns `AwayMode(i)` targets.
-pub fn mode_strip(
-    s: &mut Surface,
-    fonts: &Fonts,
-    x: i32,
-    y: i32,
-    active: u8,
-) -> Vec<(Rect, Target)> {
-    let r = Rect::new(x, y, MODE_W as u32, STRIP_H as u32);
-    let sel = usize::from(active.min(MODE_SEGMENTS - 1));
-    seg_cells(
-        s,
-        r,
-        MODE_LABELS.len(),
-        sel,
-        true,
-        Target::AwayMode,
-        |s, i, seg, on| {
-            let tw = fonts.measure(Weight::Medium, MODE_LABELS[i], MODE_PX);
-            fonts.draw(
-                s,
-                Weight::Medium,
-                MODE_LABELS[i],
-                MODE_PX,
-                seg.x + (MODE_SEG_W - tw) / 2,
-                y + STRIP_H / 2 + 8,
-                if on { 255 } else { 0 },
-            );
-        },
-    )
-}
-
 /// Width of the USB control (a strip button wide).
 pub(crate) const USB_W: i32 = STRIP_BTN;
 const USB_PX: f32 = 18.0;
@@ -675,16 +632,5 @@ mod tests {
         // The selected segment is filled black; no rules without `rules`.
         assert_eq!(s.pixel(60, 10), Some(0));
         assert_eq!(s.pixel(30, 10), Some(255));
-    }
-
-    #[test]
-    fn mode_labels_fit_their_segments() {
-        let f = Fonts::embedded();
-        for l in MODE_LABELS {
-            assert!(
-                f.measure(Weight::Medium, l, MODE_PX) <= MODE_SEG_W - 6,
-                "{l}"
-            );
-        }
     }
 }

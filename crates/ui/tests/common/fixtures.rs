@@ -35,6 +35,7 @@ fn expand(
     }
 }
 
+/// Every golden frame, by name: the single fixture list for the golden test and the preview.
 pub fn fixtures(f: &Fonts) -> Vec<(&'static str, Frame)> {
     let long = item(
         "An extraordinarily long title that must wrap across several lines without ever overflowing the page width or colliding with anything else Supercalifragilisticexpialidocious",

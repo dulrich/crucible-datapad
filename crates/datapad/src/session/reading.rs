@@ -234,7 +234,7 @@ impl Session {
         }
         let layout = &r.sec.as_ref()?.layout;
         match self.resume {
-            Some(Resume::Anchor {
+            Some(Resume {
                 section: s,
                 block,
                 char,
@@ -312,7 +312,7 @@ impl Session {
     /// The next layout of the open item or book lands on the position now on screen.
     pub(super) fn hold(&mut self) {
         if let Some((section, block, char, _)) = self.position() {
-            self.resume = Some(Resume::Anchor {
+            self.resume = Some(Resume {
                 section,
                 block,
                 char,
@@ -358,12 +358,10 @@ impl Session {
         // Next/prev leaves the open item (a book cannot be open under an item view).
         self.leave_reading();
         self.close_book();
-        // The anchor wins. A legacy page-only memo is dropped on its item's first open (its page
-        // belongs to an older pagination, so converting it would save a wrong anchor).
+        // The saved text anchor, if any, decides the page.
         self.resume = None;
-        let _ = self.prefs.take_page_memo(&item.id);
         if let Some(a) = self.prefs.note_anchor(&item.id) {
-            self.resume = Some(Resume::Anchor {
+            self.resume = Some(Resume {
                 section: 0,
                 block: a.block,
                 char: a.char,
@@ -596,7 +594,6 @@ mod tests {
         s2.render(wall);
         assert_eq!(item_page(&s2), 4, "restored after a relaunch");
         assert_eq!(s2.prefs.note_anchors.len(), 1, "one entry per item");
-        assert!(s2.prefs.pages.is_empty(), "no new page memos");
         // A different item has no memory.
         open(&mut s2, "other");
         s2.render(wall);
@@ -652,40 +649,6 @@ mod tests {
             l.anchor_of(item_page(s)).0 <= land.0,
             "the page starts at or before the block"
         );
-    }
-
-    #[test]
-    fn legacy_memo_is_dropped_on_first_open_whatever_it_says() {
-        let mut t = session("pagedrop");
-        let s = &mut t.s;
-        let wall = now_secs();
-        cache_long_item(s, "long", 60);
-        let memo = |o, preset| state::PageMemo {
-            id: "long".into(),
-            page: 3,
-            orientation: o,
-            preset,
-        };
-        // Matching orientation and preset, a mismatch and an out-of-range page: all dropped.
-        for m in [
-            memo(Orientation::Portrait, s.prefs.reader_preset()),
-            memo(Orientation::Landscape, s.prefs.reader_preset()),
-            state::PageMemo {
-                page: 500,
-                ..memo(Orientation::Portrait, s.prefs.reader_preset())
-            },
-        ] {
-            s.view = View::Dashboard;
-            s.prefs.remember_page(m);
-            open(s, "long");
-            s.render(wall);
-            assert_eq!(item_page(s), 0, "opens at page 1");
-            assert!(s.prefs.pages.is_empty(), "the memo is gone");
-            assert_eq!(s.prefs.note_anchor("long"), None, "no anchor from the memo");
-            // Leaving saves the real position (page 1); clear it so the next round starts clean.
-            s.on_tap(Some(&Target::Back), Instant::now(), wall, no_drain);
-            s.prefs.note_anchors.clear();
-        }
     }
 
     /// The one freshness test clamps the preset: a layout built for an out-of-range preset (built
