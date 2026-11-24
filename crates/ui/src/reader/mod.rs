@@ -27,7 +27,7 @@ const ROW_H_LANDSCAPE: i32 = 158;
 const TITLE_LINE: i32 = 42;
 /// Title wrap width: the busy row's inset measure, so a row's height never changes when it
 /// turns busy.
-const TITLE_W: i32 = MEASURE - 32;
+pub(crate) const TITLE_W: i32 = MEASURE - 32;
 /// Text measure: the portrait content width, kept in landscape so lines stay readable.
 pub(crate) const MEASURE: i32 = crate::WIDTH as i32 - 2 * M;
 

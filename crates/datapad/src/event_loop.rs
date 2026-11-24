@@ -263,9 +263,16 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                 s.render(now_secs());
                 shown.rendered = Some(Instant::now());
                 if let Some(f) = &s.frame {
-                    for r in &f.dynamic {
+                    // One update over both rects (they are stacked, 8 px apart): two updates
+                    // each waited ~0.5 s for the panel, so a key took twice as long.
+                    let x0 = f.dynamic.iter().map(|r| r.x).min();
+                    let y0 = f.dynamic.iter().map(|r| r.y).min();
+                    let x1 = f.dynamic.iter().map(|r| r.x + r.w as i32).max();
+                    let y1 = f.dynamic.iter().map(|r| r.y + r.h as i32).max();
+                    if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (x0, y0, x1, y1) {
+                        let r = Rect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32);
                         shown.timing =
-                            disp.update(&f.surface, *r, Waveform::Gl16, UpdateMode::Partial);
+                            disp.update(&f.surface, r, Waveform::Gl16, UpdateMode::Partial);
                     }
                 }
             }

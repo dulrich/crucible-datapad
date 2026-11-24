@@ -4,6 +4,14 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.12.1 — 2026-11-23
+
+Search fixes from the 0.12.0 device check.
+
+- datapad: landscape search always shows three results per page. A title there is one line, cut with an ellipsis when it is longer (portrait keeps two-line titles).
+- datapad: the first letters of a search are faster. With many matches a key took about 1.5 s, because every matching title was word-wrapped on each key; now only the page shown is.
+- datapad: a search key or results page redraws with one panel update instead of two, about 0.5 s less per key.
+
 ## 0.12.0 — 2026-11-23
 
 Responsive taps and title search.

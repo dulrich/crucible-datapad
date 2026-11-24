@@ -5,7 +5,7 @@
 
 use crate::canvas::Canvas;
 use crate::controls::{outline_button, top_strip, StripLeft};
-use crate::reader::{draw_row, row_height, wrap_title, MEASURE};
+use crate::reader::{draw_row, row_height, wrap_title, MEASURE, TITLE_W};
 use crate::text::{Fonts, Weight};
 use crate::{size, Frame, Orientation, QueueId, Target};
 use screen::Rect;
@@ -270,9 +270,19 @@ pub fn search_view(
     }
     let mut targets = d.targets;
 
-    // Results, paged.
-    let lines: Vec<Vec<String>> = rows.iter().map(|r| wrap_title(fonts, &r.title)).collect();
-    let heights: Vec<i32> = lines.iter().map(|l| row_height(orientation, l)).collect();
+    // Results, paged. Landscape rows are one title line (cut with an ellipsis), so three always
+    // fit above the keyboard; portrait rows are one or two lines. Only the shown page is wrapped:
+    // the paging takes each row's line count from one width measure (wrapping every match on each
+    // key cost over a second on the device).
+    let one_line = orientation == Orientation::Landscape;
+    let pair = [String::new(), String::new()];
+    let heights: Vec<i32> = rows
+        .iter()
+        .map(|r| {
+            let two = !one_line && fonts.measure(Weight::Bold, &r.title, 34.0) > TITLE_W;
+            row_height(orientation, &pair[..1 + usize::from(two)])
+        })
+        .collect();
     let starts = pages_of(&heights, g.results_bottom() - RESULTS_Y);
     let count = starts.len();
     let page = page.min(count - 1);
@@ -281,12 +291,17 @@ pub fn search_view(
     let mut row_targets = Vec::new();
     for k in starts[page]..end {
         let r = &rows[k];
+        let lines = if one_line {
+            vec![fonts.ellipsize(Weight::Bold, &r.title, 34.0, TITLE_W)]
+        } else {
+            wrap_title(fonts, &r.title)
+        };
         draw_row(
             &mut c,
             g.tx,
             y,
             heights[k],
-            &lines[k],
+            &lines,
             &r.meta(),
             false,
             r.read,

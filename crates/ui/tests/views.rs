@@ -513,6 +513,33 @@ fn search_rows_page_and_open_through_their_targets() {
 }
 
 #[test]
+fn landscape_search_shows_three_rows_even_when_every_title_is_long() {
+    let f = Fonts::embedded();
+    let mut rows = search_rows();
+    for r in &mut rows {
+        r.title = format!(
+            "{} and a tail long enough that the title could never fit on one line of the list",
+            r.title
+        );
+    }
+    let p0 = search_view(&f, "the", &rows, 0, L, 0);
+    assert_eq!(p0.pages, 3);
+    let kb = target_rect(&p0, &Target::Key('1'));
+    let shown: Vec<_> = p0
+        .targets
+        .iter()
+        .filter(|(_, t)| {
+            matches!(
+                t,
+                Target::ReadingRow(_) | Target::OpenBook(_) | Target::Book(_)
+            )
+        })
+        .collect();
+    assert_eq!(shown.len(), 3);
+    assert!(shown.iter().all(|(r, _)| r.y + r.h as i32 <= kb.y));
+}
+
+#[test]
 fn empty_query_draws_no_rows_and_no_match_says_so() {
     let f = Fonts::embedded();
     for o in [P, L] {
