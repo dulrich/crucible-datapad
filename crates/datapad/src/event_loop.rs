@@ -257,6 +257,17 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                 s.drawn_whole(Instant::now(), false);
                 s.overlay_quiet = Some(Instant::now());
             }
+            Draw::Search => {
+                // The query row and the results area only. The results are antialiased gray text,
+                // so a gray partial (GL16, as the status line), never the 2-level DU.
+                s.render(now_secs());
+                if let Some(f) = &s.frame {
+                    for r in &f.dynamic {
+                        shown.timing =
+                            disp.update(&f.surface, *r, Waveform::Gl16, UpdateMode::Partial);
+                    }
+                }
+            }
             Draw::Highlight(x, y) => {
                 if let Some(f) = s.frame.as_mut() {
                     if let Some(r) = target_rect(f, x, y) {

@@ -15,6 +15,9 @@ pub enum Origin {
     Dashboard,
     /// An index page: Back returns to that queue's index (re-found when next/prev moved).
     Index(usize),
+    /// The search view: Back and `list` return to it at the query and page the session keeps
+    /// (`Session::search`), so it carries nothing itself.
+    Search,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +60,13 @@ pub enum View {
         page: usize,
         from: Box<View>,
     },
+    /// The search view: the query typed, the results page, and the view it was opened from (the
+    /// dashboard or a list; Back returns there, Home goes to the dashboard).
+    Search {
+        query: String,
+        page: usize,
+        from: Box<View>,
+    },
 }
 
 impl View {
@@ -67,6 +77,7 @@ impl View {
             | View::Item { page, .. }
             | View::Book { page, .. }
             | View::Toc { page, .. }
+            | View::Search { page, .. }
             | View::Note { page, .. } => *page,
             View::Dashboard | View::Settings { .. } => 0,
         }
@@ -90,6 +101,7 @@ impl View {
             | View::Item { page, .. }
             | View::Book { page, .. }
             | View::Toc { page, .. }
+            | View::Search { page, .. }
             | View::Note { page, .. } => *page = to,
             View::Dashboard | View::Settings { .. } => {}
         }
@@ -138,7 +150,11 @@ impl View {
         match (self, target) {
             (View::Dashboard, Target::Queue(q)) => Some(View::Index { queue: *q, page: 0 }),
             (
-                View::Dashboard | View::Index { .. } | View::Item { .. } | View::Book { .. },
+                View::Dashboard
+                | View::Index { .. }
+                | View::Item { .. }
+                | View::Book { .. }
+                | View::Search { .. },
                 Target::Settings,
             ) => Some(View::Settings {
                 from: Box::new(self.clone()),
@@ -147,8 +163,23 @@ impl View {
                 View::Settings { from } | View::Toc { from, .. } | View::Note { from, .. },
                 Target::Back,
             ) => Some((**from).clone()),
+            // The search view's Back returns to where it was opened; Home goes to the dashboard.
+            (View::Search { from, .. }, Target::Back) => Some((**from).clone()),
+            (View::Search { .. }, Target::Home) => Some(View::Dashboard),
+            // A search origin is resolved by the session (it keeps the query and page).
+            (
+                View::Book {
+                    origin: Origin::Search,
+                    ..
+                }
+                | View::Item {
+                    origin: Origin::Search,
+                    ..
+                },
+                Target::Back,
+            ) => None,
             (View::Book { origin, .. }, Target::Back) => Some(match origin {
-                Origin::Dashboard => View::Dashboard,
+                Origin::Dashboard | Origin::Search => View::Dashboard,
                 Origin::Index(page) => View::Index {
                     queue: QueueId::Bookshelf,
                     page: *page,
@@ -157,7 +188,7 @@ impl View {
             // `Home` on a list (the strip's home icon) goes to the dashboard like Back.
             (View::Index { .. }, Target::Back | Target::Home) => Some(View::Dashboard),
             (View::Item { origin, queue, .. }, Target::Back) => Some(match origin {
-                Origin::Dashboard => View::Dashboard,
+                Origin::Dashboard | Origin::Search => View::Dashboard,
                 Origin::Index(page) => View::Index {
                     queue: *queue,
                     page: *page,
@@ -168,6 +199,7 @@ impl View {
                 | View::Item { .. }
                 | View::Book { .. }
                 | View::Toc { .. }
+                | View::Search { .. }
                 | View::Note { .. },
                 Target::PrevPage | Target::NextPage,
             ) => self.turned_page(target, pages).map(|p| {
@@ -186,6 +218,7 @@ impl View {
                 | View::Item { .. }
                 | View::Book { .. }
                 | View::Toc { .. }
+                | View::Search { .. }
                 | View::Note { .. }
         )
     }
@@ -657,5 +690,37 @@ pub(crate) mod tests {
         assert_eq!(book.clone().reset().page(), 0);
         assert_eq!(toc.reset().navigate(&Target::Back, 1).unwrap().page(), 0);
         assert_eq!(book.at_section(5, 2).page(), 2);
+    }
+
+    #[test]
+    fn search_view_navigation() {
+        let from = View::Index {
+            queue: QueueId::Today,
+            page: 2,
+        };
+        let sv = View::Search {
+            query: "ab".into(),
+            page: 1,
+            from: Box::new(from.clone()),
+        };
+        assert_eq!(sv.navigate(&Target::Home, 3), Some(View::Dashboard));
+        assert_eq!(sv.navigate(&Target::Back, 3), Some(from));
+        assert_eq!(sv.navigate(&Target::NextPage, 3).unwrap().page(), 2);
+        assert_eq!(
+            sv.navigate(&Target::NextPage, 2),
+            None,
+            "clamped at the end"
+        );
+        let st = sv.navigate(&Target::Settings, 3).unwrap();
+        assert_eq!(st.navigate(&Target::Back, 3), Some(sv.clone()));
+        assert_eq!(sv.clone().reset().page(), 0);
+        // A reader opened from search leaves its Back to the session (the query is kept there).
+        let it = View::Item {
+            item: item(),
+            page: 0,
+            origin: Origin::Search,
+            queue: QueueId::Works,
+        };
+        assert_eq!(it.navigate(&Target::Back, 1), None);
     }
 }

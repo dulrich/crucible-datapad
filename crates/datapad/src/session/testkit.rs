@@ -335,3 +335,51 @@ pub(super) fn three_sections(tag: &str) -> (T, PathBuf) {
     open_bk(&mut t.s, "bk1");
     (t, root)
 }
+
+// ---- search (responsive-search WP-4) ----
+
+/// Tap the first rect on the rendered frame whose target is `want`, through the one gesture
+/// resolution and the session's tap entry (never an injected target). Panics when the frame has
+/// no such target.
+pub(super) fn press(s: &mut Session, want: Target) -> Req {
+    s.render(now_secs());
+    let f = s.frame.as_ref().expect("frame");
+    let (r, _) = f
+        .targets
+        .iter()
+        .find(|(_, t)| *t == want)
+        .unwrap_or_else(|| panic!("no {want:?} on the frame"));
+    let (x, y) = (r.x + (r.w / 2) as i32, r.y + (r.h / 2) as i32);
+    let g = crate::input::Gesture::Tap(x, y);
+    let target = crate::view::resolve(&s.view, s.frame.as_ref(), s.controls_shown(), g);
+    assert_eq!(
+        target.as_ref(),
+        Some(&want),
+        "the tap resolves to the target"
+    );
+    let req = s.on_tap(target.as_ref(), Instant::now(), now_secs(), no_drain);
+    s.render(now_secs());
+    req
+}
+
+/// Type `text` key by key.
+pub(super) fn type_text(s: &mut Session, text: &str) {
+    for c in text.chars() {
+        press(s, Target::Key(c));
+    }
+}
+
+/// The reading and book targets of the rows on the search frame, in order.
+pub(super) fn result_targets(s: &Session) -> Vec<Target> {
+    s.frame
+        .iter()
+        .flat_map(|f| f.targets.iter())
+        .filter(|(_, t)| {
+            matches!(
+                t,
+                Target::ReadingRow(_) | Target::OpenBook(_) | Target::Book(_)
+            )
+        })
+        .map(|(_, t)| t.clone())
+        .collect()
+}

@@ -50,6 +50,7 @@ impl Session {
         }
         let origin = match &self.view {
             View::Index { page, .. } => Origin::Index(*page),
+            View::Search { .. } => Origin::Search,
             _ => Origin::Dashboard,
         };
         self.store.touch(&id);

@@ -86,7 +86,10 @@ impl Session {
                     // A row tapped on the dashboard opens too (the view is still the dashboard).
                     if let (
                         Some((item, images)),
-                        View::Dashboard | View::Index { .. } | View::Item { .. },
+                        View::Dashboard
+                        | View::Index { .. }
+                        | View::Item { .. }
+                        | View::Search { .. },
                     ) = (item, &self.view)
                     {
                         self.open_item(item, images);
@@ -106,7 +109,10 @@ impl Session {
                     let loaded = if ok { self.store.load_book(&id) } else { None };
                     match loaded {
                         Some((book, rev))
-                            if matches!(self.view, View::Dashboard | View::Index { .. }) =>
+                            if matches!(
+                                self.view,
+                                View::Dashboard | View::Index { .. } | View::Search { .. }
+                            ) =>
                         {
                             if self.start_book(book, rev) {
                                 self.book_hints(&mut req);

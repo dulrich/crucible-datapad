@@ -107,6 +107,9 @@ pub enum Draw {
     /// A show or hide of the reader controls: render, then a partial of only the pixels that
     /// differ (no whole-page flash), then the touch quiet window (see `Session::overlay_quiet`).
     Overlay,
+    /// A search keystroke or results page: render, then a gray partial of only the search rects
+    /// (the query row and the results area), no whole-frame flash.
+    Search,
     /// The scheduler's tick redraw, as the policy decided it: the whole frame, or (`dynamic`) only
     /// the frame's dynamic rects (the minute clock partial).
     Tick { wave: Wave, dynamic: bool },
@@ -183,6 +186,11 @@ pub struct Session {
     pub controls: bool,
     /// The tap being handled changed `controls`: its redraw is a [`Draw::Overlay`].
     overlay_draw: bool,
+    /// The search view's memory (in memory only): the last query, its page and the view it was
+    /// opened from, and the row set snapshot the frame and the hit map both come from.
+    search: feeds::Search,
+    /// The tap being handled edited the search query or page: its redraw is a [`Draw::Search`].
+    search_draw: bool,
     /// The id of an uncached prev/next open waiting on its fetch: the deferred open follows the
     /// after-nav setting (a list tap or a cancelled fetch clears it, then the open starts hidden).
     pending_nav: Option<String>,
@@ -272,6 +280,8 @@ impl Session {
             overlay_quiet: None,
             controls: false,
             overlay_draw: false,
+            search: feeds::Search::default(),
+            search_draw: false,
             pending_nav: None,
             power_quiet: None,
             power_redraw: false,
@@ -443,6 +453,10 @@ impl Session {
                     &|_| None,
                 )
             }
+            View::Search { query, page, .. } => {
+                let (query, page) = (query.clone(), *page);
+                self.search_frame(&query, page, now)
+            }
             View::Item { .. } | View::Book { .. } => {
                 match self.settle().and_then(|_| self.reading_frame(now)) {
                     Some(f) => f,
@@ -461,6 +475,9 @@ impl Session {
         // The page is clamped here, where the page count is known: a remembered page opens
         // unclamped (`open_item`) and lands on the last page when the item got shorter.
         self.view.clamp_page(frame.pages);
+        if let View::Search { query, page, from } = &self.view {
+            self.search.remember(query, *page, from);
+        }
         if let View::Index { queue, page } = &self.view {
             if *queue == QueueId::Bookshelf {
                 self.shelf_page = *page;
@@ -546,7 +563,14 @@ impl Session {
                 Some((Target::ShowControls | Target::HideControls, _))
             )
         });
-        if plain && !is_stale(self.turn_quiet, at) {
+        // Search keys are not page input: the quiet window never drops their highlight.
+        let key = self.frame.as_ref().is_some_and(|f| {
+            matches!(
+                ui::hit(f, x, y),
+                Some((Target::Key(_) | Target::KeyBackspace | Target::KeyClear, _))
+            )
+        });
+        if plain && (key || !is_stale(self.turn_quiet, at)) {
             req.draws.push(Draw::Highlight(x, y));
         }
         req

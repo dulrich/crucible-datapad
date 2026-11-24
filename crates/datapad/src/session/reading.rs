@@ -351,6 +351,8 @@ impl Session {
         let (queue, origin) = match &self.view {
             View::Index { queue, page } => (*queue, Origin::Index(*page)),
             View::Item { queue, origin, .. } => (*queue, *origin),
+            // A search row opens under the queue its row showed (prev/next walks that queue).
+            View::Search { .. } => (self.search_queue_of(&item.id), Origin::Search),
             _ => (self.queue_tab, Origin::Dashboard),
         };
         // Next/prev leaves the open item (a book cannot be open under an item view).

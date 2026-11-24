@@ -10,11 +10,147 @@ use screen::Orientation;
 use std::collections::HashSet;
 use ui::{
     Astro, BarNav, CardId, Daily, DashboardInput, DeviceStatus, Feed, Forecast, Frame, IndexMarks,
-    QueueId, RateLimits, ReadingIndex, SettingsInput, Target, AUTO_AWAY_CHOICES_MIN,
-    REFRESH_CHOICES_MIN,
+    QueueId, RateLimits, ReadingIndex, SearchHit, SearchRow, SettingsInput, Target,
+    AUTO_AWAY_CHOICES_MIN, REFRESH_CHOICES_MIN,
 };
 
+/// The search view's memory: the last query, page and origin (kept in the session, in memory
+/// only, so reopening search shows them again) and the row set of the current search view.
+#[derive(Debug, Default)]
+pub(super) struct Search {
+    query: String,
+    page: usize,
+    from: Option<View>,
+    /// Every searchable row, read once when the view opens (`None` = rebuild on the next render).
+    /// The frame and the hit map both come from this one snapshot; a refresh or a Bookshelf read
+    /// that lands while search is open changes nothing here until search is reopened.
+    rows: Option<Vec<SearchRow>>,
+}
+
+impl Search {
+    /// Remember the view as rendered (its page is clamped by then).
+    pub(super) fn remember(&mut self, query: &str, page: usize, from: &View) {
+        self.query = query.to_string();
+        self.page = page;
+        self.from = Some(from.clone());
+    }
+}
+
+/// Whether `c` is a key the search keyboard produces (a-z, 0-9, space).
+fn is_search_key(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || c == ' '
+}
+
 impl Session {
+    /// Open the search view over `from` (the dashboard or a list), at the remembered query and
+    /// page; the row set is read again on the next render.
+    pub(super) fn open_search(&mut self, from: View) {
+        self.search.rows = None;
+        self.view = View::Search {
+            query: self.search.query.clone(),
+            page: self.search.page,
+            from: Box::new(from),
+        };
+        self.policy.view_changed();
+    }
+
+    /// Back to the search view from a reader opened off it: the remembered query and page, the
+    /// origin it was first opened from, the row set read again.
+    pub(super) fn back_to_search(&mut self) {
+        let from = self.search.from.clone().unwrap_or(View::Dashboard);
+        self.open_search(from);
+    }
+
+    /// A search key or page edit of the view on screen: `true` when something changed (the page
+    /// resets to 0 on a query edit).
+    pub(super) fn search_key(&mut self, t: &Target) -> bool {
+        let View::Search { query, page, .. } = &mut self.view else {
+            return false;
+        };
+        let before = query.clone();
+        match t {
+            Target::Key(c) if is_search_key(*c) => query.push(*c),
+            Target::KeyBackspace => {
+                query.pop();
+            }
+            Target::KeyClear => query.clear(),
+            _ => return false,
+        }
+        if *query == before {
+            return false;
+        }
+        *page = 0;
+        true
+    }
+
+    /// The queue the search row for reading item `id` showed (the first row of the snapshot with
+    /// that id; the dashboard's selected tab when the id is not in it).
+    pub(super) fn search_queue_of(&self, id: &str) -> QueueId {
+        let rows = self.search.rows.as_deref().unwrap_or(&[]);
+        ui::search_row_queue(rows, &Target::ReadingRow(id.to_string())).unwrap_or(self.queue_tab)
+    }
+
+    /// The frame of the search view: the snapshot rows that match `query`, page `page`.
+    pub(super) fn search_frame(&mut self, query: &str, page: usize, now: u64) -> Frame {
+        if self.search.rows.is_none() {
+            self.search.rows = Some(self.search_rows(now));
+        }
+        let all = self.search.rows.as_deref().unwrap_or(&[]);
+        let hits: Vec<SearchRow> = all
+            .iter()
+            .filter(|r| {
+                let by = r.byline.as_deref().unwrap_or("");
+                ui::search_match(query, &[&r.title, by])
+            })
+            .cloned()
+            .collect();
+        ui::search_view(
+            &self.fonts,
+            query,
+            &hits,
+            page,
+            self.orientation,
+            self.light.selected(),
+        )
+    }
+
+    /// Every searchable row, in order: the reading queue items (Today, Works, Backlog; one that is
+    /// in several queues once, under the first), then the Bookshelf rows. Read marks are applied.
+    fn search_rows(&self, now: u64) -> Vec<SearchRow> {
+        let read = self.read_set();
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        if let Some(idx) = self.reading_feed(now).value() {
+            for queue in [QueueId::Today, QueueId::Works, QueueId::Backlog] {
+                for e in ui::queue_entries(idx, queue) {
+                    if seen.insert(e.id.clone()) {
+                        rows.push(SearchRow {
+                            title: e.title.clone(),
+                            byline: e.publication.clone(),
+                            hit: SearchHit::Reading {
+                                id: e.id.clone(),
+                                queue,
+                            },
+                            read: read.contains(&e.id),
+                        });
+                    }
+                }
+            }
+        }
+        for b in &self.books {
+            rows.push(SearchRow {
+                title: b.title.clone(),
+                byline: b.author.clone(),
+                hit: match &b.book {
+                    Some(id) => SearchHit::OpenBook(id.clone()),
+                    None => SearchHit::Book(b.path.clone()),
+                },
+                read: false,
+            });
+        }
+        rows
+    }
+
     /// The feed refresh interval in force (Settings override, else `config.json`).
     pub fn refresh_secs(&self) -> u64 {
         self.prefs.refresh_secs(&self.cfg)

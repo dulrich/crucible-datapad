@@ -36,6 +36,7 @@ impl Session {
             return req;
         }
         self.overlay_draw = false;
+        self.search_draw = false;
         // Any tap abandons a pending uncached open (a row tap below may set a new one).
         let abandoned = self.pending.take();
         self.pending_nav = None;
@@ -54,6 +55,7 @@ impl Session {
                     View::Dashboard => self.tap_dashboard(t, t_down, now, &mut req, drain),
                     View::Item { .. } => self.tap_item(t, t_down, now, &mut req, drain),
                     View::Book { .. } => self.tap_book(t, t_down, drain),
+                    View::Search { .. } => self.tap_search(t),
                     View::Toc { .. } => self.tap_toc(t, t_down, now, &mut req, drain),
                     View::Note { .. } => self.tap_note(t, t_down, now, &mut req, drain),
                     View::Index { .. } | View::Settings { .. } => {
@@ -71,6 +73,8 @@ impl Session {
         }
         if let (Some(_), true) = (draw, self.overlay_draw) {
             req.draws.push(Draw::Overlay);
+        } else if let (Some(_), true) = (draw, self.search_draw) {
+            req.draws.push(Draw::Search);
         } else if let Some((wave, turned)) = draw {
             req.draws.push(Draw::Whole {
                 wave,
@@ -117,6 +121,11 @@ impl Session {
             }
             Target::Light(_) | Target::AwayMode(_) => None,
             Target::Rotate => Some((self.rotate(), false)),
+            // The strip's magnifier (dashboard) or a list's page label opens search.
+            Target::Search if matches!(self.view, View::Dashboard | View::Index { .. }) => {
+                self.open_search(self.view.clone());
+                Some((Wave::Nav, false))
+            }
             Target::Set(s) => nav(self.apply(*s)),
             Target::ReadingRow(id) => nav(self.open_row(id, req)),
             Target::OpenBook(id) => nav(self.open_book(id, req)),
@@ -233,6 +242,25 @@ impl Session {
         Some((Wave::Nav, false))
     }
 
+    /// The search view: a key edits the query and a page tap or swipe turns the results page; both
+    /// redraw only the search rects (a gray partial, [`Draw::Search`]) and are not subject to the
+    /// page-turn quiet window. The rest (Home, Back, Settings) is the view's navigation.
+    fn tap_search(&mut self, t: &Target) -> Redraw {
+        if matches!(t, Target::Key(_) | Target::KeyBackspace | Target::KeyClear) {
+            if !self.search_key(t) {
+                return None;
+            }
+            self.search_draw = true;
+            return Some((Wave::Nav, false));
+        }
+        if let Some(p) = self.view.turned_page(t, self.pages()) {
+            self.view.set_page(p);
+            self.search_draw = true;
+            return Some((Wave::Nav, false));
+        }
+        self.tap_navigate(t)
+    }
+
     /// An open item: its read mark and Back (to the page of the queue's index that holds it).
     fn tap_item(
         &mut self,
@@ -261,15 +289,19 @@ impl Session {
             Target::List => {
                 let (id, origin, queue) = (item.id.clone(), *origin, *queue);
                 let from = match origin {
-                    Origin::Dashboard => 0,
+                    Origin::Dashboard | Origin::Search => 0,
                     Origin::Index(p) => p,
                 };
                 self.leave_reading();
-                self.view = View::Index {
-                    queue,
-                    page: self.list_page_of(queue, &id, from, now),
-                };
-                self.policy.view_changed();
+                if origin == Origin::Search {
+                    self.back_to_search();
+                } else {
+                    self.view = View::Index {
+                        queue,
+                        page: self.list_page_of(queue, &id, from, now),
+                    };
+                    self.policy.view_changed();
+                }
             }
             Target::MarkRead => {
                 let mut o = net::lock(&self.outbox);
@@ -288,14 +320,20 @@ impl Session {
                 // opened from (next/prev), so find its page in the queue's current index.
                 let (id, origin, queue) = (item.id.clone(), *origin, *queue);
                 self.leave_reading();
-                self.view = match origin {
-                    Origin::Dashboard => View::Dashboard,
-                    Origin::Index(from) => View::Index {
-                        queue,
-                        page: self.index_page_of(queue, &id, from, now),
-                    },
-                };
-                self.policy.view_changed();
+                match origin {
+                    Origin::Search => self.back_to_search(),
+                    Origin::Dashboard => {
+                        self.view = View::Dashboard;
+                        self.policy.view_changed();
+                    }
+                    Origin::Index(from) => {
+                        self.view = View::Index {
+                            queue,
+                            page: self.index_page_of(queue, &id, from, now),
+                        };
+                        self.policy.view_changed();
+                    }
+                }
             }
             _ => return self.tap_paged(t, t_down, now, req, drain),
         }
@@ -334,6 +372,10 @@ impl Session {
                 self.close_book();
                 // Opening moved the book to the top of the shelf: resolve its row now.
                 self.rejoin();
+                if origin == Origin::Search {
+                    self.back_to_search();
+                    return Some((Wave::Nav, false));
+                }
                 let page = ui::bookshelf_index_page_of(
                     &self.fonts,
                     &self.books,
@@ -341,7 +383,7 @@ impl Session {
                     &book_id,
                 )
                 .unwrap_or_else(|| match origin {
-                    Origin::Dashboard => 0,
+                    Origin::Dashboard | Origin::Search => 0,
                     Origin::Index(p) => {
                         p.min(self.index_frame(QueueId::Bookshelf, 0, 0).pages.max(1) - 1)
                     }
@@ -383,6 +425,12 @@ impl Session {
             Target::Note(id) => return self.open_note(id),
             Target::Back => {
                 self.leave_reading();
+                if origin == Origin::Search {
+                    self.close_book();
+                    self.rejoin();
+                    self.back_to_search();
+                    return Some((Wave::Nav, false));
+                }
                 let v = self.view.navigate(&Target::Back, 1)?;
                 self.close_book();
                 self.rejoin();
