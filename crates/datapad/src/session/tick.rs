@@ -6,7 +6,6 @@ use crate::config::AwayMode;
 use crate::logf;
 use crate::sched::{Tick, Wave};
 use crate::session::{Draw, NetCmd, Req, Session};
-use crate::sysops::POWERD;
 use crate::view::View;
 use std::time::Instant;
 
@@ -64,7 +63,7 @@ impl Session {
     /// the away draw (see [`Session::away_drawn`]).
     fn toggle_away(&mut self, now: u64, by_press: bool) -> Req {
         let mut req = Req::default();
-        let step = self.light.power(self.ops.as_mut());
+        let step = self.light.power(self.fx.as_mut(), self.ops.as_mut());
         if self.light.away() {
             req.net.push(NetCmd::DropPrefetch);
         }
@@ -215,11 +214,8 @@ impl Session {
             logf!("suspend gap detected; full redraw");
         }
         if plan.refresh_feeds {
-            self.battery = self
-                .ops
-                .lipc_get(POWERD, "battLevel")
-                .ok()
-                .and_then(|v| v.trim().parse().ok());
+            // The status line shows the last known level; the fresh read lands as an `FxDone`.
+            self.request_battery();
             self.start_refresh(&mut req);
         }
         if let Some(due) = plan.due {
@@ -309,12 +305,13 @@ mod tests {
         s.power_quiet = Some(Instant::now()); // the away draw, as `apply` sets it
         let mut z = Suspender::new(true);
         let t0 = Instant::now();
-        z.track(s.ops.as_mut(), s.light.away(), t0, 0);
+        z.track(s.light.away(), t0, 0, s.battery);
         // The driver reads unloaded: seen once, then asleep after the teardown margin.
         let seen = t0 + AWAY_GRACE;
-        assert!(!z.step(s.ops.as_mut(), true, true, seen, &|| 0, &|| {}));
+        assert!(!z.step(s.ops.as_mut(), true, true, true, seen, &|| 0, &|| {}));
         assert!(z.step(
             s.ops.as_mut(),
+            true,
             true,
             true,
             seen + DRIVER_MARGIN,
@@ -325,9 +322,10 @@ mod tests {
         assert!(!is_stale(s.power_quiet, press), "the wake press is fresh");
         s.on_power(0);
         assert!(!s.light.away(), "one press exits away");
-        z.track(s.ops.as_mut(), s.light.away(), press, 0);
+        z.track(s.light.away(), press, 0, s.battery);
         assert!(!z.step(
             s.ops.as_mut(),
+            true,
             true,
             true,
             press + AWAY_GRACE,

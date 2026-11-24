@@ -2,6 +2,7 @@
 //! clamped levels, the selected segment and the power-key away state.
 
 use crate::config::clamp_levels;
+use crate::effects::Effects;
 use crate::logf;
 use crate::sched::{power_press, AwayStep};
 use crate::sysops::{self, SystemOps, POWERD};
@@ -52,30 +53,41 @@ impl Light {
         self.levels[self.selected as usize]
     }
 
-    /// Apply the selected level (level 0, the dark preset, is fully off, like away).
-    pub fn apply(&self, ops: &mut dyn SystemOps) {
-        sysops::apply_away_light(ops, self.ok, false, self.level());
+    /// Apply the selected level (level 0, the dark preset, is fully off, like away): submitted to
+    /// `fx`, which returns at once on the worker.
+    pub fn apply(&self, fx: &mut dyn Effects, ops: &mut dyn SystemOps) {
+        self.submit(fx, ops, false, self.level());
     }
 
     /// Select segment `i` (0..=2) and apply it.
-    pub fn select(&mut self, ops: &mut dyn SystemOps, i: u8) {
+    pub fn select(&mut self, fx: &mut dyn Effects, ops: &mut dyn SystemOps, i: u8) {
         self.selected = i.min(2);
-        self.apply(ops);
+        self.apply(fx, ops);
     }
 
     /// A power-key press: toggle away, apply the step's light; the caller draws/logs.
-    pub fn power(&mut self, ops: &mut dyn SystemOps) -> AwayStep {
+    pub fn power(&mut self, fx: &mut dyn Effects, ops: &mut dyn SystemOps) -> AwayStep {
         let step = power_press(self.away, self.level());
         self.away = step.away;
         logf!("power key: {}", if self.away { "away" } else { "back" });
-        sysops::apply_away_light(ops, self.ok, self.away, step.light);
+        self.submit(fx, ops, self.away, step.light);
         step
+    }
+
+    /// Without a valid snapshot light control is off: nothing is written.
+    fn submit(&self, fx: &mut dyn Effects, ops: &mut dyn SystemOps, away: bool, level: u8) {
+        if !self.ok {
+            logf!("light {level}: skipped (no valid snapshot, control off)");
+            return;
+        }
+        fx.light(ops, away, level);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::effects::Inline;
     use crate::sysops::tests::Fake;
 
     #[test]
@@ -87,9 +99,9 @@ mod tests {
         let mut l = Light::new(&mut ops, true, [0, 12, 30], 1);
         assert_eq!(l.levels, [0, 12, 20]);
         ops.calls.clear();
-        assert!(l.power(&mut ops).draw_away);
+        assert!(l.power(&mut Inline, &mut ops).draw_away);
         assert!(l.away());
-        assert!(!l.power(&mut ops).draw_away);
+        assert!(!l.power(&mut Inline, &mut ops).draw_away);
         assert!(!l.away());
         assert_eq!(
             ops.calls,
@@ -101,7 +113,7 @@ mod tests {
         );
         let mut off = Light::new(&mut ops, false, [0, 12, 30], 0);
         ops.calls.clear();
-        off.select(&mut ops, 2);
+        off.select(&mut Inline, &mut ops, 2);
         assert_eq!(off.selected(), 2);
         assert!(ops.calls.is_empty(), "control off writes nothing");
     }

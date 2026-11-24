@@ -1550,3 +1550,32 @@ fn late_image_reflow_keeps_the_shown_state_and_the_text_position() {
     assert!(has_target(s, &Target::HideControls));
     assert_eq!(at(s).1, sec_layout(s).page_of(b, c), "text did not move");
 }
+
+#[test]
+fn a_slow_light_write_does_not_delay_the_next_tap() {
+    use crate::effects::tests::kit;
+    use std::time::Duration;
+    let mut t = session("slowlight");
+    let s = &mut t.s;
+    let k = kit();
+    s.fx = Box::new(k.w);
+    // The first light write blocks on the gate; the second tap is handled while it is in flight.
+    tap(s, Target::Light(2));
+    assert!(k.started.recv_timeout(Duration::from_secs(5)).is_ok());
+    tap(s, Target::Light(0));
+    assert_eq!(s.light.selected(), 0, "the second tap was handled");
+    assert!(!s.fx.light_idle(), "its write is pending");
+    k.release.send(()).unwrap();
+    k.release.send(()).unwrap();
+    for _ in 0..2 {
+        let d = k.done.recv_timeout(Duration::from_secs(5)).unwrap();
+        s.on_fx(d);
+    }
+    assert!(s.fx.light_idle());
+    s.fx.close();
+    let calls = k.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls[calls.len() - 2..],
+        ["set flIntensity 0", "backlight off"]
+    );
+}

@@ -101,7 +101,7 @@ impl Session {
                 None
             }
             Target::Light(i) if *i <= 2 => {
-                self.light.select(self.ops.as_mut(), *i);
+                self.light.select(self.fx.as_mut(), self.ops.as_mut(), *i);
                 self.persist();
                 Some((Wave::Nav, false))
             }

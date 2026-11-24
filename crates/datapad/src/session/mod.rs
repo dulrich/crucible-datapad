@@ -16,6 +16,7 @@ mod tick;
 use crate::books;
 use crate::books::BookStore;
 use crate::config::{AwayMode, Config};
+use crate::effects::{self, Effects, FxDone, Inline};
 use crate::event_loop::After;
 use crate::light::Light;
 use crate::logf;
@@ -131,6 +132,9 @@ pub struct Session {
     pub orientation: Orientation,
     pub light: Light,
     pub ops: Box<dyn SystemOps>,
+    /// Light writes and battery reads: the effects worker in the session, [`Inline`] until
+    /// the event loop installs it (and in tests).
+    pub fx: Box<dyn Effects>,
     /// Mark-read outbox, shared with the network worker.
     pub outbox: Arc<Mutex<Outbox>>,
     /// A Refresh is queued or running.
@@ -242,6 +246,7 @@ impl Session {
             orientation: state.orientation,
             light,
             ops,
+            fx: Box::new(Inline),
             outbox,
             busy: false,
             pending: None,
@@ -423,6 +428,21 @@ impl Session {
             }
         }
         self.frame = Some(frame);
+    }
+
+    /// An effects result: log a light write, or take a fresh battery level.
+    pub fn on_fx(&mut self, d: FxDone) {
+        match d {
+            FxDone::Light(r) => effects::log_light(&r),
+            FxDone::Battery(b) => self.battery = b,
+        }
+    }
+
+    /// Ask for a fresh battery level; [`Session::battery`] keeps the last known one until it lands.
+    pub fn request_battery(&mut self) {
+        if let Some(b) = self.fx.battery(self.ops.as_mut()) {
+            self.battery = b;
+        }
     }
 
     /// The session is ending: persist the open item's or book's anchor with the rest of the state

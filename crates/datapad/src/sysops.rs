@@ -124,16 +124,8 @@ pub fn apply_away_light(ops: &mut dyn SystemOps, ok: bool, away: bool, level: u8
         logf!("light {level}: skipped (no valid snapshot, control off)");
         return;
     }
-    match ops.lipc_set(POWERD, "flIntensity", &level.to_string()) {
-        Ok(()) => logf!("light: flIntensity {level}"),
-        Err(e) => logf!("light: flIntensity {level} FAILED: {e}"),
-    }
-    if away || level == 0 {
-        match ops.backlight_off() {
-            Ok(()) => logf!("light: backlight off (sysfs)"),
-            Err(e) => logf!("light: backlight off FAILED: {e}"),
-        }
-    }
+    // The synchronous path ([`crate::effects::Inline`]); the session's worker uses the same write.
+    crate::effects::log_light(&crate::effects::write_light(ops, away, level));
 }
 
 /// Takeover, pinned order: remove any stale light snapshot → pillow disable → STOP awesome → [STOP volumd]

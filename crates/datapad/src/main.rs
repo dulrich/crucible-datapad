@@ -7,6 +7,7 @@ mod clock;
 mod coalesce;
 mod config;
 mod display;
+mod effects;
 mod event_loop;
 mod input;
 mod lifecycle;

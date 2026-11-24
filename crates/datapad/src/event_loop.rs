@@ -15,6 +15,7 @@ use screen::{Rect, Screen, UpdateMode, Waveform};
 use crate::coalesce;
 use crate::config::{self, Config};
 use crate::display::{self, invert_outline, ms_since, target_rect, Display, Timing, HIGHLIGHT_PX};
+use crate::effects::{self, FxDone};
 use crate::input::{is_power_press, Gesture, Recogniser};
 use crate::lifecycle::{self, beat, STOP};
 use crate::light::Light;
@@ -43,6 +44,8 @@ enum In {
     UsbLink(bool),
     /// A charger edge (present true, absent false).
     PowerSource(bool),
+    /// An effects worker result (a light write, a battery read).
+    Fx(FxDone),
 }
 
 fn input_thread(tx: mpsc::Sender<(Instant, In)>) {
@@ -103,6 +106,7 @@ enum Held {
     Net(NetDone),
     UsbLink(bool),
     PowerSource(bool),
+    Fx(FxDone),
 }
 
 /// A power press made before the last power-caused whole-frame redraw (away entry or exit) finished
@@ -299,6 +303,8 @@ const USB_JOIN_BOUND: Duration = Duration::from_secs(3);
 /// process), then a bounded net shutdown that never leaves a window's Wi-Fi on; the caller returns the
 /// normal exit code so `run()` restores and `finish()`es.
 fn usb_hand_back(s: &mut Session, net: &mut NetHandle) -> i32 {
+    // The light worker stops before the marker and the restore (it writes nothing under `/mnt/us`).
+    s.fx.close();
     // The open item's page goes into state.json before the marker (nothing writes after it).
     s.on_exit();
     if let Err(e) = lifecycle::mark_handback() {
@@ -338,6 +344,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
     let linger = Duration::from_secs(cfg.net_linger_secs);
     // Owned here: dropped (cancel + join, so Wi-Fi is restored) on every return from session(),
     // before run() calls finish().
+    let fx_tx = Mutex::new(tx.clone());
     let tx = Mutex::new(tx);
     let mut net = NetHandle::spawn(
         DeviceNet {
@@ -369,6 +376,12 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         outbox,
         state_path(),
     );
+    // Light writes and battery reads leave the main loop (closed before every restore).
+    s.fx = Box::new(effects::Worker::spawn(RealOps, move |d| {
+        let _ = net::lock(&fx_tx).send((Instant::now(), In::Fx(d)));
+    }));
+    // The first battery read stays on the main loop; later ones go through the worker.
+    s.battery = effects::read_battery(s.ops.as_mut());
     s.power_key_live = power_key_live;
     let powered = usb::charger_present();
     s.seed_power(powered, 0.0);
@@ -378,7 +391,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         s.auto_away_min(),
         if power_key_live { "live" } else { "not live" }
     );
-    s.light.apply(s.ops.as_mut());
+    s.light.apply(s.fx.as_mut(), s.ops.as_mut());
     // First paint from the file cache, before the scheduler's first tick brings Wi-Fi up for the
     // initial refresh (which then redraws): the dashboard appears in ~1 s, not after the fetches.
     s.render(now_secs());
@@ -397,6 +410,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         if STOP.load(Ordering::SeqCst) {
             logf!("signal received, exiting");
             s.on_exit();
+            s.fx.close();
             return (0, After::None);
         }
         let timeout = if rec.is_down() {
@@ -407,6 +421,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         let mut gesture = None;
         let mut power = false;
         let mut net_done = None;
+        let mut fx_done = None;
         let mut usb_edge = None;
         let mut power_edge = None;
         let mut ev_at = Instant::now();
@@ -423,6 +438,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                 Held::Net(d) => net_done = Some(d),
                 Held::UsbLink(o) => usb_edge = Some(o),
                 Held::PowerSource(p) => power_edge = Some(p),
+                Held::Fx(d) => fx_done = Some(d),
             }
         } else if input_alive {
             match rx.recv_timeout(timeout) {
@@ -440,6 +456,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                 // Returns below before the suspend point, so it also pre-empts a re-suspend.
                 Ok((_, In::UsbLink(o))) => usb_edge = Some(o),
                 Ok((_, In::PowerSource(p))) => power_edge = Some(p),
+                Ok((_, In::Fx(d))) => fx_done = Some(d),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     timed_out = true;
                 }
@@ -488,6 +505,9 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
             let req = s.on_power(now);
             apply(&mut s, &mut disp, &net, req);
         }
+        if let Some(d) = fx_done {
+            s.on_fx(d);
+        }
         if let Some(d) = net_done {
             let req = s.on_net(d);
             apply(&mut s, &mut disp, &net, req);
@@ -497,6 +517,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
             Some(Gesture::Exit) => {
                 logf!("exit gesture");
                 s.on_exit();
+                s.fx.close();
                 return (0, After::None);
             }
             Some(g) if s.light.away() => logf!("away: ignoring {g:?}"),
@@ -541,6 +562,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                             In::Net(d) => coalesce::Step::Barrier(Held::Net(d)),
                             In::UsbLink(o) => coalesce::Step::Barrier(Held::UsbLink(o)),
                             In::PowerSource(p) => coalesce::Step::Barrier(Held::PowerSource(p)),
+                            In::Fx(d) => coalesce::Step::Barrier(Held::Fx(d)),
                         },
                     );
                     held = dr.barrier;
@@ -556,6 +578,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                     After::None => {}
                     After::Exit => {
                         s.on_exit();
+                        s.fx.close();
                         return (0, After::None);
                     }
                     After::UsbRelaunch => {
@@ -564,6 +587,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                     }
                     After::OpenBook(path) => {
                         s.on_exit();
+                        s.fx.close();
                         // The open happens in run() after finish(); the net worker joins here first.
                         logf!(
                             "bookshelf: ending the session to open {path}; joining the net worker"
@@ -609,12 +633,15 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         // variant (e.g. a USB plug) arriving after a resume pre-empts the re-suspend: the receive
         // then does not time out.
         sleeper.set_enabled(s.suspend_enabled());
-        sleeper.track(s.ops.as_mut(), s.light.away(), Instant::now(), now_secs());
+        if sleeper.track(s.light.away(), Instant::now(), now_secs(), s.battery) {
+            s.request_battery();
+        }
         let quiet = timed_out && held.is_none() && !rec.is_down() && gesture.is_none() && !power;
         if sleeper.step(
             s.ops.as_mut(),
             quiet,
             net.idle(),
+            s.fx.light_idle(),
             Instant::now(),
             &now_secs,
             &beat,

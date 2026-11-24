@@ -319,6 +319,8 @@ pub fn run() -> i32 {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         logf!("PANIC: {info}");
+        // The light worker stops before the restore (no wait when it is the panicking thread).
+        crate::effects::close_for_panic(std::time::Duration::from_secs(5));
         finish();
         prev(info);
     }));
