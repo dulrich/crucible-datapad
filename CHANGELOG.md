@@ -4,6 +4,18 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.12.2 — 2026-11-23
+
+Clean quote text on the away screen, and internal restructuring from a code review.
+
+- datapad-feed: away quotes are served as plain text. Emphasis marks, links and invisible characters are removed from the quote, the name and the source; line breaks between a quote's paragraphs are kept.
+- datapad-feed: the day's quotes no longer change when a note is added during the day. The selection is held in memory, so a restart of the exporter may pick again.
+- datapad-feed: quote notes are found by one walker. A directory under `daily/day` whose name is not a date is ignored, and so is a link that leads outside the vault.
+- datapad-feed: `serve` polls the Fleet endpoint only when `--fleet-url` is given. There is no default URL; without the flag `/fleet.json` answers 503.
+- datapad: `state.json` no longer reads or writes the old `pages` key. Reading positions are unchanged.
+- all binaries: `--build` and `--version` end in `-dirty` after a rebuild when any tracked file is modified, not only when the change is staged.
+- No other change in behaviour: the event loop, tap handling, list and strip drawing and the test goldens were restructured.
+
 ## 0.12.1 — 2026-11-23
 
 Search fixes from the 0.12.0 device check.
