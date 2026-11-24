@@ -4,6 +4,10 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.11.1 — 2026-11-23
+
+- datapad: a cable plugged in within 2 minutes of the last refresh no longer starts another one (a replug used to refresh twice). The 2-minute rule is the same one Home uses, and it also covers a plug made while away.
+
 ## 0.11.0 — 2026-11-23
 
 Power-aware session.

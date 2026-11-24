@@ -16,7 +16,7 @@ const IMAGE_RECHECK_SECS: u64 = 5;
 /// The scheduler's refresh interval while a charger is present.
 pub const POWERED_REFRESH_SECS: u64 = 300;
 
-/// Home onto the dashboard on power refreshes when the last refresh is older than this.
+/// A plug, or Home onto the dashboard on power, refreshes only when the last refresh is older than this.
 pub const HOME_REFRESH_AGE_SECS: u64 = 120;
 
 impl Session {
@@ -162,7 +162,7 @@ impl Session {
         } else if self.light.away() {
             self.plug_pending = true;
         } else {
-            self.power_refresh(now, &mut req);
+            self.stale_power_refresh(now, &mut req);
         }
         req
     }
@@ -171,11 +171,19 @@ impl Session {
     /// older than [`HOME_REFRESH_AGE_SECS`]. The Busy partial is dropped when the whole dashboard is
     /// redrawn anyway.
     pub(super) fn home_landed(&mut self, now: u64, req: &mut Req) {
+        if self.powered {
+            self.stale_power_refresh(now, req);
+        }
+    }
+
+    /// A power-logic refresh (plug, Home) only when the last refresh is older than
+    /// [`HOME_REFRESH_AGE_SECS`] or there was none yet: a replug or a Home right after a refresh starts none.
+    fn stale_power_refresh(&mut self, now: u64, req: &mut Req) {
         let stale = self
             .sched
             .refresh_age(now)
             .is_none_or(|a| a > HOME_REFRESH_AGE_SECS);
-        if self.powered && stale {
+        if stale {
             self.power_refresh(now, req);
         }
     }
@@ -192,10 +200,10 @@ impl Session {
             return self.toggle_away(now, false);
         }
         if self.plug_pending && !self.light.away() {
-            // A plug seen while away: its refresh runs on the first active tick, if still powered.
+            // A plug seen while away: its refresh runs on the first active tick, if still powered and stale.
             self.plug_pending = false;
             if self.powered {
-                self.power_refresh(now, &mut req);
+                self.stale_power_refresh(now, &mut req);
             }
         }
         let plan = self.sched.tick(Tick {
@@ -413,7 +421,7 @@ mod tests {
             base,
             "battery: the Settings interval"
         );
-        s.on_power_source(true, 1010, 10.0);
+        s.on_power_source(true, 1200, 200.0);
         s.busy = false;
         assert_eq!(s.sched_refresh_secs(), 300);
         assert_eq!(
@@ -421,21 +429,21 @@ mod tests {
             base,
             "staleness and Settings keep the real one"
         );
-        assert_eq!(refreshes(&s.on_tick(1309, 309.0)), 0);
+        assert_eq!(refreshes(&s.on_tick(1499, 499.0)), 0);
         assert_eq!(
-            refreshes(&s.on_tick(1310, 310.0)),
+            refreshes(&s.on_tick(1500, 500.0)),
             1,
             "5 min after the plug refresh"
         );
         s.busy = false;
-        s.on_power_source(false, 1320, 320.0);
+        s.on_power_source(false, 1510, 510.0);
         assert_eq!(s.sched_refresh_secs(), base);
         assert_eq!(
-            refreshes(&s.on_tick(1330, 330.0)),
+            refreshes(&s.on_tick(1520, 520.0)),
             0,
             "back on the long interval"
         );
-        assert_eq!(refreshes(&s.on_tick(1310 + base, 310.0 + base as f64)), 1);
+        assert_eq!(refreshes(&s.on_tick(1500 + base, 500.0 + base as f64)), 1);
     }
 
     #[test]
@@ -584,12 +592,40 @@ mod tests {
         );
         assert!(s.light.away(), "a plug never leaves or enters away");
         assert_eq!(refreshes(&s.on_tick(1011, 11.0)), 0, "still away");
-        s.on_power(1020); // the power key wakes
+        s.on_power(1200); // the power key wakes
         assert!(!s.light.away());
-        let r = s.on_tick(1021, 21.0);
+        let r = s.on_tick(1201, 201.0);
         assert_eq!(refreshes(&r), 1);
         s.busy = false;
-        assert_eq!(refreshes(&s.on_tick(1022, 22.0)), 0, "consumed once");
+        assert_eq!(refreshes(&s.on_tick(1202, 202.0)), 0, "consumed once");
+    }
+
+    #[test]
+    fn plug_while_away_skips_the_wake_refresh_when_fresh() {
+        let mut t = started("plugawayfresh");
+        let s = &mut t.s;
+        s.on_power(1005);
+        s.on_power_source(true, 1010, 10.0);
+        s.on_power(1020);
+        assert_eq!(
+            refreshes(&s.on_tick(1021, 21.0)),
+            0,
+            "21 s after the last refresh"
+        );
+    }
+
+    #[test]
+    fn replug_right_after_a_refresh_starts_none() {
+        let mut t = started("replug");
+        let s = &mut t.s;
+        assert_eq!(refreshes(&s.on_power_source(true, 1500, 500.0)), 1);
+        s.busy = false;
+        s.on_power_source(false, 1530, 530.0);
+        let r = s.on_power_source(true, 1540, 540.0);
+        assert_eq!(refreshes(&r), 0, "40 s after the plug refresh");
+        s.on_power_source(false, 1600, 600.0);
+        let r = s.on_power_source(true, 1621, 621.0);
+        assert_eq!(refreshes(&r), 1, "121 s after the plug refresh");
     }
 
     #[test]
