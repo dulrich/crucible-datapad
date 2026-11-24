@@ -4,6 +4,16 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.12.0 — 2026-11-23
+
+Responsive taps and title search.
+
+- datapad: a light tap redraws at once. The light is set on a worker thread and the latest level wins, so taps no longer queue behind a slow `lipc` call (one took about 4 s right after a plug). Battery reads use the same thread. The log has `light: flIntensity N in M ms` for every call.
+- datapad: the Bookshelf tab and list open at once with the rows already in memory. The `cc.db` read runs on its own thread and the list redraws only if the rows changed.
+- datapad: search. A magnifier in the top strip of the dashboard and of every list opens it, and so does a tap on a list's `page n / N` label. A drawn keyboard (a–z, 0–9, space, del, clear) filters the titles of reading-queue items and Bookshelf books on the device, with no Wi-Fi: every word typed must appear in the title, publication or author. A result opens as its list row does, and `list` in that note or book returns to the results. The query is kept while datapad runs.
+- datapad: in portrait the dashboard date shows the day and month only ("17 Nov"); the weekday no longer fits beside the magnifier.
+- datapad: the tap log line has `handled=` (tap handler start to end of render), and the state, outbox, `lru.json` and image-eviction writes log `in M ms`. These writes stay on the main loop.
+
 ## 0.11.1 — 2026-11-23
 
 - datapad: a cable plugged in within 2 minutes of the last refresh no longer starts another one (a replug used to refresh twice). The 2-minute rule is the same one Home uses, and it also covers a plug made while away.

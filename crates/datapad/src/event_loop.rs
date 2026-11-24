@@ -261,6 +261,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                 // The query row and the results area only. The results are antialiased gray text,
                 // so a gray partial (GL16, as the status line), never the 2-level DU.
                 s.render(now_secs());
+                shown.rendered = Some(Instant::now());
                 if let Some(f) = &s.frame {
                     for r in &f.dynamic {
                         shown.timing =
