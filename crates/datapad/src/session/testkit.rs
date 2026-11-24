@@ -1,6 +1,7 @@
 //! Shared fixtures for the session tests.
 
 use crate::books::BookStore;
+use crate::bookshelf::ShelfStart;
 use crate::config::Config;
 use crate::light::Light;
 use crate::net::{NetDone, Outbox};
@@ -15,6 +16,7 @@ use feeds::models::item_key;
 use screen::Orientation;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use ui::{Frame, ItemLayout, QueueId, ReadingItem, Target};
@@ -29,6 +31,18 @@ impl Session {
 pub(super) struct T {
     pub(super) s: Session,
     pub(super) dir: PathBuf,
+    /// How many times the session started a Bookshelf read (it never runs one here).
+    pub(super) shelf_starts: Arc<AtomicUsize>,
+}
+
+/// A recording Bookshelf starter: counts starts, runs nothing.
+struct RecordShelf(Arc<AtomicUsize>);
+
+impl ShelfStart for RecordShelf {
+    fn start(&mut self) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        true
+    }
 }
 
 impl Drop for T {
@@ -46,7 +60,7 @@ pub(super) fn session(tag: &str) -> T {
     let mut ops = Fake::default();
     let light = Light::new(&mut ops, true, cfg.light_levels, 1);
     let (outbox, _) = Outbox::load(&dir.join("outbox.json"));
-    let s = Session::new(
+    let mut s = Session::new(
         cfg,
         Cache::new(dir.join("cache")),
         &State::default(),
@@ -55,7 +69,13 @@ pub(super) fn session(tag: &str) -> T {
         Arc::new(Mutex::new(outbox)),
         dir.join("state.json"),
     );
-    T { s, dir }
+    let shelf_starts = Arc::new(AtomicUsize::new(0));
+    s.shelf = Box::new(RecordShelf(Arc::clone(&shelf_starts)));
+    T {
+        s,
+        dir,
+        shelf_starts,
+    }
 }
 
 /// A frame that only carries a page count (page-turn tests that never render).

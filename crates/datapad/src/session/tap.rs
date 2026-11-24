@@ -210,7 +210,7 @@ impl Session {
         if *q == self.queue_tab {
             // The selected tab (or its "open list" affordance) opens the list.
             if *q == QueueId::Bookshelf {
-                self.load_books();
+                self.request_shelf();
             }
             // A reading queue reopens on the page of its last-viewed top row (layout only);
             // an unlisted or absent memo lands on page 1. The Bookshelf reopens on its
@@ -274,8 +274,10 @@ impl Session {
             Target::MarkRead => {
                 let mut o = net::lock(&self.outbox);
                 let m = o.toggle(&item.id);
-                if let Err(e) = o.save() {
-                    logf!("outbox save: {e}");
+                let t = Instant::now();
+                match o.save() {
+                    Ok(()) => logf!("outbox saved in {} ms", t.elapsed().as_millis()),
+                    Err(e) => logf!("outbox save: {e}"),
                 }
                 drop(o);
                 logf!("mark-read {}: {m}", item.id);

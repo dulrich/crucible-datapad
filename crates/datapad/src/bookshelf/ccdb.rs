@@ -39,6 +39,16 @@ pub fn is_locked(err: &str) -> bool {
 
 /// `RealOps::books_query`: run the query read-only, falling back once (never a writable open).
 pub fn run_query() -> Result<String, String> {
+    let mut diag = Vec::new();
+    let r = run_query_diag(&mut diag);
+    for d in diag {
+        crate::logf!("{d}");
+    }
+    r
+}
+
+/// [`run_query`] without logging: the fallback note is pushed to `diag` for the caller to log.
+pub fn run_query_diag(diag: &mut Vec<String>) -> Result<String, String> {
     let once = |fallback: bool| {
         std::process::Command::new(SQLITE)
             .args(sqlite_args(fallback))
@@ -48,7 +58,7 @@ pub fn run_query() -> Result<String, String> {
     };
     let mut o = once(false)?;
     if readonly_rejected(o.status.success(), &String::from_utf8_lossy(&o.stderr)) {
-        crate::logf!("bookshelf: sqlite3 -readonly unsupported; retrying with mode=ro");
+        diag.push("bookshelf: sqlite3 -readonly unsupported; retrying with mode=ro".into());
         o = once(true)?;
     }
     if !o.status.success() {
@@ -132,19 +142,70 @@ pub fn load_with(
     ops: &mut dyn SystemOps,
     sleep: &mut dyn FnMut(Duration),
 ) -> Result<Vec<BookEntry>, String> {
+    let mut diag = Vec::new();
+    let r = load_diag(&mut |_| ops.books_query(), sleep, &mut diag);
+    for d in diag {
+        crate::logf!("{d}");
+    }
+    r
+}
+
+/// The retry loop without logging: `query` may push its own notes to the `diag` it is given, and
+/// each locked attempt adds one line.
+pub fn load_diag(
+    query: &mut dyn FnMut(&mut Vec<String>) -> Result<String, String>,
+    sleep: &mut dyn FnMut(Duration),
+    diag: &mut Vec<String>,
+) -> Result<Vec<BookEntry>, String> {
     let mut attempt = 1;
     loop {
-        match ops.books_query() {
+        match query(diag) {
             Ok(o) => return Ok(parse(&o)),
             Err(e) if is_locked(&e) && attempt < LOCK_ATTEMPTS => {
-                crate::logf!(
+                diag.push(format!(
                     "bookshelf: cc.db locked (attempt {attempt}/{LOCK_ATTEMPTS}): {e}; retrying"
-                );
+                ));
                 attempt += 1;
                 sleep(LOCK_RETRY_GAP);
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// One finished off-loop `cc.db` read: the rows (or the error) and the notes the thread kept for
+/// the main loop to log (the thread itself never logs or writes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelfResult {
+    pub rows: Result<Vec<BookEntry>, String>,
+    pub diag: Vec<String>,
+}
+
+/// The real read, run on the query thread: `sqlite3` with the lock retries.
+pub fn query_shelf() -> ShelfResult {
+    let mut diag = Vec::new();
+    let rows = load_diag(
+        &mut |d| run_query_diag(d),
+        &mut std::thread::sleep,
+        &mut diag,
+    );
+    ShelfResult { rows, diag }
+}
+
+/// Starts the off-loop read. The real starter spawns a short-lived named thread that sends its
+/// [`ShelfResult`] to the main loop; tests record the start instead.
+pub trait ShelfStart {
+    /// Start one read; `false` when it could not start (nothing will arrive).
+    fn start(&mut self) -> bool;
+}
+
+/// Starts nothing (a session before the event loop installs its starter).
+#[derive(Debug, Default)]
+pub struct NoShelf;
+
+impl ShelfStart for NoShelf {
+    fn start(&mut self) -> bool {
+        false
     }
 }
 
@@ -371,5 +432,31 @@ mod tests {
         assert!(sql_arg().starts_with("PRAGMA busy_timeout=1000; SELECT"));
         assert!(sqlite_args(false).last().unwrap().contains("busy_timeout"));
         assert!(sqlite_args(true).last().unwrap().contains("busy_timeout"));
+    }
+
+    #[test]
+    fn load_diag_keeps_its_notes_as_data() {
+        let mut n = 0;
+        let mut sleeps = 0;
+        let mut diag = Vec::new();
+        let r = load_diag(
+            &mut |d| {
+                n += 1;
+                d.push(format!("query {n}"));
+                if n == 1 {
+                    Err(LOCKED.into())
+                } else {
+                    Ok("1000\n".into())
+                }
+            },
+            &mut |_| sleeps += 1,
+            &mut diag,
+        );
+        assert_eq!(r.unwrap().len(), 0);
+        assert_eq!(sleeps, 1);
+        assert_eq!(diag.len(), 3, "{diag:?}");
+        assert_eq!(diag[0], "query 1");
+        assert!(diag[1].contains("locked (attempt 1/3)"));
+        assert_eq!(diag[2], "query 2");
     }
 }

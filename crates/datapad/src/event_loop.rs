@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use feeds::cache::{now_secs, Cache};
 use screen::{Rect, Screen, UpdateMode, Waveform};
 
+use crate::bookshelf::{self, ShelfResult, ShelfStart};
 use crate::coalesce;
 use crate::config::{self, Config};
 use crate::display::{self, invert_outline, ms_since, target_rect, Display, Timing, HIGHLIGHT_PX};
@@ -46,6 +47,8 @@ enum In {
     PowerSource(bool),
     /// An effects worker result (a light write, a battery read).
     Fx(FxDone),
+    /// An off-loop Bookshelf `cc.db` read finished.
+    Shelf(ShelfResult),
 }
 
 fn input_thread(tx: mpsc::Sender<(Instant, In)>) {
@@ -107,6 +110,31 @@ enum Held {
     UsbLink(bool),
     PowerSource(bool),
     Fx(FxDone),
+    Shelf(ShelfResult),
+}
+
+/// Starts the Bookshelf read on a short-lived named thread; nothing joins it, so a result after
+/// the session ended is never read.
+struct ShelfThread {
+    tx: Arc<Mutex<mpsc::Sender<(Instant, In)>>>,
+}
+
+impl ShelfStart for ShelfThread {
+    fn start(&mut self) -> bool {
+        let tx = Arc::clone(&self.tx);
+        match std::thread::Builder::new()
+            .name("shelf-query".into())
+            .spawn(move || {
+                let r = bookshelf::query_shelf();
+                let _ = net::lock(&tx).send((Instant::now(), In::Shelf(r)));
+            }) {
+            Ok(_) => true,
+            Err(e) => {
+                logf!("bookshelf: query thread: {e}");
+                false
+            }
+        }
+    }
 }
 
 /// A power press made before the last power-caused whole-frame redraw (away entry or exit) finished
@@ -345,6 +373,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
     // Owned here: dropped (cancel + join, so Wi-Fi is restored) on every return from session(),
     // before run() calls finish().
     let fx_tx = Mutex::new(tx.clone());
+    let shelf_tx = Arc::new(Mutex::new(tx.clone()));
     let tx = Mutex::new(tx);
     let mut net = NetHandle::spawn(
         DeviceNet {
@@ -380,6 +409,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
     s.fx = Box::new(effects::Worker::spawn(RealOps, move |d| {
         let _ = net::lock(&fx_tx).send((Instant::now(), In::Fx(d)));
     }));
+    s.shelf = Box::new(ShelfThread { tx: shelf_tx });
     // The first battery read stays on the main loop; later ones go through the worker.
     s.battery = effects::read_battery(s.ops.as_mut());
     s.power_key_live = power_key_live;
@@ -422,6 +452,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         let mut power = false;
         let mut net_done = None;
         let mut fx_done = None;
+        let mut shelf_done = None;
         let mut usb_edge = None;
         let mut power_edge = None;
         let mut ev_at = Instant::now();
@@ -439,6 +470,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                 Held::UsbLink(o) => usb_edge = Some(o),
                 Held::PowerSource(p) => power_edge = Some(p),
                 Held::Fx(d) => fx_done = Some(d),
+                Held::Shelf(r) => shelf_done = Some(r),
             }
         } else if input_alive {
             match rx.recv_timeout(timeout) {
@@ -457,6 +489,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                 Ok((_, In::UsbLink(o))) => usb_edge = Some(o),
                 Ok((_, In::PowerSource(p))) => power_edge = Some(p),
                 Ok((_, In::Fx(d))) => fx_done = Some(d),
+                Ok((_, In::Shelf(r))) => shelf_done = Some(r),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     timed_out = true;
                 }
@@ -508,6 +541,10 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
         if let Some(d) = fx_done {
             s.on_fx(d);
         }
+        if let Some(r) = shelf_done {
+            let req = s.on_shelf(r);
+            apply(&mut s, &mut disp, &net, req);
+        }
         if let Some(d) = net_done {
             let req = s.on_net(d);
             apply(&mut s, &mut disp, &net, req);
@@ -538,6 +575,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                 let orientation = s.orientation;
                 // Touches and presses the drain consumes still count as input (idle reset).
                 let mut drained_input: Option<Instant> = None;
+                let handler_start = Instant::now();
                 let req = s.on_tap(target.as_ref(), t_down, now, |s, first| {
                     let dr = coalesce::drain(
                         first,
@@ -563,6 +601,7 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                             In::UsbLink(o) => coalesce::Step::Barrier(Held::UsbLink(o)),
                             In::PowerSource(p) => coalesce::Step::Barrier(Held::PowerSource(p)),
                             In::Fx(d) => coalesce::Step::Barrier(Held::Fx(d)),
+                            In::Shelf(r) => coalesce::Step::Barrier(Held::Shelf(r)),
                         },
                     );
                     held = dr.barrier;
@@ -599,8 +638,9 @@ pub fn session(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> 
                 }
                 let shown = apply(&mut s, &mut disp, &net, req);
                 logf!(
-                    "tap {x},{y} {target:?} recognized={} rendered={} submitted={} complete={} ms",
+                    "tap {x},{y} {target:?} recognized={} handled={} rendered={} submitted={} complete={} ms",
                     ms_since(t_down, Some(ev_at)),
+                    ms_since(handler_start, shown.rendered),
                     ms_since(t_down, shown.rendered),
                     ms_since(t_down, shown.timing.submitted),
                     ms_since(t_down, shown.timing.complete),

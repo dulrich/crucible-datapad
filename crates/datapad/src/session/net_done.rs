@@ -10,6 +10,7 @@ use crate::store::{evict_images, K_READING};
 use crate::view::View;
 use feeds::cache::now_secs;
 use std::collections::HashSet;
+use std::time::Instant;
 use ui::{QueueId, ReadingIndex};
 
 impl Session {
@@ -39,7 +40,9 @@ impl Session {
         let mut ids = Vec::new();
         if let Ok(Some(c)) = self.cache.read::<ReadingIndex>(K_READING) {
             ids = c.value.items.into_iter().map(|e| e.id).collect();
+            let t = Instant::now();
             evict_images(self.cache.dir(), &ids);
+            logf!("cache: evict images in {} ms", t.elapsed().as_millis());
             if r.is_ok() {
                 let listed: HashSet<String> = ids.iter().cloned().collect();
                 net::lock(&self.outbox).prune_confirmed(&listed);

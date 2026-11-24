@@ -205,8 +205,15 @@ impl BookStore {
             && self.rev_dir(id, rev).join("book.json").is_file()
     }
 
-    /// Record a use of `id` for the LRU.
+    /// Record a use of `id` for the LRU (the main loop's call); logs the `lru.json` write's duration.
     pub fn touch(&self, id: &str) {
+        let t = std::time::Instant::now();
+        self.touch_quiet(id);
+        logf!("books: lru touch in {} ms", t.elapsed().as_millis());
+    }
+
+    /// [`BookStore::touch`] without the log line (the net worker's calls).
+    fn touch_quiet(&self, id: &str) {
         self.touch_at(id, now_secs());
     }
 
@@ -305,13 +312,13 @@ impl BookStore {
                 break;
             }
             if self.is_complete(id, &rev) {
-                self.touch(id);
+                self.touch_quiet(id);
                 return true;
             }
             match self.fetch_rev(id, &rev, get, stop) {
                 Txn::Done => {
                     logf!("books: {id} rev {rev}: complete");
-                    self.touch(id);
+                    self.touch_quiet(id);
                     self.finish_swap(id, &rev, cap);
                     return true;
                 }
@@ -333,7 +340,7 @@ impl BookStore {
         }
         let ok = self.load_book(id).is_some();
         if ok {
-            self.touch(id);
+            self.touch_quiet(id);
         }
         ok
     }

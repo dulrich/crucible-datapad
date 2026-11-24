@@ -15,6 +15,7 @@ mod tick;
 
 use crate::books;
 use crate::books::BookStore;
+use crate::bookshelf::{NoShelf, ShelfResult, ShelfStart};
 use crate::config::{AwayMode, Config};
 use crate::effects::{self, Effects, FxDone, Inline};
 use crate::event_loop::After;
@@ -146,8 +147,12 @@ pub struct Session {
     pub after: After,
     /// The Bookshelf rows: the `cc.db` list, or (with a cached book index) its join with the index.
     pub books: Vec<ui::BookEntry>,
-    /// The raw `cc.db` list, read at session start and when the Bookshelf opens.
+    /// The raw `cc.db` list, read at session start and refreshed by the off-loop read.
     cc_books: Vec<ui::BookEntry>,
+    /// Starts the off-loop `cc.db` read (the event loop installs the thread starter).
+    pub shelf: Box<dyn ShelfStart>,
+    /// An off-loop `cc.db` read is running: its result has not arrived yet.
+    pub shelf_pending: bool,
     /// The device book store (tests point it at a temp root).
     pub store: BookStore,
     /// The open item or book (any of its reading, contents, footnote or Settings views).
@@ -253,6 +258,8 @@ impl Session {
             after: After::None,
             books: Vec::new(),
             cc_books: Vec::new(),
+            shelf: Box::new(NoShelf),
+            shelf_pending: false,
             store: BookStore::new(books::BOOKS_DIR),
             read: None,
             resume: None,
@@ -284,10 +291,16 @@ impl Session {
         s
     }
 
-    /// (Re)read the Bookshelf list; a failure empties the `cc.db` list, sets the note (when no
-    /// index-only rows remain) and logs once.
+    /// (Re)read the Bookshelf list on this thread (the session start); a failure empties the
+    /// `cc.db` list, sets the note (when no index-only rows remain) and logs once.
     pub fn load_books(&mut self) {
-        match crate::bookshelf::load(self.ops.as_mut()) {
+        let r = crate::bookshelf::load(self.ops.as_mut());
+        self.apply_books(r);
+    }
+
+    /// Take a `cc.db` read result: the success and failure handling of [`Session::load_books`].
+    fn apply_books(&mut self, r: Result<Vec<ui::BookEntry>, String>) {
+        match r {
             Ok(b) => {
                 logf!("bookshelf: {} books", b.len());
                 self.cc_books = b;
@@ -307,6 +320,41 @@ impl Session {
                     .then(|| "Bookshelf unavailable".into());
             }
         }
+    }
+
+    /// Opening the Bookshelf: the rows in memory show at once; one fresh `cc.db` read starts on its
+    /// own thread (none when one is already running).
+    pub fn request_shelf(&mut self) {
+        if self.shelf_pending {
+            return;
+        }
+        self.shelf_pending = self.shelf.start();
+    }
+
+    /// The off-loop read finished: log its notes, take the rows, and redraw only when the
+    /// Bookshelf tab or list is showing, the rows or note changed, and the device is not away.
+    pub fn on_shelf(&mut self, r: ShelfResult) -> Req {
+        self.shelf_pending = false;
+        for d in &r.diag {
+            logf!("{d}");
+        }
+        let before = (self.books.clone(), self.books_note.clone());
+        self.apply_books(r.rows);
+        let mut req = Req::default();
+        let showing = match &self.view {
+            View::Index { queue, .. } => *queue == QueueId::Bookshelf,
+            View::Dashboard => self.queue_tab == QueueId::Bookshelf,
+            _ => false,
+        };
+        if showing && !self.light.away() && before != (self.books.clone(), self.books_note.clone())
+        {
+            req.draws.push(Draw::Whole {
+                wave: Wave::Nav,
+                turned: false,
+                prefetch_index: false,
+            });
+        }
+        req
     }
 
     /// Rebuild the Bookshelf rows: the `cc.db` list as is without a cached index, else its join
@@ -461,9 +509,12 @@ impl Session {
             prefs: self.prefs.clone(),
         };
         // State::save itself is silent once storage was handed back to USB.
-        match st.save(Path::new(&self.state_path)) {
+        let t = Instant::now();
+        let saved = st.save(Path::new(&self.state_path));
+        let ms = t.elapsed().as_millis();
+        match saved {
             Ok(()) => logf!(
-                "state saved: {} book anchors, {} note anchors, {} legacy page memos",
+                "state saved: {} book anchors, {} note anchors, {} legacy page memos in {ms} ms",
                 st.prefs.book_anchors.len(),
                 st.prefs.note_anchors.len(),
                 st.prefs.pages.len()
