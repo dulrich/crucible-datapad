@@ -57,7 +57,7 @@ pub(crate) mod test_support;
 
 pub use crate::bookshelf::join;
 pub use gate::{gate_wait, set_in_use};
-use gate::{in_use, step};
+use gate::{in_use, lru_lock, step};
 
 // ---- fetch seam ----
 
@@ -218,6 +218,7 @@ impl BookStore {
     }
 
     pub fn touch_at(&self, id: &str, at: u64) {
+        let _l = lru_lock();
         let mut m = self.lru();
         m.insert(id.to_string(), at);
         let body = serde_json::to_vec(&m).unwrap_or_default();
@@ -482,6 +483,7 @@ impl BookStore {
             gone.push(v);
         }
         if !gone.is_empty() {
+            let _l = lru_lock();
             let mut m = self.lru();
             m.retain(|k, _| !gone.contains(k));
             let body = serde_json::to_vec(&m).unwrap_or_default();
@@ -753,6 +755,24 @@ mod tests {
         assert_eq!(s.load_index().unwrap().books.len(), 1);
         assert!(s.refresh_index(&mut |_| Ok(b"{\"books\":[]}".to_vec()), &stop));
         assert!(s.load_index().unwrap().books.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn concurrent_lru_touches_are_all_kept() {
+        // Two stores on one root (the main loop's and the net worker's): no touch is lost.
+        let d = tmp("lru-race");
+        let (a, b) = (BookStore::new(&d), BookStore::new(&d));
+        std::thread::scope(|sc| {
+            for (t, s) in [(0, &a), (1, &b), (2, &a), (3, &b)] {
+                sc.spawn(move || {
+                    for n in 0..25 {
+                        s.touch_at(&format!("b{t}-{n}"), 1);
+                    }
+                });
+            }
+        });
+        assert_eq!(a.lru().len(), 100);
         let _ = std::fs::remove_dir_all(&d);
     }
 

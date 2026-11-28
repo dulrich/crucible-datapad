@@ -6,6 +6,15 @@ use std::time::{Duration, Instant};
 /// Held for the duration of every store mutation step.
 static STORE_GATE: Mutex<()> = Mutex::new(());
 
+/// Held across every `lru.json` read-modify-write (the main loop's touch and the net worker's
+/// touches and eviction share the file). Taken before [`step`]'s store gate, never inside it.
+static LRU_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serialise one `lru.json` read-modify-write (poison-tolerant).
+pub(super) fn lru_lock() -> MutexGuard<'static, ()> {
+    plock(&LRU_LOCK)
+}
+
 /// The `(id, rev)` the session is reading: never superseded-deleted or evicted.
 static IN_USE: Mutex<Option<(String, String)>> = Mutex::new(None);
 

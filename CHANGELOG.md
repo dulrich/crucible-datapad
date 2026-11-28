@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+- datapad: book recency (`lru.json`) updates from the reader and the network worker no longer overwrite each other; a lost update could make eviction drop a recently read book first.
+
 ## 0.13.0 — 2026-11-28
 
 Adjustable front-light presets.
