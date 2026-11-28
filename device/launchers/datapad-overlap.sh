@@ -8,5 +8,6 @@ if ! cp /mnt/us/datapad/bin/datapad-probe /tmp/datapad-probe || ! chmod +x /tmp/
   echo "datapad: copy of datapad-probe to /tmp failed"
   exit 1
 fi
-/tmp/datapad-probe overlap --log-dir "$LOGDIR"
+# stdout goes to the log file only: the Library runner draws it on the panel over the test patches (run 1)
+/tmp/datapad-probe overlap --log-dir "$LOGDIR" >/dev/null 2>&1
 echo "exit=$?"
