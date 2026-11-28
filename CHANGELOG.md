@@ -4,6 +4,10 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.13.0 — 2026-11-28
+
+Adjustable front-light presets.
+
 - datapad: Settings has a "Light level" row under Light: `−` and `+` change the selected preset's front-light level (Moon, Contrast or Sun) one step at a time, applied at once. The presets stay in order, Moon below Contrast below Sun, and never above the device maximum, so a step that would break that is not offered. The levels are saved in `state.json` and win over `config.json` `light_levels`.
 
 ## 0.12.2 — 2026-11-23
