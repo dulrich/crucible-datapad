@@ -186,6 +186,240 @@ pub fn waveforms<S: Screen>(scr: &mut S, log: &mut Log, pause: Duration) -> Resu
     Ok(())
 }
 
+/// Log one un-waited submit, with ms since the scenario start `t0`.
+fn send_only<S: Screen>(
+    scr: &mut S,
+    log: &mut Log,
+    t0: Instant,
+    tag: &str,
+    rect: Rect,
+    wf: Waveform,
+    marker: u32,
+) {
+    let t = t0.elapsed().as_millis();
+    match scr.send_update(rect, wf, UpdateMode::Partial, marker) {
+        Ok(r) => log.line(&format!(
+            "{tag} send marker={marker} waveform={} rect={},{},{}x{} send_ret={r} at_ms={t}",
+            wf.to_raw(),
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h
+        )),
+        Err(e) => log.line(&format!(
+            "{tag} send marker={marker} send_error={e} at_ms={t}"
+        )),
+    }
+}
+
+/// Wait on `marker` and log when it returned relative to `t0`, the wait's own duration and any error.
+fn wait_only<S: Screen>(
+    scr: &mut S,
+    log: &mut Log,
+    t0: Instant,
+    tag: &str,
+    marker: u32,
+    timeout: Duration,
+) {
+    let start = t0.elapsed().as_millis();
+    match scr.wait(marker, timeout) {
+        Ok(w) => log.line(&format!(
+            "{tag} wait marker={marker} wait_raw={} wait_ms={} started_ms={start} returned_ms={}",
+            w.raw,
+            w.elapsed.as_millis(),
+            t0.elapsed().as_millis()
+        )),
+        Err(e) => log.line(&format!(
+            "{tag} wait marker={marker} wait_error={e} started_ms={start} returned_ms={}",
+            t0.elapsed().as_millis()
+        )),
+    }
+}
+
+/// A numbered card: contrasting border, gray fill, black digit on its own white box.
+fn card(s: &mut Surface, r: Rect, n: u32, gray: u8) {
+    s.fill_rect(r, if gray < 128 { WHITE } else { BLACK });
+    s.fill_rect(
+        Rect::new(
+            r.x + 6,
+            r.y + 6,
+            r.w.saturating_sub(12),
+            r.h.saturating_sub(12),
+        ),
+        gray,
+    );
+    draw_text(s, &n.to_string(), r.x + 20, r.y + 20, 6);
+}
+
+/// Redraw the label band (waited, GC16 partial) so a photo shows which scenario is on screen.
+fn overlap_label<S: Screen>(
+    scr: &mut S,
+    surf: &mut Surface,
+    log: &mut Log,
+    text: &str,
+    marker: u32,
+) {
+    let band = Rect::new(0, 0, surf.width(), 130);
+    surf.fill_rect(band, WHITE);
+    draw_text(surf, text, 20, 10, 3);
+    let _ = scr.present(surf, band);
+    timed_update(
+        scr,
+        log,
+        "label",
+        band,
+        Waveform::Gc16,
+        UpdateMode::Partial,
+        marker,
+    );
+}
+
+/// Display-nowait spike: late waits on older markers after newer submits, un-waited overlapping
+/// bursts, and waits on stale or never-sent markers. Leaves the final screen up for a photo and
+/// writes the intended image to `expected` (PGM) when given.
+pub fn overlap<S: Screen>(
+    scr: &mut S,
+    log: &mut Log,
+    pause: Duration,
+    expected: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let g = scr.geometry();
+    let (w, h) = (g.width, g.height);
+    let mut surf = Surface::new(w, h, WHITE);
+    let full = Rect::new(0, 0, w, h);
+    scr.present(&surf, full).map_err(|e| e.to_string())?;
+    timed_update(
+        scr,
+        log,
+        "clear",
+        full,
+        Waveform::Gc16,
+        UpdateMode::Full,
+        200,
+    );
+    let half = w.saturating_sub(120) / 2;
+    let a = Rect::new(40, 160, half, 360);
+    let b = Rect::new(80 + half as i32, 160, half, 360);
+
+    // S1/S2: disjoint A, B, then A again; wait A1 late (after B and A2 were submitted).
+    let cases = [
+        ("S1 LATE WAIT SAME WF", Waveform::Gl16, Waveform::Gl16),
+        ("S2 LATE WAIT DU THEN GL16", Waveform::Du, Waveform::Gl16),
+    ];
+    let mut m = 300u32;
+    for (i, (name, wf1, wf2)) in cases.iter().enumerate() {
+        overlap_label(
+            scr,
+            &mut surf,
+            log,
+            &format!("{name}\nEXPECT A=GRADIENT B=CHECKER"),
+            m,
+        );
+        let tag = format!("s{}", i + 1);
+        let t0 = Instant::now();
+        let (ma1, mb, ma2) = (m + 1, m + 2, m + 3);
+        fill_patch(&mut surf, a, 0);
+        let _ = scr.present(&surf, a);
+        send_only(scr, log, t0, &format!("{tag} A1"), a, *wf1, ma1);
+        fill_patch(&mut surf, b, 3);
+        let _ = scr.present(&surf, b);
+        send_only(scr, log, t0, &format!("{tag} B"), b, *wf2, mb);
+        fill_patch(&mut surf, a, 1);
+        let _ = scr.present(&surf, a);
+        send_only(scr, log, t0, &format!("{tag} A2"), a, *wf2, ma2);
+        wait_only(scr, log, t0, &format!("{tag} A1"), ma1, WAIT_TIMEOUT);
+        wait_only(scr, log, t0, &format!("{tag} B"), mb, WAIT_TIMEOUT);
+        wait_only(scr, log, t0, &format!("{tag} A2"), ma2, WAIT_TIMEOUT);
+        sleep(pause);
+        // reset A and B to white for the next case; the last case stays up for the photo
+        if i + 1 < cases.len() {
+            surf.fill_rect(Rect::new(0, 140, w, 400), WHITE);
+            let _ = scr.present(&surf, Rect::new(0, 140, w, 400));
+            timed_update(
+                scr,
+                log,
+                &format!("{tag} reset"),
+                Rect::new(0, 140, w, 400),
+                Waveform::Gc16,
+                UpdateMode::Partial,
+                m + 4,
+            );
+        }
+        m += 10;
+    }
+
+    // S3/S4: eight overlapping cards, no wait between submits; then wait every marker in order.
+    let bursts = [
+        ("S3 BURST GL16 X8 NO WAIT", [Waveform::Gl16; 2]),
+        (
+            "S4 BURST DU/GL16 X8 NO WAIT",
+            [Waveform::Du, Waveform::Gl16],
+        ),
+    ];
+    let top = 560i32;
+    let area_h = h.saturating_sub(top as u32 + 20) / 2;
+    for (j, (name, wfs)) in bursts.iter().enumerate() {
+        overlap_label(
+            scr,
+            &mut surf,
+            log,
+            &format!("{name}\nEXPECT CARDS 1-8 STACKED, 8 ON TOP"),
+            m,
+        );
+        let tag = format!("s{}", j + 3);
+        let y = top + (j as u32 * area_h) as i32;
+        let cw = w.saturating_sub(80 + 7 * 70).min(area_h.saturating_sub(40));
+        let t0 = Instant::now();
+        for k in 0..8u32 {
+            let r = Rect::new(40 + (k * 70) as i32, y + (k * 8) as i32, cw, cw);
+            let gray = [BLACK, 200, 64, WHITE, 140, 30, 230, 100][k as usize];
+            card(&mut surf, r, k + 1, gray);
+            let _ = scr.present(&surf, r);
+            let wf = wfs[(k % 2) as usize];
+            send_only(
+                scr,
+                log,
+                t0,
+                &format!("{tag} card{}", k + 1),
+                r,
+                wf,
+                m + 1 + k,
+            );
+        }
+        for k in 0..8u32 {
+            wait_only(
+                scr,
+                log,
+                t0,
+                &format!("{tag} card{}", k + 1),
+                m + 1 + k,
+                WAIT_TIMEOUT,
+            );
+        }
+        sleep(pause);
+        m += 20;
+    }
+
+    // S5: wait on a long-completed marker, then on one never sent.
+    overlap_label(
+        scr,
+        &mut surf,
+        log,
+        "S5 STALE / UNSENT MARKER WAITS\nPHOTOGRAPH THE SCREEN NOW",
+        m,
+    );
+    let t0 = Instant::now();
+    wait_only(scr, log, t0, "s5 stale", 301, Duration::from_secs(2));
+    wait_only(scr, log, t0, "s5 unsent", 9999, Duration::from_secs(2));
+    if let Some(p) = expected {
+        match surf.write_pgm(p) {
+            Ok(()) => log.line(&format!("expected image {}", p.display())),
+            Err(e) => log.line(&format!("expected image error={e}")),
+        }
+    }
+    Ok(())
+}
+
 pub const TAKEOVER_TEXT: &str = "DATAPAD TAKEOVER OK\nTAP TO RESTORE";
 
 pub fn takeover_screen<S: Screen>(
@@ -350,6 +584,20 @@ mod tests {
         waveforms(&mut s, &mut log, Duration::ZERO).unwrap();
         // grid + 20 plan + 20 ghost + cleanup
         assert_eq!(s.updates().len(), 42);
+    }
+
+    #[test]
+    fn overlap_runs_on_software_backend() {
+        let mut s = Software::new(1072, 1448);
+        let mut log = Log::stdout_only();
+        overlap(&mut s, &mut log, Duration::ZERO, None).unwrap();
+        // clear + S1 (label + 3 + reset) + S2 (label + 3) + 2 x (label + 8) + S5 label
+        assert_eq!(s.updates().len(), 1 + 5 + 4 + 2 * 9 + 1);
+        let markers: Vec<u32> = s.updates().iter().map(|u| u.marker).collect();
+        let mut dedup = markers.clone();
+        dedup.sort_unstable();
+        dedup.dedup();
+        assert_eq!(dedup.len(), markers.len(), "markers are unique");
     }
 
     #[test]

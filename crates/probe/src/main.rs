@@ -19,6 +19,7 @@ Kindle PW3 device measurement kit. Logs go to --log-dir (default /mnt/us/datapad
 commands:\n\
   input [--seconds N] [--log-dir D]       enumerate input nodes, record raw events (default 30 s)\n\
   waveforms [--log-dir D]                 every waveform x {PARTIAL,FULL}, ghosting run, GC16 clean-up\n\
+  overlap [--log-dir D]                   display-nowait spike: late marker waits, un-waited overlapping bursts, stale/unsent waits\n\
   takeover-screen [--timeout S] [--log-dir D]  draw the takeover screen, wait for any key or touch event (default 60 s)\n\
   ota-check [--root R]                    exit 0 only if the OTA binaries are blocked, else 3\n\
   sample [--minutes N] [--log-dir D]      log clock, uptime and battery every 60 s\n\
@@ -59,6 +60,7 @@ fn run(cmd: &str, rest: &[String]) -> Result<u8, String> {
     let (allowed, name): (&[&str], &str) = match cmd {
         "input" => (&["seconds", "log-dir"], "input"),
         "waveforms" => (&["log-dir"], "waveforms"),
+        "overlap" => (&["log-dir"], "overlap"),
         "takeover-screen" => (&["timeout", "log-dir"], "takeover-screen"),
         "ota-check" => (&["root"], "ota-check"),
         "sample" => (&["minutes", "log-dir"], "sample"),
@@ -89,6 +91,16 @@ fn run(cmd: &str, rest: &[String]) -> Result<u8, String> {
     match name {
         "input" => probes::input(&mut fb()?, &mut log, secs)?,
         "waveforms" => probes::waveforms(&mut fb()?, &mut log, Duration::from_millis(1200))?,
+        "overlap" => {
+            let exp =
+                Path::new(dir).join(format!("overlap-expected-{}.pgm", feeds::cache::now_secs()));
+            probes::overlap(
+                &mut fb()?,
+                &mut log,
+                Duration::from_millis(3000),
+                Some(&exp),
+            )?
+        }
         "takeover-screen" => {
             let (mut nodes, errs) = evdev::Nodes::open_all();
             for e in errs {
