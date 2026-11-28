@@ -542,6 +542,9 @@ pub fn settings_input() -> SettingsInput {
     SettingsInput {
         away_mode: 3,
         light: 1,
+        light_level: 4,
+        light_down: true,
+        light_up: true,
         orientation: 0,
         reader_size: 1,
         density: 1,

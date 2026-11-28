@@ -87,6 +87,47 @@ pub(crate) fn seg_control(
     })
 }
 
+/// A stepper filling `r`: `−` | `label` | `+`. The label cell is never a target; a side is a live
+/// target (`target(-1)` / `target(1)`) only when allowed, otherwise it draws grey with none, so a
+/// refused direction neither highlights nor taps. Sides are `side_w` wide; the frame goes on last.
+pub(crate) fn step_control(
+    s: &mut Surface,
+    fonts: &Fonts,
+    r: Rect,
+    label: &str,
+    label_px: f32,
+    allowed: [bool; 2],
+    target: impl Fn(i8) -> Target,
+) -> Vec<(Rect, Target)> {
+    let side_w = (r.w as i32 * 3 / 10).max(80);
+    let down = Rect::new(r.x, r.y, side_w as u32, r.h);
+    let mid = Rect::new(r.x + side_w, r.y, (r.w as i32 - 2 * side_w) as u32, r.h);
+    let up = Rect::new(r.x + r.w as i32 - side_w, r.y, side_w as u32, r.h);
+    let mut targets = Vec::new();
+    for (cell, glyph, ok, d) in [
+        (down, "\u{2212}", allowed[0], -1i8),
+        (up, "+", allowed[1], 1),
+    ] {
+        label_in(
+            s,
+            fonts,
+            Weight::Bold,
+            cell,
+            glyph,
+            44.0,
+            if ok { 0 } else { 0xB0 },
+        );
+        if ok {
+            targets.push((cell, target(d)));
+        }
+    }
+    s.fill_rect(Rect::new(mid.x - 1, r.y, 2, r.h), 0);
+    s.fill_rect(Rect::new(up.x - 1, r.y, 2, r.h), 0);
+    label_in(s, fonts, Weight::Bold, mid, label, label_px, 0);
+    frame_rect(s, r, 3, 0);
+    targets
+}
+
 /// Width of the USB control (a strip button wide).
 pub(crate) const USB_W: i32 = STRIP_BTN;
 const USB_PX: f32 = 18.0;

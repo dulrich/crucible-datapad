@@ -197,6 +197,7 @@ fn settings_segments_emit_their_indices_in_both_orientations() {
     let expect: Vec<Target> = (0..5)
         .map(Target::AwayMode)
         .chain((0..3).map(Target::Light))
+        .chain([-1, 1].map(|d| Target::Set(Setting::LightStep(d))))
         .chain([P, L].map(|o| Target::Set(Setting::Orientation(o))))
         .chain(ui::ReaderSize::ALL.map(|v| Target::Set(Setting::ReaderSize(v))))
         .chain(ui::Density::ALL.map(|v| Target::Set(Setting::Density(v))))

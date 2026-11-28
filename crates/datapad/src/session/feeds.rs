@@ -358,6 +358,9 @@ impl Session {
         SettingsInput {
             away_mode: self.effective_mode().index(),
             light: self.light.selected(),
+            light_level: self.light.levels()[usize::from(self.light.selected())],
+            light_down: self.light.can_step(-1),
+            light_up: self.light.can_step(1),
             orientation: u8::from(self.orientation == Orientation::Landscape),
             reader_size: self.prefs.reader_preset(),
             density: self.prefs.density_preset(),

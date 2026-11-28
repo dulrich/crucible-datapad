@@ -258,3 +258,52 @@ fn every_settings_override_saves_the_pinned_state_bytes() {
         )
     );
 }
+
+#[test]
+fn light_step_applies_persists_and_refusal_saves_nothing() {
+    let mut t = session("lightstep");
+    let s = &mut t.s;
+    let path = t.dir.join("state.json");
+    let now = Instant::now();
+    s.view = View::Settings {
+        from: Box::new(View::Dashboard),
+    };
+    // Contrast 4 (neighbours 0 and 8): up to 7, then refused at 7 (Sun is 8).
+    for want in [5, 6, 7] {
+        let r = s.on_tap(Some(&Target::Set(Setting::LightStep(1))), now, 0, no_drain);
+        assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+        assert_eq!(s.light.levels()[1], want);
+    }
+    assert!(!s.settings_input().light_up && s.settings_input().light_down);
+    assert_eq!(s.settings_input().light_level, 7);
+    let (st, _) = State::load(&path);
+    assert_eq!(st.prefs.light_levels, Some([0, 7, 8]));
+    std::fs::remove_file(&path).unwrap();
+    let r = s.on_tap(Some(&Target::Set(Setting::LightStep(1))), now, 0, no_drain);
+    assert!(r.draws.is_empty(), "refused step draws nothing");
+    assert_eq!(s.light.levels(), [0, 7, 8]);
+    assert!(!path.exists(), "refused step saves nothing");
+    // The saved override beats the config at the next launch.
+    let cfg = Config::default();
+    let mut prefs = st.prefs.clone();
+    assert_eq!(prefs.light_levels_or(&cfg), [0, 7, 8]);
+    prefs.light_levels = None;
+    assert_eq!(prefs.light_levels_or(&cfg), cfg.light_levels);
+}
+
+#[test]
+fn light_step_with_control_off_does_nothing() {
+    let mut t = session("lightoff");
+    let mut ops = Fake::default();
+    t.s.light = Light::new(&mut ops, false, [0, 4, 8], 1);
+    let now = Instant::now();
+    for d in [-1, 1] {
+        let r =
+            t.s.on_tap(Some(&Target::Set(Setting::LightStep(d))), now, 0, no_drain);
+        assert!(r.draws.is_empty());
+    }
+    let i = t.s.settings_input();
+    assert!(!i.light_down && !i.light_up);
+    assert_eq!(t.s.light.levels(), [0, 4, 8]);
+    assert!(!t.dir.join("state.json").exists());
+}

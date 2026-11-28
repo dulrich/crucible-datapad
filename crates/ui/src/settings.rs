@@ -3,7 +3,7 @@
 //! applies it.
 
 use crate::canvas::Canvas;
-use crate::controls::{outline_button, seg_control};
+use crate::controls::{outline_button, seg_control, step_control};
 use crate::reader::back_rect;
 use crate::text::{Fonts, Weight};
 use crate::{
@@ -24,7 +24,7 @@ const CTL_H: i32 = 80;
 /// Offset of a control's top from its label baseline row.
 const CTL_DY: i32 = 40;
 /// Controls in the first column (the rest go in the second): two columns in both orientations,
-/// since eleven 80 px controls do not stack in either frame (landscape is 1072 px tall).
+/// since twelve 80 px controls do not stack in either frame (landscape is 1072 px tall).
 const PER_COL: usize = 6;
 /// Exit button size and the gap below the footer note.
 const EXIT_W: i32 = 360;
@@ -33,8 +33,14 @@ const EXIT_GAP: i32 = 24;
 /// Gap from the last control row's pitch cell to the footer baseline.
 const FOOT_GAP: i32 = 24;
 
+/// Preset names, in `Light` segment order.
+const LIGHT_NAMES: [&str; 3] = ["Moon", "Contrast", "Sun"];
+/// The stepper's row (directly after `Light`) and its centre label size.
+const LEVEL_ROW: usize = 2;
+const LEVEL_PX: f32 = 24.0;
+
 /// Number of controls Settings lays out.
-const CONTROLS: usize = 11;
+const CONTROLS: usize = 12;
 
 /// Baseline of the footer note.
 fn foot_y() -> i32 {
@@ -53,6 +59,11 @@ pub struct SettingsInput {
     pub away_mode: u8,
     /// Light 0..=2 (Moon, Contrast, Sun).
     pub light: u8,
+    /// The selected preset's level (the Light level stepper shows it).
+    pub light_level: u8,
+    /// Whether a `−` / `+` step of the selected preset is accepted (a refused side is not a target).
+    pub light_down: bool,
+    pub light_up: bool,
     /// 0 portrait, 1 landscape.
     pub orientation: u8,
     /// Index into [`READER_SIZES`].
@@ -74,7 +85,7 @@ pub struct SettingsInput {
     pub version: String,
 }
 
-/// Draw Settings for `orientation`: both orientations lay the eleven controls out in two columns (six, then five). A value outside a control's range leaves every segment of it unselected.
+/// Draw Settings for `orientation`: both orientations lay the twelve controls out in two columns (six each). A value outside a control's range leaves every segment of it unselected.
 pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) -> Frame {
     let mut c = Canvas::new(fonts, orientation);
     let wi = c.s.width() as i32;
@@ -194,11 +205,32 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
         ),
     ];
 
-    debug_assert_eq!(rows.len(), CONTROLS);
+    // The Light level stepper sits directly after `Light` (row 1), so it is row 2.
+    let level_label = format!(
+        "{} {}",
+        LIGHT_NAMES[usize::from(input.light.min(2))],
+        input.light_level
+    );
+    debug_assert_eq!(rows.len() + 1, CONTROLS);
     let per_col = PER_COL;
     let col_w = (wi - 3 * M) / 2;
-    for (n, (label, note, labels, px, selected, mk)) in rows.iter().enumerate() {
+    for n in 0..CONTROLS {
         let (col, row) = (n / per_col, n % per_col);
+        if n == LEVEL_ROW {
+            let (x, y) = (M + col as i32 * (col_w + M), TOP + row as i32 * PITCH);
+            c.text(Weight::Bold, "Light level", 28.0, x, y + 28, 0);
+            c.targets.extend(step_control(
+                &mut c.s,
+                fonts,
+                Rect::new(x, y + CTL_DY, col_w as u32, CTL_H as u32),
+                &level_label,
+                LEVEL_PX,
+                [input.light_down, input.light_up],
+                |d| Target::Set(Setting::LightStep(d)),
+            ));
+            continue;
+        }
+        let (label, note, labels, px, selected, mk) = &rows[if n > LEVEL_ROW { n - 1 } else { n }];
         let x = M + col as i32 * (col_w + M);
         let y = TOP + row as i32 * PITCH;
         c.text(Weight::Bold, label, 28.0, x, y + 28, 0);
@@ -252,6 +284,9 @@ mod tests {
         SettingsInput {
             away_mode: 0,
             light: 0,
+            light_level: 4,
+            light_down: true,
+            light_up: true,
             orientation: 0,
             reader_size: 1,
             density: 1,
@@ -265,11 +300,11 @@ mod tests {
         }
     }
 
-    /// All eleven controls, the Exit button and the footer sit inside the frame with a 32 px margin,
+    /// All twelve controls, the Exit button and the footer sit inside the frame with a 32 px margin,
     /// in both orientations; every target is at least 80 px both ways, none overlap, and every
     /// segment hit-tests to its own target.
     #[test]
-    fn eleven_controls_exit_and_footer_fit_both_orientations() {
+    fn twelve_controls_exit_and_footer_fit_both_orientations() {
         let f = Fonts::embedded();
         for o in [Orientation::Portrait, Orientation::Landscape] {
             let fr = settings(&f, &input(), o);
@@ -308,13 +343,57 @@ mod tests {
             assert_eq!(last_bottom, exit_y() + EXIT_H, "{o:?} exit is the lowest");
             assert_eq!(auto, 4, "{o:?}");
             assert!(last_bottom <= h - 32, "{o:?} exit in frame");
-            // 11 controls: 5+3+2+3+2+2+3+3+4+2+2 segments, plus Back and Exit
+            // 12 controls: 5+3+2(stepper)+2+3+2+2+3+3+4+2+2 segments, plus Back and Exit
             assert_eq!(
                 fr.targets.len(),
-                5 + 3 + 2 + 3 + 2 + 2 + 3 + 3 + 4 + 2 + 2 + 1 + 1,
+                5 + 3 + 2 + 2 + 3 + 2 + 2 + 3 + 3 + 4 + 2 + 2 + 1 + 1,
                 "{o:?}"
             );
         }
+    }
+
+    /// The Light level stepper: both sides are targets mid-range, a refused side has none, the
+    /// middle label never does, and the label fits its cell, in both orientations.
+    #[test]
+    fn light_level_stepper_targets_follow_availability() {
+        let f = Fonts::embedded();
+        for o in [Orientation::Portrait, Orientation::Landscape] {
+            for (down, up) in [(true, true), (false, true), (true, false), (false, false)] {
+                let mut i = input();
+                (i.light_down, i.light_up) = (down, up);
+                let fr = settings(&f, &i, o);
+                let steps: Vec<_> = fr
+                    .targets
+                    .iter()
+                    .filter(|(_, t)| matches!(t, Target::Set(Setting::LightStep(_))))
+                    .collect();
+                let has = |d: i8| {
+                    steps
+                        .iter()
+                        .any(|(_, t)| *t == Target::Set(Setting::LightStep(d)))
+                };
+                assert_eq!(
+                    (has(-1), has(1), steps.len()),
+                    (down, up, usize::from(down) + usize::from(up)),
+                    "{o:?}"
+                );
+                assert!(steps.iter().all(|(r, _)| r.w >= 80 && r.h >= 80), "{o:?}");
+                // The middle cell (between the sides) hit-tests to nothing.
+                let (a, b) = (
+                    steps.first().map(|(r, _)| *r),
+                    steps.last().map(|(r, _)| *r),
+                );
+                if let (Some(a), Some(b)) = (a, b) {
+                    if down && up {
+                        let mx = (a.x + a.w as i32 + b.x) / 2;
+                        assert_eq!(crate::hit_test(&fr, mx, a.y + 40), None, "{o:?}");
+                    }
+                }
+            }
+        }
+        let col_w = (crate::WIDTH as i32 - 3 * M) / 2;
+        let mid = col_w - 2 * (col_w * 3 / 10).max(80);
+        assert!(f.measure(Weight::Bold, "Contrast 25", LEVEL_PX) <= mid - 12);
     }
 
     /// The narrowest column's segment labels fit their segments.

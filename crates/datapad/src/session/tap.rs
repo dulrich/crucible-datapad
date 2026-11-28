@@ -230,6 +230,13 @@ impl Session {
             Setting::AfterNav(v) => self.prefs.after_nav = Some(v.index()),
             // Persisted only: the running session keeps the mode it launched with.
             Setting::UsbMode(m) => self.prefs.usb_mode = Some(m),
+            // One step of the selected preset's level; a refused step draws and saves nothing.
+            Setting::LightStep(d) => {
+                if !self.light.step(self.fx.as_mut(), d) {
+                    return None;
+                }
+                self.prefs.light_levels = Some(self.light.levels());
+            }
         }
         self.persist();
         Some(Wave::Nav)

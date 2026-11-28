@@ -424,7 +424,12 @@ fn setup(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> Live {
     let g = disp.fb.inner().geometry();
     let rec = Recogniser::new(g.width, g.height, ui::EXIT_SIZE, state.orientation);
     let mut ops = RealOps;
-    let light = Light::new(&mut ops, light_ok, cfg.light_levels, state.light);
+    let light = Light::new(
+        &mut ops,
+        light_ok,
+        state.prefs.light_levels_or(&cfg),
+        state.light,
+    );
     // Light writes and battery reads leave the main loop (closed before every restore).
     let fx = effects::Worker::spawn(RealOps, move |d| {
         let _ = net::lock(&fx_tx).send((Instant::now(), Event::Fx(d)));

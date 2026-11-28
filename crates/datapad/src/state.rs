@@ -67,6 +67,10 @@ pub struct Prefs {
     /// `ui::AFTER_NAV` (default 0, stay shown). Stored and shown; the reader consults it from WP-3.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_nav: Option<u8>,
+    /// The Settings light-level override `[moon, contrast, sun]`; beats `config.json`
+    /// `light_levels`. Strictly increasing and each at most `FL_MAX`, else dropped at load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_levels: Option<[u8; 3]>,
     /// Reading positions of books, oldest leave first (key `books`), one per book id.
     #[serde(rename = "books", skip_serializing_if = "Vec::is_empty")]
     pub book_anchors: Vec<BookAnchor>,
@@ -174,6 +178,8 @@ struct StateFile {
     #[serde(default)]
     after_nav: serde_json::Value,
     #[serde(default)]
+    light_levels: serde_json::Value,
+    #[serde(default)]
     books: serde_json::Value,
     #[serde(default)]
     notes: serde_json::Value,
@@ -246,6 +252,18 @@ fn small_index(v: &serde_json::Value, len: usize) -> Option<u8> {
         .and_then(|n| u8::try_from(n).ok())
 }
 
+/// A valid persisted light triple: three numbers, strictly increasing, each at most `FL_MAX`.
+fn light_levels_override(v: &serde_json::Value) -> Option<[u8; 3]> {
+    let a = v.as_array()?;
+    let l: [u8; 3] = a
+        .iter()
+        .map(|n| n.as_u64().and_then(|n| u8::try_from(n).ok()))
+        .collect::<Option<Vec<u8>>>()?
+        .try_into()
+        .ok()?;
+    (crate::light::ordered(l) && l.iter().all(|&x| x <= crate::sysops::FL_MAX)).then_some(l)
+}
+
 impl State {
     pub fn parse(text: &str) -> Option<State> {
         let f: StateFile = serde_json::from_str(text).ok()?;
@@ -265,6 +283,7 @@ impl State {
             usb_mode: f.usb_mode.as_str().and_then(UsbMode::parse),
             burn_style: small_index(&f.burn_style, ui::BurnStyle::ALL.len()),
             after_nav: small_index(&f.after_nav, ui::AFTER_NAV.len()),
+            light_levels: light_levels_override(&f.light_levels),
             book_anchors: parse_keyed(&f.books, BOOK_ANCHORS_MAX, move |a: &BookAnchor| {
                 percent_ok(a.percent)
             }),
@@ -320,6 +339,11 @@ impl State {
 }
 
 impl Prefs {
+    /// The light levels at launch: the override, else the configured ones.
+    pub fn light_levels_or(&self, cfg: &Config) -> [u8; 3] {
+        self.light_levels.unwrap_or(cfg.light_levels)
+    }
+
     /// Record where a book was left (newest last, one per id, the newest [`BOOK_ANCHORS_MAX`]).
     pub fn remember_book(&mut self, a: BookAnchor) {
         push_bounded(&mut self.book_anchors, a, BOOK_ANCHORS_MAX);
@@ -761,6 +785,7 @@ mod tests {
                 usb_mode: Some(UsbMode::Handback),
                 burn_style: Some(1),
                 after_nav: None,
+                light_levels: None,
                 book_anchors: vec![book("b1", "r1", 4, 0), book("b2", "r9", 0, 100)],
                 note_anchors: vec![note("n1", 0, 0), note("n/2", 9, 63)],
                 book_reads: vec![
@@ -775,6 +800,53 @@ mod tests {
                 ],
             },
         }
+    }
+
+    #[test]
+    fn light_levels_override_round_trips_and_invalid_is_dropped() {
+        let mut st = pinned_full_state();
+        st.prefs.light_levels = Some([3, 4, 8]);
+        let j = st.to_json();
+        assert!(
+            j.contains(r#""burn_style":1,"light_levels":[3,4,8],"books""#),
+            "{j}"
+        );
+        assert_eq!(State::parse(&j), Some(st));
+        let base = |l: &str| {
+            State::parse(&format!(
+                r#"{{"orientation":"portrait","light":0,"light_levels":{l}}}"#
+            ))
+            .unwrap()
+            .prefs
+            .light_levels
+        };
+        assert_eq!(base("[0,1,25]"), Some([0, 1, 25]));
+        for bad in [
+            "[4,4,8]",
+            "[8,4,0]",
+            "[0,4,26]",
+            "[0,4]",
+            "[0,4,8,9]",
+            "[0,4,-1]",
+            "[0,4,300]",
+            "\"x\"",
+            "5",
+            "null",
+        ] {
+            assert_eq!(base(bad), None, "{bad}");
+        }
+        let none = State::parse(r#"{"orientation":"portrait","light":0}"#).unwrap();
+        assert_eq!(none.prefs.light_levels, None);
+        assert!(!none.to_json().contains("light_levels"));
+    }
+
+    #[test]
+    fn light_override_beats_config() {
+        let cfg = Config::default();
+        let mut p = Prefs::default();
+        assert_eq!(p.light_levels_or(&cfg), cfg.light_levels);
+        p.light_levels = Some([1, 2, 3]);
+        assert_eq!(p.light_levels_or(&cfg), [1, 2, 3]);
     }
 
     #[test]

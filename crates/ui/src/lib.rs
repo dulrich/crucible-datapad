@@ -211,6 +211,9 @@ pub enum Setting {
     UsbMode(UsbMode),
     BurnStyle(BurnStyle),
     AfterNav(AfterNav),
+    /// One front-light level step (`-1` / `+1`) of the selected preset; the device accepts it only
+    /// when the whole resulting triple stays strictly ordered and in range.
+    LightStep(i8),
 }
 
 /// Reader text size, in [`READER_SIZES`] order.
