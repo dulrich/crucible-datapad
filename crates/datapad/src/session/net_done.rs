@@ -6,12 +6,12 @@ use crate::net;
 use crate::net::NetDone;
 use crate::sched::Wave;
 use crate::session::{Draw, NetCmd, Req, Session, STUCK_HINT, WEDGE_RUN};
-use crate::store::{evict_images, K_READING};
+use crate::store::evict_images;
 use crate::view::View;
 use feeds::cache::now_secs;
 use std::collections::HashSet;
 use std::time::Instant;
-use ui::{QueueId, ReadingIndex};
+use ui::QueueId;
 
 impl Session {
     /// A finished Refresh (worker result): clear busy, note Wi-Fi, set `last_refresh`, evict images
@@ -38,8 +38,8 @@ impl Session {
             }
         }
         let mut ids = Vec::new();
-        if let Ok(Some(c)) = self.cache.read::<ReadingIndex>(K_READING) {
-            ids = c.value.items.into_iter().map(|e| e.id).collect();
+        if let Some(idx) = self.memo.reading(&self.cache).value() {
+            ids = idx.items.iter().map(|e| e.id.clone()).collect();
             let t = Instant::now();
             evict_images(self.cache.dir(), &ids);
             logf!("cache: evict images in {} ms", t.elapsed().as_millis());
@@ -63,6 +63,8 @@ impl Session {
         };
         match done {
             NetDone::Refreshed(r) => {
+                // The files changed: the next reads parse them again, once.
+                self.memo.clear();
                 let ids = self.refresh_done(&r);
                 req.net.push(NetCmd::Prefetch(net::prefetch_ids(
                     ids,

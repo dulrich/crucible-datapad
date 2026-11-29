@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use feeds::cache::{now_secs, Cache, CacheError, Cached};
+use feeds::cache::{now_secs, Cache};
 use feeds::http::{get_with, post_json_with, HttpError};
 pub use feeds::models::item_key;
 use feeds::models::{parse_image_src, valid_item_id, AwayIndex, BlockKind};
-use ui::{Feed, ReadingIndex, ReadingItem};
+use ui::{ReadingIndex, ReadingItem};
 
 use crate::away::{self, K_AWAY};
 use crate::books::{self, BookStore, GetErr};
@@ -28,15 +28,6 @@ pub const K_RATE: &str = "rate-limits";
 pub const K_DAILY: &str = "daily";
 pub const K_ASTRO: &str = "astro";
 pub const K_READING: &str = "reading-index";
-
-pub fn classify<T>(r: Result<Option<Cached<T>>, CacheError>, stale_after: u64) -> Feed<T> {
-    match r {
-        Ok(Some(c)) if c.is_stale(stale_after) => Feed::Stale(c),
-        Ok(Some(c)) => Feed::Fresh(c),
-        Ok(None) => Feed::Missing(None),
-        Err(e) => Feed::Missing(Some(e.to_string())),
-    }
-}
 
 /// Fetch jobs `(cache key, url, bearer)` for one refresh.
 pub fn jobs(cfg: &Config, mode: AwayMode, today: &str) -> Vec<(String, String, Option<String>)> {
@@ -112,12 +103,14 @@ fn item_cached(cache: &Cache, id: &str) -> bool {
 /// Uncached, or stale by rev ([`net::needs_fetch`]).
 pub fn item_needs_fetch(cache: &Cache, id: &str) -> bool {
     let index_rev = index_revs(cache).and_then(|m| m.get(id).cloned().flatten());
+    needs_fetch_with(cache, id, index_rev.as_deref(), item_cached(cache, id))
+}
+
+/// [`item_needs_fetch`] with the index rev and the cached-ness already known (the session's open
+/// path reads the item once and takes the rev from its memoised index).
+pub fn needs_fetch_with(cache: &Cache, id: &str, index_rev: Option<&str>, cached: bool) -> bool {
     let stored = stored_revs(cache).remove(id);
-    net::needs_fetch(
-        item_cached(cache, id),
-        index_rev.as_deref(),
-        stored.as_deref(),
-    )
+    net::needs_fetch(cached, index_rev, stored.as_deref())
 }
 
 /// Record the index rev `id` was just fully fetched against (pruned to ids the index lists).
@@ -426,6 +419,18 @@ fn evict_stale_images(cache_dir: &Path, keep: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use feeds::cache::{CacheError, Cached};
+    use ui::Feed;
+
+    /// The same classification `session::feeds::Outcome::feed` makes, on a fresh read.
+    fn classify<T>(r: Result<Option<Cached<T>>, CacheError>, stale_after: u64) -> Feed<T> {
+        match r {
+            Ok(Some(c)) if c.is_stale(stale_after) => Feed::Stale(c),
+            Ok(Some(c)) => Feed::Fresh(c),
+            Ok(None) => Feed::Missing(None),
+            Err(e) => Feed::Missing(Some(e.to_string())),
+        }
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("datapad-img-{tag}-{}", std::process::id()));

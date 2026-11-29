@@ -234,6 +234,8 @@ pub struct Session {
     pub power_key_live: bool,
     /// Monotonic seconds of the last touch or power press (or the last unplug / the start).
     last_input: f64,
+    /// Parsed cached feeds, read once per refresh (`feeds.rs`).
+    memo: feeds::FeedMemo,
 }
 
 /// The session's system seams, owned by the session: the synchronous ops, the effects executor
@@ -313,6 +315,7 @@ impl Session {
             plug_pending: false,
             power_key_live: false,
             last_input: 0.0,
+            memo: feeds::FeedMemo::default(),
         };
         s.load_books();
         s

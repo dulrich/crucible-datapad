@@ -353,6 +353,8 @@ fn search_rows_are_read_again_when_a_reader_returns_to_search() {
     ));
     // The index changes while the reader is open.
     cache_index_sets(s, &[(open_id.as_str(), &["today"]), ("zz", &["today"])]);
+    // As in production, the refresh that wrote the file reports `Refreshed`.
+    s.on_net(NetDone::Refreshed(Ok(())));
     press(s, Target::ShowControls);
     press(s, Target::List);
     assert!(matches!(&s.view, View::Search { query, .. } if query == "title"));

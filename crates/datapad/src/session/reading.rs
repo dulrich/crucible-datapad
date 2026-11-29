@@ -6,8 +6,9 @@ use crate::net;
 use crate::sched::Wave;
 use crate::session::{frac_percent, percent, NetCmd, Req, Resume, Session};
 use crate::state::{BookAnchor, NoteAnchor};
-use crate::store::{item_needs_fetch, load_images};
+use crate::store::{load_images, needs_fetch_with};
 use crate::view::{Origin, View};
+use feeds::cache::{CacheError, Cached};
 use feeds::models::{item_key, Book};
 use screen::Orientation;
 use std::collections::{HashMap, HashSet};
@@ -253,7 +254,16 @@ impl Session {
     /// Open `id` from the cache only (never brings Wi-Fi up). Images on disk are shown, the rest
     /// are placeholders. The item and its images; `None` = not cached.
     pub(super) fn open_cached(&self, id: &str) -> Option<(ReadingItem, Images)> {
-        let item = match self.cache.read::<ReadingItem>(&item_key(id)) {
+        self.open_read(id, self.cache.read::<ReadingItem>(&item_key(id)))
+    }
+
+    /// [`Self::open_cached`] on an item read already made.
+    fn open_read(
+        &self,
+        id: &str,
+        read: Result<Option<Cached<ReadingItem>>, CacheError>,
+    ) -> Option<(ReadingItem, Images)> {
+        let item = match read {
             Ok(Some(c)) => c.value,
             Ok(None) => return None,
             Err(e) => {
@@ -382,8 +392,18 @@ impl Session {
     /// Open `id` as a tapped index row does: from the cache (refreshing a stale copy in the
     /// background), else an item fetch with the row pending. The wave to redraw with.
     pub(super) fn open_row(&mut self, id: &str, req: &mut Req) -> Option<Wave> {
-        let stale = item_needs_fetch(&self.cache, id);
-        if let Some((item, images)) = self.open_cached(id) {
+        // One item read and parse serves both the staleness check and the open; the index rev
+        // comes from the memoised index (read regardless of the reading URL, as `index_revs` did).
+        let read = self.cache.read::<ReadingItem>(&item_key(id));
+        let cached = matches!(&read, Ok(Some(c)) if c.value.id == id);
+        let index_rev = self
+            .memo
+            .reading(&self.cache)
+            .value()
+            .and_then(|i| i.items.iter().rev().find(|e| e.id == id))
+            .and_then(|e| e.rev.clone());
+        let stale = needs_fetch_with(&self.cache, id, index_rev.as_deref(), cached);
+        if let Some((item, images)) = self.open_read(id, read) {
             if stale {
                 // Shown as cached now; refreshed in the background (no hot swap).
                 req.net.push(NetCmd::Prefetch(vec![id.to_string()]));
@@ -410,6 +430,7 @@ mod tests {
     use crate::session::{Draw, NetCmd, Req};
     use crate::state;
     use crate::state::State;
+    use crate::store::K_ASTRO;
     use crate::view::{Origin, View};
     use feeds::cache::now_secs;
     use feeds::models::item_key;
@@ -768,5 +789,52 @@ mod tests {
         open_bk(&mut s3, "bk1");
         assert_eq!(at(&s3), (0, 0));
         let _ = wall;
+    }
+
+    #[test]
+    fn reading_feed_is_read_once_until_a_refresh() {
+        let mut t = session("memo-once");
+        let s = &mut t.s;
+        let now = now_secs();
+        cache_index_sets(s, &[("a", &["today"])]);
+        assert_eq!(s.reading_feed(now).value().unwrap().items.len(), 1);
+        // A rewrite with no `Refreshed` is not seen: the memo answers.
+        cache_index_sets(s, &[("a", &["today"]), ("b", &["today"])]);
+        assert_eq!(s.reading_feed(now).value().unwrap().items.len(), 1);
+        // Age is still computed from `now` on every call.
+        let late = now + s.stale_after() + 10;
+        assert!(matches!(s.reading_feed(late), ui::Feed::Stale(_)));
+        assert!(matches!(s.reading_feed(now), ui::Feed::Fresh(_)));
+        // Another feed: a corrupt rewrite is not seen either.
+        s.cache.write(K_ASTRO, r#"{"days":[]}"#).unwrap();
+        assert!(matches!(s.dashboard_input(now).astro, ui::Feed::Fresh(_)));
+        s.cache.write(K_ASTRO, "[1]").unwrap();
+        assert!(matches!(s.dashboard_input(now).astro, ui::Feed::Fresh(_)));
+    }
+
+    #[test]
+    fn a_refresh_result_clears_the_memo() {
+        for result in [Ok(()), Err("net down".to_string())] {
+            let mut t = session("memo-refreshed");
+            let s = &mut t.s;
+            let now = now_secs();
+            cache_index_sets(s, &[("a", &["today"])]);
+            assert_eq!(s.reading_feed(now).value().unwrap().items.len(), 1);
+            cache_index_sets(s, &[("a", &["today"]), ("b", &["today"])]);
+            s.on_net(NetDone::Refreshed(result));
+            assert_eq!(s.reading_feed(now).value().unwrap().items.len(), 2);
+        }
+    }
+
+    #[test]
+    fn an_item_open_uses_the_memoised_index_rev() {
+        let mut t = session("memo-open-rev");
+        let s = &mut t.s;
+        cache_index_sets(s, &[("a", &["today"])]);
+        cache_item(s, "a");
+        let mut req = Req::default();
+        // Index without a rev: a cached item is current, nothing is prefetched.
+        assert!(s.open_row("a", &mut req).is_some());
+        assert!(req.net.is_empty(), "{:?}", req.net);
     }
 }

@@ -4,15 +4,107 @@ use crate::clock;
 use crate::config::{AwayMode, UsbMode};
 use crate::net;
 use crate::session::Session;
-use crate::store::{classify, K_ASTRO, K_DAILY, K_RATE, K_READING, K_WEATHER};
+use crate::store::{K_ASTRO, K_DAILY, K_RATE, K_READING, K_WEATHER};
 use crate::view::View;
+use feeds::cache::{Cache, Cached};
 use screen::Orientation;
+use serde::de::DeserializeOwned;
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use ui::{
     Astro, BarNav, CardId, Daily, DashboardInput, DeviceStatus, Feed, Forecast, Frame, IndexMarks,
     QueueId, RateLimits, ReadingIndex, SearchHit, SearchRow, SettingsInput, Target,
     AUTO_AWAY_CHOICES_MIN, REFRESH_CHOICES_MIN,
 };
+
+/// One cached feed read, before any `now`-dependent classification.
+#[derive(Debug)]
+pub(super) enum Outcome<T> {
+    Found(Cached<T>),
+    /// The file was never written.
+    Absent,
+    /// The read failed (the error text, as `Feed::Missing` carries it).
+    Failed(String),
+}
+
+impl<T> Outcome<T> {
+    fn read(cache: &Cache, key: &str) -> Outcome<T>
+    where
+        T: DeserializeOwned,
+    {
+        match cache.read_at::<T>(key, 0) {
+            Ok(Some(c)) => Outcome::Found(c),
+            Ok(None) => Outcome::Absent,
+            Err(e) => Outcome::Failed(e.to_string()),
+        }
+    }
+
+    /// The parsed value, if the read found one.
+    pub(super) fn value(&self) -> Option<&T> {
+        match self {
+            Outcome::Found(c) => Some(&c.value),
+            _ => None,
+        }
+    }
+
+    /// The UI feed state at `now` (age and staleness are computed here, on every call).
+    fn feed(&self, now: u64, stale_after: u64) -> Feed<T>
+    where
+        T: Clone,
+    {
+        match self {
+            Outcome::Found(c) => {
+                let c = Cached {
+                    value: c.value.clone(),
+                    fetched_at: c.fetched_at,
+                    age_secs: now.saturating_sub(c.fetched_at),
+                };
+                if c.is_stale(stale_after) {
+                    Feed::Stale(c)
+                } else {
+                    Feed::Fresh(c)
+                }
+            }
+            Outcome::Absent => Feed::Missing(None),
+            Outcome::Failed(e) => Feed::Missing(Some(e.clone())),
+        }
+    }
+}
+
+type Slot<T> = RefCell<Option<Rc<Outcome<T>>>>;
+
+/// The session's parsed cached feeds, read once per refresh: filled on first use, emptied only by
+/// [`FeedMemo::clear`] (`NetDone::Refreshed`). Errors and absences are memoised like values.
+#[derive(Debug, Default)]
+pub(super) struct FeedMemo {
+    reading: Slot<ReadingIndex>,
+    weather: Slot<Forecast>,
+    astro: Slot<Astro>,
+    rate: Slot<RateLimits>,
+    daily: Slot<Daily>,
+}
+
+impl FeedMemo {
+    pub(super) fn clear(&self) {
+        self.reading.take();
+        self.weather.take();
+        self.astro.take();
+        self.rate.take();
+        self.daily.take();
+    }
+
+    fn get<T: DeserializeOwned>(slot: &Slot<T>, cache: &Cache, key: &str) -> Rc<Outcome<T>> {
+        slot.borrow_mut()
+            .get_or_insert_with(|| Rc::new(Outcome::read(cache, key)))
+            .clone()
+    }
+
+    /// The cached reading index outcome (not gated on the configured reading URL).
+    pub(super) fn reading(&self, cache: &Cache) -> Rc<Outcome<ReadingIndex>> {
+        Self::get(&self.reading, cache, K_READING)
+    }
+}
 
 /// The search view's memory: the last search view whole (query, page as rendered, origin; kept in
 /// the session, in memory only, so reopening search shows them again) and the row set of the
@@ -130,11 +222,12 @@ impl Session {
 
     /// Every searchable row, in order: the reading queue items (Today, Works, Backlog; one that is
     /// in several queues once, under the first), then the Bookshelf rows. Read marks are applied.
-    fn search_rows(&self, now: u64) -> Vec<SearchRow> {
+    fn search_rows(&self, _now: u64) -> Vec<SearchRow> {
         let read = self.read_set();
         let mut seen = HashSet::new();
         let mut rows = Vec::new();
-        if let Some(idx) = self.reading_feed(now).value() {
+        let memo = self.reading_memo();
+        if let Some(idx) = memo.as_deref().and_then(Outcome::value) {
             for queue in [QueueId::Today, QueueId::Works, QueueId::Backlog] {
                 for e in ui::queue_entries(idx, queue) {
                     if seen.insert(e.id.clone()) {
@@ -185,34 +278,38 @@ impl Session {
         if self.cfg.reading_base().is_none() {
             return Feed::Missing(Some("not configured".into()));
         }
-        classify(self.cache.read_at(K_READING, now), self.stale_after())
+        self.memo.reading(&self.cache).feed(now, self.stale_after())
+    }
+
+    /// The memoised reading index outcome when reading is configured (no deep clone).
+    fn reading_memo(&self) -> Option<Rc<Outcome<ReadingIndex>>> {
+        self.cfg.reading_base()?;
+        Some(self.memo.reading(&self.cache))
     }
 
     fn weather_feed(&self, now: u64) -> Feed<Forecast> {
-        classify(self.cache.read_at(K_WEATHER, now), self.stale_after())
+        FeedMemo::get(&self.memo.weather, &self.cache, K_WEATHER).feed(now, self.stale_after())
     }
 
     fn astro_feed(&self, now: u64) -> Feed<Astro> {
-        classify(self.cache.read_at(K_ASTRO, now), self.stale_after())
+        FeedMemo::get(&self.memo.astro, &self.cache, K_ASTRO).feed(now, self.stale_after())
     }
 
     fn rate_feed(&self, now: u64) -> Feed<RateLimits> {
-        classify(self.cache.read_at(K_RATE, now), self.stale_after())
+        FeedMemo::get(&self.memo.rate, &self.cache, K_RATE).feed(now, self.stale_after())
     }
 
     fn daily_feed(&self, now: u64) -> Feed<Daily> {
-        classify(
-            self.cache.read_at::<Daily>(K_DAILY, now),
-            self.stale_after(),
-        )
+        FeedMemo::get(&self.memo.daily, &self.cache, K_DAILY).feed(now, self.stale_after())
     }
 
     /// The ids the queue's index lists, in index order: the queue's entries minus the locally
     /// read ones (what `reading_index` shows), plus `keep` (the open item, so marking it read
     /// does not lose its neighbours).
-    pub(super) fn queue_order(&self, queue: QueueId, keep: Option<&str>, now: u64) -> Vec<String> {
+    pub(super) fn queue_order(&self, queue: QueueId, keep: Option<&str>, _now: u64) -> Vec<String> {
         let read = self.read_set();
-        match self.reading_feed(now).value() {
+        let memo = self.reading_memo();
+        match memo.as_deref().and_then(Outcome::value) {
             Some(idx) if queue != QueueId::Bookshelf => ui::queue_entries(idx, queue)
                 .into_iter()
                 .filter(|e| !read.contains(&e.id) || keep == Some(e.id.as_str()))
