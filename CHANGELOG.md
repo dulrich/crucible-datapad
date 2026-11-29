@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+- datapad: the device build uses hardware floating point (VFP): startup font loading and all text layout and glyph drawing are several times faster.
+
 ## 0.14.0 — 2026-11-28
 
 Snappier input: typing keeps up, queued taps never act on a frame they were not made on, and no seam at button edges.

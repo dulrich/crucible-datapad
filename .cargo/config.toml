@@ -1,2 +1,6 @@
 [target.armv7-unknown-linux-musleabi]
 linker = "rust-lld"
+# Hardware VFP with the soft-float ABI unchanged: fonts 414 -> 105 ms, glyph rasterize 6-7x
+# (references/kindle-pw3-perf-spike-2026-11-28.md, round 1, variant C). rustc warns twice
+# that the feature is unstable; that is expected and not a lint.
+rustflags = ["-C", "target-feature=-soft-float,+vfp3"]
