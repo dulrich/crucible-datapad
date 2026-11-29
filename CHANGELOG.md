@@ -7,6 +7,7 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 - datapad: book recency (`lru.json`) updates from the reader and the network worker no longer overwrite each other; a lost update could make eviction drop a recently read book first.
 - datapad: a button tap no longer leaves a seam at the button edge: every display update now waits for any still-running update it overlaps before drawing.
 - datapad: `config.json` `display.wait` (`"all"`, the default, or `"critical"`): under `critical` only the first paint, the away screen, full refreshes, the reader overlay and page turns wait for the panel; other updates return at once. Every exit drains pending updates first, suspend waits until the away screen is complete, and the tap log adds `at`, `dispatch`, `fence` and `coalesced`.
+- datapad: a short tap on the top-left `home` square no longer exits Datapad when input is queued behind slow redraws (the exit hold timed a queued tap against the wall clock).
 
 ## 0.13.0 — 2026-11-28
 

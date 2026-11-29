@@ -577,6 +577,10 @@ fn run_loop(live: Live) -> (i32, After) {
         let mut now = now_secs();
         let mut gesture = None;
         let mut power = false;
+        // The exit hold's clock: a queued event's own instant, the wall clock only when nothing was
+        // received. Polling a backlog with `now` aged a queued short tap in the corner past the hold
+        // (a tap on `home` behind ~6 s of key redraws exited, 2026-11-28 trial).
+        let hold_clock = ev.as_ref().map_or_else(Instant::now, |(t, _)| *t);
         match ev {
             None => {}
             Some((t, Event::Touch(raw))) => {
@@ -644,7 +648,7 @@ fn run_loop(live: Live) -> (i32, After) {
         }
         // Every iteration without a gesture polls, whatever its event, so the exit hold fires
         // under non-touch traffic.
-        let gesture = gesture.or_else(|| rec.poll(ms(Instant::now())));
+        let gesture = gesture.or_else(|| rec.poll(ms(hold_clock)));
         match gesture {
             // The top-left exit zone stays live while away: it is the safety hatch.
             Some(Gesture::Exit) => {
