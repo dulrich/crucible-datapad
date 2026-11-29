@@ -5,6 +5,7 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 ## Unreleased
 
 - datapad: the device build uses hardware floating point (VFP): startup font loading and all text layout and glyph drawing are several times faster.
+- datapad: long reading lists (Backlog) page much faster after their first open in a session: title wrapping is remembered.
 
 ## 0.14.0 — 2026-11-28
 

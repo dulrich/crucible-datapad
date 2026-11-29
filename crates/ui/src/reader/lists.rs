@@ -211,7 +211,7 @@ pub(crate) fn draw_row(c: &mut Canvas, row: RowSpec) {
 
 /// An index row title's wrapped lines (the row shows at most 2).
 pub(crate) fn wrap_title(fonts: &Fonts, title: &str) -> Vec<String> {
-    fonts.wrap(Weight::Bold, title, 34.0, TITLE_W)
+    fonts.wrap_memo(Weight::Bold, title, 34.0, TITLE_W)
 }
 
 /// An index row's height from its wrapped title: one or two title lines.

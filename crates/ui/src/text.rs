@@ -47,6 +47,11 @@ pub struct WrapLine {
 
 type GlyphCache = RefCell<HashMap<(Weight, u32, char), (Metrics, Vec<u8>)>>;
 
+/// Memoised `wrap` results keyed by (weight, px bits, max width, text); cleared past `WRAP_MEMO_CAP`.
+type WrapMemo = RefCell<HashMap<(Weight, u32, i32, String), Vec<String>>>;
+
+const WRAP_MEMO_CAP: usize = 4096;
+
 pub struct Fonts {
     regular: Font,
     medium: Font,
@@ -54,6 +59,10 @@ pub struct Fonts {
     italic: Font,
     /// Rasterized glyphs keyed by (weight, px bits, char). Single-threaded session use only.
     cache: GlyphCache,
+    /// Memo for [`Fonts::wrap_memo`]; cleared when the unsupported-glyph policy changes.
+    wrap_memo: WrapMemo,
+    #[cfg(test)]
+    wrap_misses: std::cell::Cell<u32>,
     unsupported: UnsupportedGlyphs,
 }
 
@@ -70,6 +79,9 @@ impl Fonts {
             bold: load(include_bytes!("../fonts/Inter-Bold.otf")),
             italic: load(include_bytes!("../fonts/Inter-Italic.otf")),
             cache: RefCell::new(HashMap::new()),
+            wrap_memo: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            wrap_misses: std::cell::Cell::new(0),
             unsupported: UnsupportedGlyphs::Strip,
         }
     }
@@ -77,6 +89,7 @@ impl Fonts {
     /// Set the unsupported-glyph policy (default `Strip`).
     pub fn with_unsupported(mut self, u: UnsupportedGlyphs) -> Fonts {
         self.unsupported = u;
+        self.wrap_memo.borrow_mut().clear();
         self
     }
 
@@ -185,6 +198,24 @@ impl Fonts {
     ) {
         let width = self.measure(w, s, px);
         self.draw(surf, w, s, px, cx - width / 2, baseline, gray);
+    }
+
+    /// [`Fonts::wrap`] remembered per (weight, px, width, text): each distinct text wraps once while
+    /// resident; the map is cleared wholesale past 4096 entries.
+    pub fn wrap_memo(&self, w: Weight, text: &str, px: f32, max_w: i32) -> Vec<String> {
+        let key = (w, px.to_bits(), max_w, text.to_string());
+        if let Some(v) = self.wrap_memo.borrow().get(&key) {
+            return v.clone();
+        }
+        #[cfg(test)]
+        self.wrap_misses.set(self.wrap_misses.get() + 1);
+        let v = self.wrap(w, text, px, max_w);
+        let mut m = self.wrap_memo.borrow_mut();
+        if m.len() >= WRAP_MEMO_CAP {
+            m.clear();
+        }
+        m.insert(key, v.clone());
+        v
     }
 
     /// Greedy word-wrap into lines no wider than `max_w`; words wider than `max_w` are split by character.
@@ -342,6 +373,22 @@ impl Fonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrap_memo_wraps_once_and_tracks_policy() {
+        let f = Fonts::embedded();
+        let t = "A fairly long title that needs to wrap onto a second line for sure";
+        let a = f.wrap_memo(Weight::Bold, t, 34.0, 300);
+        let b = f.wrap_memo(Weight::Bold, t, 34.0, 300);
+        assert_eq!(a, b);
+        assert_eq!(a, f.wrap(Weight::Bold, t, 34.0, 300));
+        assert_eq!(f.wrap_misses.get(), 1);
+        f.wrap_memo(Weight::Bold, t, 34.0, 200);
+        assert_eq!(f.wrap_misses.get(), 2);
+        let f = f.with_unsupported(UnsupportedGlyphs::Keep);
+        f.wrap_memo(Weight::Bold, t, 34.0, 300);
+        assert_eq!(f.wrap_misses.get(), 3);
+    }
 
     #[test]
     fn wrap_never_exceeds_max_width() {
