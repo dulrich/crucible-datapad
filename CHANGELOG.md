@@ -4,6 +4,10 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.14.0 — 2026-11-28
+
+Snappier input: typing keeps up, queued taps never act on a frame they were not made on, and no seam at button edges.
+
 - datapad: a tap touched down before the frame it would hit was sent (any whole-frame draw, page turns and the wake included; for search results, the last search redraw) is dropped and logged (`tap: dropped (touched before its frame)`) instead of acting on the new frame; search keys still type ahead, and each contact keeps its touch-down instant across queued-input drains and away.
 - datapad: search key taps queued behind a slow redraw now fold into one search redraw (keys apply in order; any other tap, swipe or power press stops the fold), and the tap log adds `last` (the last folded release) and counts folded keys in `coalesced`.
 - datapad: book recency (`lru.json`) updates from the reader and the network worker no longer overwrite each other; a lost update could make eviction drop a recently read book first.
