@@ -129,9 +129,9 @@ fn fake_cv(sock: &Path, methods: Arc<Mutex<Vec<String>>>, vault_root: String) {
                     methods.lock().unwrap().push(m.clone());
                     let result = match m.as_str() {
                         "hello" => {
-                            assert_eq!(req["params"]["protocol_version"], 1);
+                            assert_eq!(req["params"]["protocol_version"], 2);
                             assert_eq!(req["params"]["client"], "datapad-feed");
-                            json!({"protocol_version": 1, "index_schema": 1, "vault_root": vault_root,
+                            json!({"protocol_version": 2, "index_schema": 1, "vault_root": vault_root,
                                    "index_db": "x", "state_db": "y", "generation": 1})
                         }
                         "subscribe" => {

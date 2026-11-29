@@ -105,7 +105,7 @@ impl Client {
         };
         let hello = c.call(
             "hello",
-            json!({"protocol_version": 1, "client": "datapad-feed"}),
+            json!({"protocol_version": 2, "client": "datapad-feed"}),
         )?;
         c.vault_root = hello
             .get("vault_root")
