@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 use screen::{Framebuffer, Oriented, Rect, Screen, UpdateMode, Waveform};
 use ui::{Frame, Target};
 
+use crate::config::WaitPolicy;
 use crate::logf;
 
-const WAIT: Duration = Duration::from_secs(5);
+/// The bound of one wait, and of a whole [`Display::drain`].
+pub const WAIT: Duration = Duration::from_secs(5);
 
 /// A submitted EPDC update not yet known complete: marker, physical rect, waveform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +25,8 @@ pub struct Display<S: Screen = Framebuffer> {
     /// Submissions whose marker has not yet been waited to `Ok`, oldest first. An entry leaves
     /// only on an `Ok` wait on its marker (never by age, count or a failed wait).
     unresolved: Vec<InFlight>,
+    /// `display.wait`: under `Critical` only critical updates wait on their own marker.
+    policy: WaitPolicy,
 }
 
 /// When an update was submitted and (if waited on) completed.
@@ -47,7 +51,44 @@ impl<S: Screen> Display<S> {
             fb,
             marker: 0,
             unresolved: Vec::new(),
+            policy: WaitPolicy::All,
         }
+    }
+
+    /// Set the `display.wait` policy (once, at setup).
+    pub fn set_policy(&mut self, p: WaitPolicy) {
+        self.policy = p;
+    }
+
+    /// The marker of the latest submission (0 before any).
+    pub fn last_marker(&self) -> u32 {
+        self.marker
+    }
+
+    /// No submission is unresolved (the suspend guard).
+    pub fn settled(&self) -> bool {
+        self.unresolved.is_empty()
+    }
+
+    /// Wait on every unresolved submission, oldest first, each bounded by what is left of `bound`;
+    /// stops when `bound` is spent. Returns the number still unresolved (0 = settled). Logs
+    /// nothing: the caller picks the sink (exit paths may run after the USB marker).
+    pub fn drain(&mut self, bound: Duration) -> usize {
+        let t0 = Instant::now();
+        let mut i = 0;
+        while i < self.unresolved.len() {
+            let left = bound.saturating_sub(t0.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            match self.fb.wait(self.unresolved[i].marker, left) {
+                Ok(_) => {
+                    self.unresolved.remove(i);
+                }
+                Err(_) => i += 1,
+            }
+        }
+        self.unresolved.len()
     }
 
     fn physical(&self, rect: Rect) -> Rect {
@@ -57,12 +98,13 @@ impl<S: Screen> Display<S> {
 
     /// Wait on every unresolved submission intersecting `phys` (oldest first) before a draw over
     /// it. `Ok` resolves the entry; a failed wait keeps it and the draw proceeds.
-    fn fence(&mut self, phys: Rect) -> Duration {
+    /// `all` fences every entry regardless of overlap (a critical whole-frame draw).
+    fn fence(&mut self, phys: Rect, all: bool) -> Duration {
         let t0 = Instant::now();
         let mut i = 0;
         while i < self.unresolved.len() {
             let e = self.unresolved[i];
-            if !intersects(e.rect, phys) {
+            if !all && !intersects(e.rect, phys) {
                 i += 1;
                 continue;
             }
@@ -88,6 +130,7 @@ impl<S: Screen> Display<S> {
         self.marker
     }
 
+    /// A routine update: waits on its own marker under `all` (or when `Full`), not under `critical`.
     pub fn update(
         &mut self,
         surface: &screen::Surface,
@@ -95,9 +138,36 @@ impl<S: Screen> Display<S> {
         wf: Waveform,
         mode: UpdateMode,
     ) -> Timing {
+        self.submit(surface, rect, wf, mode, false)
+    }
+
+    /// A critical update (first paint, away, overlay, page turn): always waits on its own marker.
+    pub fn update_critical(
+        &mut self,
+        surface: &screen::Surface,
+        rect: Rect,
+        wf: Waveform,
+        mode: UpdateMode,
+    ) -> Timing {
+        self.submit(surface, rect, wf, mode, true)
+    }
+
+    fn submit(
+        &mut self,
+        surface: &screen::Surface,
+        rect: Rect,
+        wf: Waveform,
+        mode: UpdateMode,
+        critical: bool,
+    ) -> Timing {
+        let critical = critical || mode == UpdateMode::Full;
+        let wait = critical || self.policy == WaitPolicy::All;
         let mut t = Timing::default();
         let phys = self.physical(rect);
-        t.fence = self.fence(phys);
+        // A critical whole-frame draw drains every unresolved entry before its present.
+        let g = self.fb.inner().geometry();
+        let whole = phys == Rect::new(0, 0, g.width, g.height);
+        t.fence = self.fence(phys, critical && whole);
         let m = self.next_marker();
         let r = self
             .fb
@@ -110,13 +180,18 @@ impl<S: Screen> Display<S> {
                     wf,
                 });
                 t.submitted = Some(Instant::now());
-                self.fb.wait(m, WAIT)
+                if wait {
+                    self.fb.wait(m, WAIT).map(Some)
+                } else {
+                    Ok(None)
+                }
             });
         match r {
-            Ok(_) => {
+            Ok(Some(_)) => {
                 t.complete = Some(Instant::now());
                 self.unresolved.retain(|e| e.marker != m);
             }
+            Ok(None) => {}
             Err(e) => logf!("display update {rect:?} {wf:?}: {e}"),
         }
         t
@@ -126,7 +201,7 @@ impl<S: Screen> Display<S> {
     /// intersecting in-flight updates first; returns the fence wait time.
     pub fn flash(&mut self, surface: &screen::Surface, rect: Rect, wf: Waveform) -> Duration {
         let phys = self.physical(rect);
-        let fence = self.fence(phys);
+        let fence = self.fence(phys, false);
         let m = self.next_marker();
         let r = self
             .fb
@@ -147,6 +222,12 @@ impl<S: Screen> Display<S> {
     pub fn whole(&mut self, frame: &Frame, wf: Waveform, mode: UpdateMode) -> Timing {
         let (w, h) = frame.size();
         self.update(&frame.surface, Rect::new(0, 0, w, h), wf, mode)
+    }
+
+    /// The whole frame as a critical update (drains everything unresolved first, then waits).
+    pub fn whole_critical(&mut self, frame: &Frame, wf: Waveform, mode: UpdateMode) -> Timing {
+        let (w, h) = frame.size();
+        self.update_critical(&frame.surface, Rect::new(0, 0, w, h), wf, mode)
     }
 }
 
@@ -392,6 +473,70 @@ mod tests {
             vec![2],
             "predecessor resolved, flash in flight"
         );
+    }
+
+    fn own_wait(d: &Display<Rec>, m: u32) -> bool {
+        pos(d, |e| *e == Ev::Wait(m)).is_some()
+    }
+
+    #[test]
+    fn all_waits_critical_skips_routine_own_wait() {
+        let (mut d, _f, s) = rig(Orientation::Portrait);
+        let t = d.update(&s, Rect::new(0, 0, 10, 10), WF, PM);
+        assert!(
+            own_wait(&d, 1) && t.complete.is_some(),
+            "all: routine waits"
+        );
+        d.set_policy(WaitPolicy::Critical);
+        let t = d.update(&s, Rect::new(0, 0, 10, 10), WF, PM);
+        assert!(!own_wait(&d, 2) && t.complete.is_none() && t.submitted.is_some());
+        assert_eq!(markers(&d), vec![2], "routine stays unresolved");
+        assert!(!d.settled());
+        let t = d.update_critical(&s, Rect::new(50, 50, 10, 10), WF, PM);
+        assert!(own_wait(&d, 3) && t.complete.is_some(), "critical waits");
+        let t = d.update(&s, Rect::new(50, 100, 10, 10), WF, UpdateMode::Full);
+        assert!(own_wait(&d, 4) && t.complete.is_some(), "Full is critical");
+        assert_eq!(markers(&d), vec![2]);
+    }
+
+    #[test]
+    fn critical_whole_drains_everything_before_present() {
+        let (mut d, _f, s) = rig(Orientation::Portrait);
+        d.set_policy(WaitPolicy::Critical);
+        d.update(&s, Rect::new(0, 0, 10, 10), WF, PM);
+        d.flash(&s, Rect::new(60, 150, 10, 10), WF);
+        assert_eq!(markers(&d), vec![1, 2]);
+        let f = Frame {
+            orientation: Orientation::Portrait,
+            surface: screen::Surface::new(100, 200, 255),
+            dynamic: Vec::new(),
+            targets: Vec::new(),
+            pages: 1,
+        };
+        let t = d.whole_critical(&f, WF, PM);
+        let p = pos(&d, |e| *e == Ev::Present(Rect::new(0, 0, 100, 200))).unwrap();
+        for m in [1, 2] {
+            assert!(pos(&d, |e| *e == Ev::Wait(m)).unwrap() < p);
+        }
+        assert!(own_wait(&d, 3) && t.complete.is_some());
+        assert!(d.settled());
+    }
+
+    #[test]
+    fn drain_resolves_all_and_reports_failures() {
+        let (mut d, fail, s) = rig(Orientation::Portrait);
+        d.set_policy(WaitPolicy::Critical);
+        for i in 0..3 {
+            d.update(&s, Rect::new(0, i * 20, 10, 10), WF, PM);
+        }
+        fail.borrow_mut().insert(2);
+        assert_eq!(d.drain(WAIT), 1);
+        assert_eq!(markers(&d), vec![2]);
+        fail.borrow_mut().clear();
+        assert_eq!(d.drain(WAIT), 0);
+        assert!(d.settled());
+        d.update(&s, Rect::new(0, 0, 10, 10), WF, PM);
+        assert_eq!(d.drain(Duration::ZERO), 1, "a spent bound waits on nothing");
     }
 
     #[test]

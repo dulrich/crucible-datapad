@@ -42,6 +42,8 @@ pub enum Why {
     /// The Wi-Fi driver is still loaded, or was first seen unloaded less than [`DRIVER_MARGIN`] ago.
     /// Not sticky: re-checked on the next loop iteration.
     DriverTeardown,
+    /// The away frame has not completed, or a display update is still unresolved.
+    DisplayBusy,
 }
 
 /// The Wi-Fi driver as far as the decision knows.
@@ -80,6 +82,8 @@ pub struct Inputs {
     pub quiet: bool,
     pub net_idle: bool,
     pub light_idle: bool,
+    /// The away frame completed and no display update is unresolved.
+    pub display_idle: bool,
     pub backoff: bool,
     pub failures: u32,
     pub radio: Radio,
@@ -104,6 +108,8 @@ pub fn decide(i: &Inputs) -> Decision {
         Why::Busy
     } else if !i.light_idle {
         Why::LightBusy
+    } else if !i.display_idle {
+        Why::DisplayBusy
     } else if !i.net_idle {
         Why::NetBusy
     } else {
@@ -141,6 +147,8 @@ pub struct Idle {
     pub net: bool,
     /// No light write is pending or in flight.
     pub light: bool,
+    /// The away frame completed and every display update resolved.
+    pub display: bool,
 }
 
 /// Per-session suspend state; one away interval at a time.
@@ -213,6 +221,7 @@ impl Suspender {
             quiet: idle.quiet,
             net_idle: idle.net,
             light_idle: idle.light,
+            display_idle: idle.display,
             backoff: self.retry_at.is_some_and(|t| now < t),
             failures: self.failures,
             radio: if self.radio_on { Radio::NotOff } else { radio },
@@ -328,7 +337,12 @@ mod tests {
     use super::*;
 
     fn idle_of(quiet: bool, net: bool, light: bool) -> Idle {
-        Idle { quiet, net, light }
+        Idle {
+            quiet,
+            net,
+            light,
+            display: true,
+        }
     }
     use crate::sysops::tests::Fake;
 
@@ -339,6 +353,7 @@ mod tests {
         quiet: true,
         net_idle: true,
         light_idle: true,
+        display_idle: true,
         backoff: false,
         failures: 0,
         radio: Radio::Off,
@@ -393,6 +408,13 @@ mod tests {
                     ..OK
                 },
                 Why::LightBusy,
+            ),
+            (
+                Inputs {
+                    display_idle: false,
+                    ..OK
+                },
+                Why::DisplayBusy,
             ),
             (
                 Inputs {

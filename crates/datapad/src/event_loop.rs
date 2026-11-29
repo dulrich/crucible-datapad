@@ -193,9 +193,24 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
             } => {
                 let f = ui::away_with(&s.fonts, s.orientation, &hhmm, &content);
                 let (w, m) = s.policy.away();
-                disp.whole(&f, w, m);
+                // Critical: suspend and the away stamps count from its completion. One immediate
+                // retry of the draw (not the transition); still incomplete, the loop retries it.
+                let mut t = disp.whole_critical(&f, w, m);
+                if t.complete.is_none() {
+                    t = disp.whole_critical(&f, w, m);
+                }
                 s.highlighted = None;
-                s.drawn(Drawn::Away { by_press }, Instant::now());
+                if t.complete.is_some() {
+                    s.away_pending = None;
+                    s.drawn(Drawn::Away { by_press }, Instant::now());
+                } else {
+                    logf!("display: away draw incomplete; suspend held, retrying");
+                    s.away_pending = Some(Draw::Away {
+                        hhmm,
+                        content,
+                        by_press,
+                    });
+                }
             }
             Draw::Whole {
                 wave,
@@ -209,7 +224,12 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         Wave::Nav => s.policy.nav(),
                         Wave::Fixed(w, m) => (w, m),
                     };
-                    shown.timing = disp.whole(f, w, m);
+                    // A page turn stamps `turn_quiet`: it waits under either policy.
+                    shown.timing = if turned {
+                        disp.whole_critical(f, w, m)
+                    } else {
+                        disp.whole(f, w, m)
+                    };
                 }
                 s.drawn(Drawn::Whole, Instant::now());
                 if turned {
@@ -243,7 +263,8 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         .and_then(|b| display::diff_rect(b, &f.surface))
                         .or_else(|| before.is_none().then(|| Rect::new(0, 0, fw, fh)));
                     if let Some(r) = rect {
-                        shown.timing = disp.update(&f.surface, r, w, m);
+                        // Stamps `overlay_quiet`: waits under either policy.
+                        shown.timing = disp.update_critical(&f.surface, r, w, m);
                     }
                 }
                 s.highlighted = None;
@@ -361,6 +382,15 @@ fn usb_hand_back(s: &mut Session, net: &mut NetHandle) -> i32 {
     0
 }
 
+/// Every normal exit path drains the display first (before `on_exit`, the effects close, the USB
+/// marker and the net drop), so `logf!` is still allowed here.
+fn exit_drain(disp: &mut Display) {
+    let n = disp.drain(display::WAIT);
+    if n > 0 {
+        logf!("display: exit drain expired, {n} unresolved");
+    }
+}
+
 /// The device session: [`setup`], then [`run_loop`] until an exit path returns.
 pub fn session(cfg: Config, disp: Display, state: State, light_ok: bool) -> (i32, After) {
     run_loop(setup(cfg, disp, state, light_ok))
@@ -381,6 +411,8 @@ struct Live {
 /// Start the input, power key, uevent, net, effects and shelf sources, build the session and draw
 /// the first (cached) paint.
 fn setup(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> Live {
+    disp.set_policy(cfg.display_wait);
+    logf!("display: wait={}", cfg.display_wait.name());
     let (tx, rx) = mpsc::channel();
     input_thread(tx.clone());
     let power_key_live = power_thread(tx.clone());
@@ -464,7 +496,7 @@ fn setup(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> Live {
     s.render(now_secs());
     if let Some(f) = &s.frame {
         let (w, m) = s.policy.away();
-        disp.whole(f, w, m);
+        disp.whole_critical(f, w, m);
         logf!("first paint (cached): {} ms", t0.elapsed().as_millis());
     }
     Live {
@@ -497,9 +529,12 @@ fn run_loop(live: Live) -> (i32, After) {
     // Set aside by the page-turn drain, processed before the next receive.
     let mut held: Option<(Instant, Event)> = None;
     let mut sleeper = Suspender::new(s.suspend_enabled());
+    // The suspend point drains the display at most once per latest submission while away.
+    let mut drained_at: Option<u32> = None;
     loop {
         if STOP.load(Ordering::SeqCst) {
             logf!("signal received, exiting");
+            exit_drain(&mut disp);
             s.on_exit();
             s.fx.close();
             return (0, After::None);
@@ -566,7 +601,8 @@ fn run_loop(live: Live) -> (i32, After) {
                 logf!("usb: udc {}", if online { "online" } else { "offline" });
                 match usb::edge_action(s.cfg.usb, online) {
                     usb::EdgeAction::HandBack => {
-                        return (usb_hand_back(&mut s, &mut net), After::None)
+                        exit_drain(&mut disp);
+                        return (usb_hand_back(&mut s, &mut net), After::None);
                     }
                     usb::EdgeAction::Ignore => {}
                     usb::EdgeAction::SetLink(l) => {
@@ -613,6 +649,7 @@ fn run_loop(live: Live) -> (i32, After) {
             // The top-left exit zone stays live while away: it is the safety hatch.
             Some(Gesture::Exit) => {
                 logf!("exit gesture");
+                exit_drain(&mut disp);
                 s.on_exit();
                 s.fx.close();
                 return (0, After::None);
@@ -635,6 +672,8 @@ fn run_loop(live: Live) -> (i32, After) {
                 let orientation = s.orientation;
                 // Touches and presses the drain consumes still count as input (idle reset).
                 let mut drained_input: Option<Instant> = None;
+                // Gestures the page-turn drain merged into this one (turns beyond the first).
+                let mut coalesced = 0usize;
                 let handler_start = Instant::now();
                 let req = s.on_tap(target.as_ref(), t_down, now, |s, first| {
                     let dr = coalesce::drain(
@@ -661,6 +700,7 @@ fn run_loop(live: Live) -> (i32, After) {
                         },
                     );
                     held = dr.barrier;
+                    coalesced = dr.turns.saturating_sub(1);
                     (dr.delta, dr.turns)
                 });
                 if let Some(at) = drained_input {
@@ -672,15 +712,18 @@ fn run_loop(live: Live) -> (i32, After) {
                 match std::mem::take(&mut s.after) {
                     After::None => {}
                     After::Exit => {
+                        exit_drain(&mut disp);
                         s.on_exit();
                         s.fx.close();
                         return (0, After::None);
                     }
                     After::UsbRelaunch => {
+                        exit_drain(&mut disp);
                         usb_line("usb button: hand-back and relaunch");
                         return (usb_hand_back(&mut s, &mut net), After::UsbRelaunch);
                     }
                     After::OpenBook(path) => {
+                        exit_drain(&mut disp);
                         s.on_exit();
                         s.fx.close();
                         // The open happens in run() after finish(); the net worker joins here first.
@@ -694,12 +737,15 @@ fn run_loop(live: Live) -> (i32, After) {
                 }
                 let shown = apply(&mut s, &mut disp, &net, req);
                 logf!(
-                    "tap {x},{y} {target:?} recognized={} handled={} rendered={} submitted={} complete={} ms",
+                    "tap {x},{y} {target:?} recognized={} handled={} rendered={} submitted={} complete={} ms at={} dispatch={} fence={} coalesced={coalesced}",
                     ms_since(t_down, Some(ev_at)),
                     ms_since(handler_start, shown.rendered),
                     ms_since(t_down, shown.rendered),
                     ms_since(t_down, shown.timing.submitted),
                     ms_since(t_down, shown.timing.complete),
+                    ms(ev_at),
+                    ms_since(ev_at, Some(handler_start)),
+                    shown.timing.fence.as_millis(),
                 );
             }
             None => {}
@@ -728,15 +774,43 @@ fn run_loop(live: Live) -> (i32, After) {
         // The suspend point (after the tick, so a due away-mode tick has been applied). A new `Event`
         // variant (e.g. a USB plug) arriving after a resume pre-empts the re-suspend: the receive
         // then does not time out.
+        // An incomplete away draw is retried once per iteration (while still away).
+        if let Some(d) = s.away_pending.take() {
+            if s.light.away() {
+                let req = Req {
+                    draws: vec![d],
+                    ..Req::default()
+                };
+                apply(&mut s, &mut disp, &net, req);
+            }
+        }
         sleeper.set_enabled(s.suspend_enabled());
-        if sleeper.track(s.light.away(), Instant::now(), now_secs(), s.battery) {
+        // Away entry (and so its grace) counts from a completed away draw.
+        if s.away_pending.is_none()
+            && sleeper.track(s.light.away(), Instant::now(), now_secs(), s.battery)
+        {
             s.request_battery();
         }
         let quiet = timed_out && held.is_none() && !rec.is_down() && gesture.is_none() && !power;
+        if !s.light.away() {
+            drained_at = None;
+        } else if quiet
+            && s.away_pending.is_none()
+            && !disp.settled()
+            && drained_at != Some(disp.last_marker())
+        {
+            // Delay suspend until the display settles, not refuse it forever.
+            drained_at = Some(disp.last_marker());
+            let n = disp.drain(display::WAIT);
+            if n > 0 {
+                logf!("display: away drain expired, {n} unresolved");
+            }
+        }
         let idle = Idle {
             quiet,
             net: net.idle(),
             light: s.fx.light_idle(),
+            display: s.away_pending.is_none() && disp.settled(),
         };
         if sleeper.step(s.ops.as_mut(), idle, Instant::now(), &now_secs, &beat) {
             last_beat = Instant::now();

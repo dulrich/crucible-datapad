@@ -16,6 +16,7 @@
   "unsupported_glyphs": "strip",
   "away": { "mode": "none", "suspend": true, "auto_minutes": 10 },
   "usb": { "mode": "button" },
+  "display": { "wait": "all" },
   "waveforms": {
     "nav": "REAGL",
     "page_turn": "REAGL",

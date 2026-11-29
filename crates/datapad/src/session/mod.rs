@@ -184,6 +184,9 @@ pub struct Session {
     /// dropped before it is resolved (it could land on a control that was not there when the
     /// finger came down). The exit hold never consults it.
     pub overlay_quiet: Option<Instant>,
+    /// An away draw whose own wait did not complete: retried by the loop (one per iteration);
+    /// suspend and the away stamps wait for it.
+    pub away_pending: Option<Draw>,
     /// The reader controls of the open item or book are shown (session state, not a `View`).
     pub controls: bool,
     /// The search view's memory (in memory only): the last search view whole (query, page, the view
@@ -284,6 +287,7 @@ impl Session {
             highlighted: None,
             turn_quiet: None,
             overlay_quiet: None,
+            away_pending: None,
             controls: false,
             search: feeds::Search::default(),
             pending_nav: None,

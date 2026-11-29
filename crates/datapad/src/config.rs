@@ -162,6 +162,45 @@ impl Default for RawUsb {
     }
 }
 
+/// Which display updates wait for their own completion (`display.wait`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaitPolicy {
+    /// Every update waits (the default).
+    #[default]
+    All,
+    /// Only the critical set waits: first paint, away, overlay, page turns and any full update.
+    Critical,
+}
+
+impl WaitPolicy {
+    pub fn parse(s: &str) -> Option<WaitPolicy> {
+        match s.to_ascii_lowercase().as_str() {
+            "all" => Some(WaitPolicy::All),
+            "critical" => Some(WaitPolicy::Critical),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            WaitPolicy::All => "all",
+            WaitPolicy::Critical => "critical",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawDisplay {
+    wait: String,
+}
+
+impl Default for RawDisplay {
+    fn default() -> Self {
+        RawDisplay { wait: "all".into() }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Reading {
@@ -202,6 +241,8 @@ pub struct Config {
     pub away: Away,
     /// The `usb` block: `{ "mode": "button" }` (default) or `"handback"` (the 0.5.x behaviour).
     pub usb: UsbMode,
+    /// The `display` block: `{ "wait": "all" }` (default) or `"critical"`.
+    pub display_wait: WaitPolicy,
     /// Fallback messages from resolving the values (unknown waveform / mode / glyph policy), in order.
     pub warnings: Vec<String>,
 }
@@ -250,6 +291,7 @@ struct RawConfig {
     net_linger_secs: u64,
     away: RawAway,
     usb: RawUsb,
+    display: RawDisplay,
 }
 
 impl Default for RawConfig {
@@ -270,6 +312,7 @@ impl Default for RawConfig {
             net_linger_secs: 20,
             away: RawAway::default(),
             usb: RawUsb::default(),
+            display: RawDisplay::default(),
         }
     }
 }
@@ -381,6 +424,13 @@ impl RawConfig {
             ));
             UsbMode::Button
         });
+        let display_wait = WaitPolicy::parse(&self.display.wait).unwrap_or_else(|| {
+            warnings.push(format!(
+                "display.wait: unknown {:?}, using all",
+                self.display.wait
+            ));
+            WaitPolicy::All
+        });
         Config {
             weather_url: set(self.weather_url),
             rate_limits_url: set(self.rate_limits_url),
@@ -397,6 +447,7 @@ impl RawConfig {
             net_linger_secs: self.net_linger_secs.min(120),
             away,
             usb,
+            display_wait,
             warnings,
         }
     }
@@ -645,6 +696,27 @@ mod tests {
         assert_eq!(auto(r#"{"away":{"auto_minutes":-1}}"#), (10, 1));
         assert_eq!(auto(r#"{"away":{"auto_minutes":300}}"#), (10, 1));
         assert_eq!(auto(r#"{"away":{"auto_minutes":2.5}}"#), (10, 1));
+    }
+
+    #[test]
+    fn display_wait_default_critical_and_unknown() {
+        let m = |j: &str| {
+            let c = Config::parse(j).0;
+            (c.display_wait, c.warnings)
+        };
+        assert_eq!(Config::default().display_wait, WaitPolicy::All);
+        assert_eq!(m("{}"), (WaitPolicy::All, vec![]));
+        assert_eq!(
+            m(r#"{"display":{"wait":"all"}}"#),
+            (WaitPolicy::All, vec![])
+        );
+        assert_eq!(
+            m(r#"{"display":{"wait":"Critical"}}"#),
+            (WaitPolicy::Critical, vec![])
+        );
+        let (p, w) = m(r#"{"display":{"wait":"none"}}"#);
+        assert_eq!(p, WaitPolicy::All);
+        assert!(w.len() == 1 && w[0].contains("display.wait"));
     }
 
     #[test]

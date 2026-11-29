@@ -307,6 +307,7 @@ mod tests {
             quiet: true,
             net: true,
             light: true,
+            display: true,
         };
         use crate::view::is_stale;
         let mut t = session("resume");
