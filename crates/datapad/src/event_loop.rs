@@ -30,7 +30,7 @@ use crate::suspend::{Idle, Suspender};
 use crate::sysops::{self, RealOps};
 use crate::uevent;
 use crate::usb;
-use crate::view::{drain_step, is_stale, key_step, resolve, View};
+use crate::view::{drain_step, is_stale, key_step, resolve, DownClock, View};
 use evdev::{decode_event, RawEvent, EVENT_SIZE};
 
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
@@ -232,6 +232,10 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         disp.whole(f, w, m)
                     };
                 }
+                // Every whole-frame send (page turns too) stamps `nav_quiet` at its submission.
+                if let Some(t) = shown.timing.submitted {
+                    s.nav_quiet = Some(t);
+                }
                 s.drawn(Drawn::Whole, Instant::now());
                 if turned {
                     s.turn_quiet = Some(Instant::now());
@@ -266,6 +270,9 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                     if let Some(r) = rect {
                         // Stamps `overlay_quiet`: waits under either policy.
                         shown.timing = disp.update_critical(&f.surface, r, w, m);
+                        if let Some(t) = shown.timing.submitted {
+                            s.nav_quiet = Some(t);
+                        }
                     }
                 }
                 s.highlighted = None;
@@ -288,6 +295,9 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         let r = Rect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32);
                         shown.timing =
                             disp.update(&f.surface, r, Waveform::Gl16, UpdateMode::Partial);
+                        if let Some(t) = shown.timing.submitted {
+                            s.search_quiet = Some(t);
+                        }
                     }
                 }
             }
@@ -313,7 +323,10 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                             disp.update(&f.surface, *r, w, m);
                         }
                     } else {
-                        disp.whole(f, w, m);
+                        // The scheduler's whole draw (how a power wake lands) stamps `nav_quiet`.
+                        if let Some(t) = disp.whole(f, w, m).submitted {
+                            s.nav_quiet = Some(t);
+                        }
                         s.drawn(Drawn::Tick, Instant::now());
                     }
                 }
@@ -523,7 +536,19 @@ fn run_loop(live: Live) -> (i32, After) {
     } = live;
     let ms = |t: Instant| t.duration_since(t0).as_millis() as u64;
     let secs = |t: Instant| t.duration_since(t0).as_secs_f64();
-    let mut down_at: Option<Instant> = None;
+    // Each contact's touch-down instant, whichever receive path saw its down.
+    let clock: Cell<DownClock> = Cell::new(DownClock::default());
+    let feed = |g: Option<&Gesture>, at: Instant, contact: bool| {
+        let mut c = clock.get();
+        let d = c.feed(g, at, contact);
+        clock.set(c);
+        d
+    };
+    let drained = |g: Option<&Gesture>, at: Instant, contact: bool, held: bool| {
+        let mut c = clock.get();
+        c.drained(g, at, contact, held);
+        clock.set(c);
+    };
     let mut last_beat = Instant::now();
     let mut last_tick: Option<Instant> = None;
     let mut input_alive = true;
@@ -650,6 +675,8 @@ fn run_loop(live: Live) -> (i32, After) {
         // Every iteration without a gesture polls, whatever its event, so the exit hold fires
         // under non-touch traffic.
         let gesture = gesture.or_else(|| rec.poll(ms(hold_clock)));
+        // Fed before the away arm, so a down made while away is kept for its release.
+        let g_down = feed(gesture.as_ref(), ev_at, rec.is_down());
         match gesture {
             // The top-left exit zone stays live while away: it is the safety hatch.
             Some(Gesture::Exit) => {
@@ -661,12 +688,11 @@ fn run_loop(live: Live) -> (i32, After) {
             }
             Some(g) if s.light.away() => logf!("away: ignoring {g:?}"),
             Some(Gesture::Down(x, y)) => {
-                down_at = Some(ev_at);
                 let req = s.on_down(x, y, ev_at);
                 apply(&mut s, &mut disp, &net, req);
             }
             Some(g @ (Gesture::Tap(..) | Gesture::Swipe(_))) => {
-                let t_down = down_at.take().unwrap_or(ev_at);
+                let t_down = g_down.unwrap_or(ev_at);
                 // A swipe maps to a page turn and never activates the target under its start;
                 // like a tap it abandons a pending uncached open.
                 let (x, y) = match g {
@@ -696,15 +722,20 @@ fn run_loop(live: Live) -> (i32, After) {
                             |(at, item)| match item {
                                 Event::Touch(ev) => {
                                     drained_input.set(Some(at));
-                                    drain_step(
+                                    let mut r = rec_c.borrow_mut();
+                                    let g = r.event(ev, ms(at));
+                                    let step = drain_step(
                                         &s.view,
                                         s.frame.as_ref(),
                                         s.controls_shown(),
                                         s.turn_quiet,
-                                        rec_c.borrow_mut().event(ev, ms(at)),
+                                        g,
                                         at,
                                         |g| (at, Event::Gesture(g)),
-                                    )
+                                    );
+                                    let held = matches!(step, coalesce::Step::Barrier(_));
+                                    drained(g.as_ref(), at, r.is_down(), held);
+                                    step
                                 }
                                 Event::Power => {
                                     drained_input.set(Some(at));
@@ -723,13 +754,17 @@ fn run_loop(live: Live) -> (i32, After) {
                             |(at, item)| match item {
                                 Event::Touch(ev) => {
                                     drained_input.set(Some(at));
+                                    let mut r = rec_c.borrow_mut();
+                                    let g = r.event(ev, ms(at));
                                     let step = key_step(
                                         &s.view,
                                         s.frame.as_ref(),
                                         s.controls_shown(),
-                                        rec_c.borrow_mut().event(ev, ms(at)),
+                                        g,
                                         |g| (at, Event::Gesture(g)),
                                     );
+                                    let held = matches!(step, coalesce::KeyStep::Barrier(_));
+                                    drained(g.as_ref(), at, r.is_down(), held);
                                     if matches!(step, coalesce::KeyStep::Key(_)) {
                                         last_key.set(Some(at));
                                     }

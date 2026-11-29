@@ -499,3 +499,21 @@ fn a_non_key_target_behind_keys_is_the_barrier_and_is_not_applied() {
         "Home was not applied"
     );
 }
+
+#[test]
+fn result_row_touched_before_the_search_redraw_is_dropped_but_keys_type() {
+    let mut t = search_session("stale-search");
+    let s = &mut t.s;
+    type_text(s, "title");
+    let row = result_targets(s).first().cloned().expect("a result");
+    let before = Instant::now();
+    s.search_quiet = Some(before + std::time::Duration::from_millis(5));
+    let view = s.view.clone();
+    let r = s.on_tap(Some(&row), before, 0, no_drain);
+    assert_eq!(r, Req::default(), "stale row dropped");
+    assert_eq!(s.view, view);
+    // A key touched down before the same redraw still types.
+    let r = s.on_tap(Some(&Target::Key('s')), before, 0, no_drain);
+    assert_eq!(r.draws, [Draw::Search]);
+    assert!(matches!(&s.view, View::Search { query, .. } if query == "titles"));
+}

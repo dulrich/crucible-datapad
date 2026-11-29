@@ -184,6 +184,13 @@ pub struct Session {
     /// dropped before it is resolved (it could land on a control that was not there when the
     /// finger came down). The exit hold never consults it.
     pub overlay_quiet: Option<Instant>,
+    /// The successful submission of the last whole-frame send (navigation, page turns, the
+    /// scheduler's whole tick, overlays): a tap touched down before it is dropped (it was aimed at
+    /// the frame before). The exit hold never consults it.
+    pub nav_quiet: Option<Instant>,
+    /// The successful submission of the last search redraw: in the search view a non-key tap
+    /// touched down before it is dropped (keys stay live: the keyboard does not move).
+    pub search_quiet: Option<Instant>,
     /// An away draw whose own wait did not complete: retried by the loop (one per iteration);
     /// suspend and the away stamps wait for it.
     pub away_pending: Option<Draw>,
@@ -287,6 +294,8 @@ impl Session {
             highlighted: None,
             turn_quiet: None,
             overlay_quiet: None,
+            nav_quiet: None,
+            search_quiet: None,
             away_pending: None,
             controls: false,
             search: feeds::Search::default(),
@@ -586,7 +595,12 @@ impl Session {
                 Some((Target::Key(_) | Target::KeyBackspace | Target::KeyClear, _))
             )
         });
-        if plain && (key || !is_stale(self.turn_quiet, at)) {
+        // A touch-down the stale-tap rule would drop never highlights.
+        let before = is_stale(self.nav_quiet, at)
+            || (!key
+                && matches!(self.view, View::Search { .. })
+                && is_stale(self.search_quiet, at));
+        if plain && !before && (key || !is_stale(self.turn_quiet, at)) {
             req.draws.push(Draw::Highlight(x, y));
         }
         req

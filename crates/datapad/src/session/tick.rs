@@ -379,6 +379,31 @@ mod tests {
         assert_eq!(s.power_quiet, stamp);
     }
 
+    #[test]
+    fn tap_touched_before_the_wake_tick_is_dropped_and_power_debounce_is_unchanged() {
+        let mut t = session("stale-wake");
+        let s = &mut t.s;
+        s.on_power(0);
+        assert!(s.light.away());
+        let touched = Instant::now();
+        s.on_power(0);
+        assert!(!s.light.away());
+        // The wake's whole tick, as `apply` stamps it.
+        s.nav_quiet = Some(touched + std::time::Duration::from_millis(5));
+        let quiet = s.power_quiet;
+        let r = s.on_tap(Some(&Target::Settings), touched, 0, no_drain);
+        assert_eq!(r, crate::session::Req::default(), "dropped");
+        assert_eq!(s.power_quiet, quiet, "power debounce untouched");
+        assert!(!matches!(s.view, crate::view::View::Settings { .. }));
+        let r = s.on_tap(
+            Some(&Target::Settings),
+            touched + std::time::Duration::from_millis(10),
+            0,
+            no_drain,
+        );
+        assert!(!r.draws.is_empty(), "a fresh tap works");
+    }
+
     // ---- power source, powered cadence, Home refresh, auto-away ----
 
     use crate::config::AwayMode;

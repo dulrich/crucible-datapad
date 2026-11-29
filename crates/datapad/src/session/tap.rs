@@ -96,6 +96,15 @@ impl Session {
             logf!("tap: dropped (touched during the controls redraw)");
             return req;
         }
+        // A tap touched down before the frame it would hit was sent was aimed at the frame
+        // before: dropped, never re-resolved. In search, keys stay live across search redraws.
+        let search_stale = matches!(self.view, View::Search { .. })
+            && !target.is_some_and(coalesce::is_key)
+            && is_stale(self.search_quiet, t_down);
+        if is_stale(self.nav_quiet, t_down) || search_stale {
+            logf!("tap: dropped (touched before its frame)");
+            return req;
+        }
         // Any tap abandons a pending uncached open (a row tap below may set a new one).
         let abandoned = self.pending.take();
         self.pending_nav = None;

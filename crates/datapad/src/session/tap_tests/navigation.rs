@@ -393,3 +393,59 @@ fn back_after_mark_read_returns_to_the_opening_index_page() {
     s.render(wall);
     assert!(!s.visible_rows().contains(&id), "read item hidden");
 }
+
+#[test]
+fn settings_back_touched_before_the_settings_frame_is_dropped() {
+    let mut t = session("stale-settings");
+    let s = &mut t.s;
+    press(s, Target::Settings);
+    assert!(matches!(s.view, View::Settings { .. }), "{:?}", s.view);
+    let settings = s.view.clone();
+    let before = Instant::now();
+    // The Settings frame's send, as `apply` stamps it.
+    s.nav_quiet = Some(before + std::time::Duration::from_millis(5));
+    let r = s.on_tap(Some(&Target::Back), before, 0, no_drain);
+    assert_eq!(r, Req::default(), "dropped: nothing drawn or requested");
+    assert_eq!(s.view, settings);
+    assert!(
+        s.on_down(5, 5, before).draws.is_empty(),
+        "no stale highlight"
+    );
+    // Touched after the send: Back works.
+    let after = before + std::time::Duration::from_millis(10);
+    let r = s.on_tap(Some(&Target::Back), after, 0, no_drain);
+    assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+    assert_eq!(s.view, View::Dashboard);
+}
+
+#[test]
+fn row_tap_held_behind_a_list_page_turn_is_dropped() {
+    let mut t = session("stale-row");
+    let s = &mut t.s;
+    cache_index(s, 30, |_| Some("today"));
+    s.view = View::Index {
+        queue: QueueId::Today,
+        page: 0,
+    };
+    s.render(now_secs());
+    let row = result_targets(s).first().cloned().expect("a row");
+    let before = Instant::now();
+    let r = s.on_tap(Some(&Target::NextPage), before, 0, no_drain);
+    assert_eq!(r.draws.len(), 1);
+    // The turn's send stamps `nav_quiet` (and, on completion, `turn_quiet`).
+    s.nav_quiet = Some(before + std::time::Duration::from_millis(5));
+    let page1 = s.view.clone();
+    let r = s.on_tap(Some(&row), before, 0, no_drain);
+    assert_eq!(r, Req::default(), "held row tap dropped");
+    assert_eq!(s.view, page1);
+    // A fresh row tap opens.
+    s.render(now_secs());
+    let row = result_targets(s).first().cloned().expect("a row on page 1");
+    let Target::ReadingRow(id) = &row else {
+        panic!("{row:?}")
+    };
+    cache_item(s, id);
+    let after = before + std::time::Duration::from_millis(10);
+    s.on_tap(Some(&row), after, 0, no_drain);
+    assert!(matches!(s.view, View::Item { .. }), "{:?}", s.view);
+}

@@ -323,6 +323,48 @@ pub fn key_step<T>(
     }
 }
 
+/// The touch-down instant of the current contact, whichever receive path saw its `Down` (the main
+/// loop, either drain, or while away). A tap or swipe is judged by its own contact's down: the
+/// release takes it, so a later contact never inherits it; with none recorded, the release's own
+/// instant stands in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DownClock {
+    down: Option<Instant>,
+}
+
+impl DownClock {
+    /// One recogniser result at `at`; `contact` = the recogniser is still down after it. Answers
+    /// the touch-down instant on a tap or swipe. A release that produced no gesture (a long
+    /// press, a drag) ends the contact and forgets its down.
+    pub fn feed(&mut self, g: Option<&Gesture>, at: Instant, contact: bool) -> Option<Instant> {
+        match g {
+            Some(Gesture::Down(..)) => {
+                self.down = Some(at);
+                None
+            }
+            Some(Gesture::Tap(..) | Gesture::Swipe(_)) => Some(self.down.take().unwrap_or(at)),
+            Some(Gesture::Exit) => {
+                self.down = None;
+                None
+            }
+            None => {
+                if !contact {
+                    self.down = None;
+                }
+                None
+            }
+        }
+    }
+
+    /// A drained recogniser result: a gesture the drain hands back (`held`) is fed when the loop
+    /// processes it, so its down is kept; anything the drain consumes is fed now.
+    pub fn drained(&mut self, g: Option<&Gesture>, at: Instant, contact: bool, held: bool) {
+        if !held {
+            self.feed(g, at, contact);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -741,5 +783,39 @@ pub(crate) mod tests {
             queue: QueueId::Works,
         };
         assert_eq!(it.navigate(&Target::Back, 1), None);
+    }
+
+    #[test]
+    fn down_clock_keeps_each_contacts_down() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let (down, tap) = (Gesture::Down(5, 5), Gesture::Tap(5, 5));
+        // A held gesture: the drain saw the down and the release, held the release; the loop
+        // feeds it next iteration.
+        let mut c = DownClock::default();
+        c.drained(Some(&down), at(10), true, false);
+        c.drained(Some(&tap), at(90), false, true);
+        assert_eq!(c.feed(Some(&tap), at(90), false), Some(at(10)));
+        // A drain ending after the down: the release arrives on the ordinary receive.
+        let mut c = DownClock::default();
+        c.drained(Some(&down), at(10), true, false);
+        assert_eq!(c.feed(None, at(40), true), None);
+        assert_eq!(c.feed(Some(&tap), at(90), false), Some(at(10)));
+        // A down while away, released after the wake.
+        let mut c = DownClock::default();
+        assert_eq!(c.feed(Some(&down), at(10), true), None);
+        assert_eq!(
+            c.feed(Some(&Gesture::Swipe(Dir::Left)), at(500), false),
+            Some(at(10))
+        );
+        // A second contact never inherits the first's down: not after a tap, nor after a
+        // release that made no gesture, nor after a drained (consumed) tap.
+        assert_eq!(c.feed(Some(&tap), at(600), false), Some(at(600)));
+        c.feed(Some(&down), at(700), true);
+        c.feed(None, at(2000), false);
+        assert_eq!(c.feed(Some(&tap), at(2100), false), Some(at(2100)));
+        c.drained(Some(&down), at(2200), true, false);
+        c.drained(Some(&tap), at(2250), false, false);
+        assert_eq!(c.feed(Some(&tap), at(2400), false), Some(at(2400)));
     }
 }
