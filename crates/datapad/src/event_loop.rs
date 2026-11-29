@@ -1,6 +1,7 @@
 //! The session loop: input threads, the thin event loop (receive, coalesce, heartbeat, timers,
 //! dispatch to [`Session`] handlers) and the one applier of their draw requests.
 
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -29,7 +30,7 @@ use crate::suspend::{Idle, Suspender};
 use crate::sysops::{self, RealOps};
 use crate::uevent;
 use crate::usb;
-use crate::view::{drain_step, is_stale, resolve, View};
+use crate::view::{drain_step, is_stale, key_step, resolve, View};
 use evdev::{decode_event, RawEvent, EVENT_SIZE};
 
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
@@ -675,38 +676,82 @@ fn run_loop(live: Live) -> (i32, After) {
                 let target = resolve(&s.view, s.frame.as_ref(), s.controls_shown(), g);
                 let orientation = s.orientation;
                 // Touches and presses the drain consumes still count as input (idle reset).
-                let mut drained_input: Option<Instant> = None;
+                // Shared by the page-turn and key drains, of which only one runs.
+                let drained_input: Cell<Option<Instant>> = Cell::new(None);
+                let held_c: Cell<Option<(Instant, Event)>> = Cell::new(None);
+                let rec_c = RefCell::new(&mut rec);
                 // Gestures the page-turn drain merged into this one (turns beyond the first).
-                let mut coalesced = 0usize;
+                let coalesced = Cell::new(0usize);
+                // The last search key the key drain folded in (its release instant).
+                let last_key: Cell<Option<Instant>> = Cell::new(None);
                 let handler_start = Instant::now();
-                let req = s.on_tap(target.as_ref(), t_down, now, |s, first| {
-                    let dr = coalesce::drain(
-                        first,
-                        || rx.try_recv().ok(),
-                        |(at, item)| match item {
-                            Event::Touch(ev) => {
-                                drained_input = Some(at);
-                                drain_step(
-                                    &s.view,
-                                    s.frame.as_ref(),
-                                    s.controls_shown(),
-                                    s.turn_quiet,
-                                    rec.event(ev, ms(at)),
-                                    at,
-                                    |g| (at, Event::Gesture(g)),
-                                )
-                            }
-                            Event::Power => {
-                                drained_input = Some(at);
-                                coalesce::Step::Barrier((at, Event::Power))
-                            }
-                            other => coalesce::Step::Barrier((at, other)),
-                        },
-                    );
-                    held = dr.barrier;
-                    coalesced = dr.turns.saturating_sub(1);
-                    (dr.delta, dr.turns)
-                });
+                let req = s.on_tap_keys(
+                    target.as_ref(),
+                    t_down,
+                    now,
+                    |s, first| {
+                        let dr = coalesce::drain(
+                            first,
+                            || rx.try_recv().ok(),
+                            |(at, item)| match item {
+                                Event::Touch(ev) => {
+                                    drained_input.set(Some(at));
+                                    drain_step(
+                                        &s.view,
+                                        s.frame.as_ref(),
+                                        s.controls_shown(),
+                                        s.turn_quiet,
+                                        rec_c.borrow_mut().event(ev, ms(at)),
+                                        at,
+                                        |g| (at, Event::Gesture(g)),
+                                    )
+                                }
+                                Event::Power => {
+                                    drained_input.set(Some(at));
+                                    coalesce::Step::Barrier((at, Event::Power))
+                                }
+                                other => coalesce::Step::Barrier((at, other)),
+                            },
+                        );
+                        held_c.set(dr.barrier);
+                        coalesced.set(dr.turns.saturating_sub(1));
+                        (dr.delta, dr.turns)
+                    },
+                    |s| {
+                        let kb = coalesce::drain_keys(
+                            || rx.try_recv().ok(),
+                            |(at, item)| match item {
+                                Event::Touch(ev) => {
+                                    drained_input.set(Some(at));
+                                    let step = key_step(
+                                        &s.view,
+                                        s.frame.as_ref(),
+                                        s.controls_shown(),
+                                        rec_c.borrow_mut().event(ev, ms(at)),
+                                        |g| (at, Event::Gesture(g)),
+                                    );
+                                    if matches!(step, coalesce::KeyStep::Key(_)) {
+                                        last_key.set(Some(at));
+                                    }
+                                    step
+                                }
+                                Event::Power => {
+                                    drained_input.set(Some(at));
+                                    coalesce::KeyStep::Barrier((at, Event::Power))
+                                }
+                                other => coalesce::KeyStep::Barrier((at, other)),
+                            },
+                        );
+                        held_c.set(kb.barrier);
+                        coalesced.set(kb.keys.len());
+                        kb.keys
+                    },
+                );
+                let (drained_input, coalesced, last_key) =
+                    (drained_input.get(), coalesced.get(), last_key.get());
+                if let Some(h) = held_c.take() {
+                    held = Some(h);
+                }
                 if let Some(at) = drained_input {
                     s.note_input(secs(at));
                 }
@@ -740,8 +785,18 @@ fn run_loop(live: Live) -> (i32, After) {
                     }
                 }
                 let shown = apply(&mut s, &mut disp, &net, req);
+                if last_key.is_some() {
+                    // The triggering key's touch-down highlight: a drained down may leave the
+                    // recogniser down, so the loop's clear below would skip it; clear it here.
+                    if let Some(r) = s.highlighted.take() {
+                        if let Some(f) = &s.frame {
+                            let (w, m) = s.policy.highlight_clear();
+                            disp.update(&f.surface, r, w, m);
+                        }
+                    }
+                }
                 logf!(
-                    "tap {x},{y} {target:?} recognized={} handled={} rendered={} submitted={} complete={} ms at={} dispatch={} fence={} coalesced={coalesced}",
+                    "tap {x},{y} {target:?} recognized={} handled={} rendered={} submitted={} complete={} ms at={} dispatch={} fence={} coalesced={coalesced} last={}",
                     ms_since(t_down, Some(ev_at)),
                     ms_since(handler_start, shown.rendered),
                     ms_since(t_down, shown.rendered),
@@ -750,6 +805,7 @@ fn run_loop(live: Live) -> (i32, After) {
                     ms(ev_at),
                     ms_since(ev_at, Some(handler_start)),
                     shown.timing.fence.as_millis(),
+                    ms(last_key.unwrap_or(ev_at)),
                 );
             }
             None => {}

@@ -67,12 +67,26 @@ impl Session {
     /// `drain(self, first)` to fold the already-queued turns: it returns `(net delta, turns)`.
     /// The targets every view treats alike go first ([`Session::tap_any`]); the rest dispatch on
     /// the view, then the target.
+    #[cfg(test)]
     pub fn on_tap(
         &mut self,
         target: Option<&Target>,
         t_down: Instant,
         now: u64,
         drain: impl FnOnce(&Session, i32) -> (i32, usize),
+    ) -> Req {
+        self.on_tap_keys(target, t_down, now, drain, |_| Vec::new())
+    }
+
+    /// [`Session::on_tap`] with a search-key drain: a key handled in the search view calls
+    /// `keys(self)` to fold the already-queued key taps, applied in order behind it.
+    pub fn on_tap_keys(
+        &mut self,
+        target: Option<&Target>,
+        t_down: Instant,
+        now: u64,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+        keys: impl FnOnce(&Session) -> Vec<Target>,
     ) -> Req {
         let mut req = Req::default();
         // A touch that went down before a show or hide redraw finished never reaches a target: it
@@ -108,7 +122,7 @@ impl Session {
                         View::Dashboard => self.tap_dashboard(k),
                         View::Item { .. } => self.tap_item(k),
                         View::Book { .. } => self.tap_book(k),
-                        View::Search { .. } => self.tap_search(k.t),
+                        View::Search { .. } => self.tap_search(k.t, keys),
                         View::Toc { .. } => self.tap_toc(k),
                         View::Note { .. } => self.tap_note(k),
                         View::Index { .. } | View::Settings { .. } => self.tap_paged(k),
@@ -276,9 +290,16 @@ impl Session {
     /// The search view: a key edits the query and a page tap or swipe turns the results page; both
     /// redraw only the search rects (a gray partial, [`Draw::Search`]) and are not subject to the
     /// page-turn quiet window. The rest (Home, Back, Settings) is the view's navigation.
-    fn tap_search(&mut self, t: &Target) -> Redraw {
-        if matches!(t, Target::Key(_) | Target::KeyBackspace | Target::KeyClear) {
-            return if self.search_key(t) {
+    fn tap_search(&mut self, t: &Target, keys: impl FnOnce(&Session) -> Vec<Target>) -> Redraw {
+        if coalesce::is_key(t) {
+            let before = self.search_state();
+            self.search_key(t);
+            // The queued keys are edits applied in order; one redraw when the query or the page
+            // ended different from where the batch started.
+            for k in keys(self) {
+                self.search_key(&k);
+            }
+            return if self.search_state() != before {
                 Redraw::Search
             } else {
                 Redraw::None

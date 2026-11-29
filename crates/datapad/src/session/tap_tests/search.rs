@@ -389,3 +389,113 @@ fn search_query_is_never_written_to_the_state_file() {
     let state = std::fs::read_to_string(&s.state_path).expect("state.json written");
     assert!(!state.contains("zqx"), "{state}");
 }
+
+/// Tap `first` through the frame and fold `queued` behind it through the key drain, as the event
+/// loop does: keys apply in order, the first non-key is the barrier (left unapplied, returned
+/// with the targets still queued).
+fn press_batch(s: &mut Session, first: Target, queued: &[Target]) -> (Req, Option<Target>, usize) {
+    use crate::coalesce::{drain_keys, KeyStep};
+    s.render(now_secs());
+    let f = s.frame.as_ref().expect("frame");
+    let (r, _) = f
+        .targets
+        .iter()
+        .find(|(_, t)| *t == first)
+        .expect("on frame");
+    let g = crate::input::Gesture::Tap(r.x + (r.w / 2) as i32, r.y + (r.h / 2) as i32);
+    let target = crate::view::resolve(&s.view, s.frame.as_ref(), s.controls_shown(), g);
+    let mut q: std::collections::VecDeque<Target> = queued.iter().cloned().collect();
+    let mut barrier = None;
+    let req = s.on_tap_keys(
+        target.as_ref(),
+        Instant::now(),
+        now_secs(),
+        no_drain,
+        |_| {
+            let b = drain_keys(
+                || q.pop_front(),
+                |t| {
+                    if crate::coalesce::is_key(&t) {
+                        KeyStep::Key(t)
+                    } else {
+                        KeyStep::Barrier(t)
+                    }
+                },
+            );
+            barrier = b.barrier;
+            b.keys
+        },
+    );
+    s.render(now_secs());
+    (req, barrier, q.len())
+}
+
+fn query_of(s: &Session) -> String {
+    s.search_state().0
+}
+
+#[test]
+fn a_key_burst_is_one_search_redraw_with_the_query_in_order() {
+    let mut t = search_session("search-burst");
+    let s = &mut t.s;
+    let (r, barrier, left) = press_batch(
+        s,
+        Target::Key('t'),
+        &[
+            Target::Key('i'),
+            Target::Key('x'),
+            Target::KeyBackspace,
+            Target::Key('t'),
+            Target::Key('l'),
+        ],
+    );
+    assert_eq!(r.draws, [Draw::Search]);
+    assert_eq!((query_of(s).as_str(), barrier, left), ("titl", None, 0));
+}
+
+#[test]
+fn a_net_unchanged_key_batch_on_page_zero_draws_nothing() {
+    let mut t = search_session("search-net-zero");
+    let s = &mut t.s;
+    let (r, _, _) = press_batch(s, Target::Key('t'), &[Target::KeyBackspace]);
+    assert!(r.draws.is_empty(), "{:?}", r.draws);
+    assert_eq!(query_of(s), "");
+}
+
+#[test]
+fn a_letter_and_backspace_from_page_two_redraws_page_zero() {
+    let mut t = session("search-batch-page");
+    cache_index(&t.s, 40, |_| Some("backlog"));
+    press_open_search(&mut t.s);
+    let s = &mut t.s;
+    type_text(s, "entry");
+    press(s, Target::NextPage);
+    assert_eq!(s.view.page(), 1);
+    let (r, _, _) = press_batch(s, Target::Key('x'), &[Target::KeyBackspace]);
+    assert_eq!(r.draws, [Draw::Search]);
+    assert_eq!((query_of(s).as_str(), s.view.page()), ("entry", 0));
+}
+
+#[test]
+fn a_non_key_target_behind_keys_is_the_barrier_and_is_not_applied() {
+    let mut t = search_session("search-barrier");
+    let s = &mut t.s;
+    let (r, barrier, left) = press_batch(
+        s,
+        Target::Key('t'),
+        &[
+            Target::Key('i'),
+            Target::Home,
+            Target::Key('z'),
+            Target::KeyClear,
+        ],
+    );
+    assert_eq!(r.draws, [Draw::Search]);
+    assert_eq!(query_of(s), "ti");
+    assert_eq!(barrier, Some(Target::Home));
+    assert_eq!(left, 2, "the rest stays queued");
+    assert!(
+        matches!(s.view, View::Search { .. }),
+        "Home was not applied"
+    );
+}

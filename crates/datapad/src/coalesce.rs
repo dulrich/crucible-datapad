@@ -61,6 +61,52 @@ pub fn drain<S, T>(
     d
 }
 
+/// What one drained queue item means for a pending run of search keys.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyStep<T> {
+    /// Nothing semantic (no gesture yet, or a touch-down): keep draining.
+    Skip,
+    /// A search key tap, applied in order.
+    Key(Target),
+    /// Any other semantic event: stop draining and hand it back, to be processed next.
+    Barrier(T),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeyBatch<T> {
+    /// The folded keys, in the order tapped (the first, already handled key not included).
+    pub keys: Vec<Target>,
+    /// The barrier event that stopped the drain, if any.
+    pub barrier: Option<T>,
+}
+
+/// Whether a target is a search keyboard key (a letter, backspace or clear).
+pub fn is_key(t: &Target) -> bool {
+    matches!(t, Target::Key(_) | Target::KeyBackspace | Target::KeyClear)
+}
+
+/// Drain `next` (non-blocking: `None` = empty), collecting key taps in order until a barrier.
+pub fn drain_keys<S, T>(
+    mut next: impl FnMut() -> Option<S>,
+    mut classify: impl FnMut(S) -> KeyStep<T>,
+) -> KeyBatch<T> {
+    let mut b = KeyBatch {
+        keys: Vec::new(),
+        barrier: None,
+    };
+    while let Some(item) = next() {
+        match classify(item) {
+            KeyStep::Skip => {}
+            KeyStep::Key(k) => b.keys.push(k),
+            KeyStep::Barrier(x) => {
+                b.barrier = Some(x);
+                break;
+            }
+        }
+    }
+    b
+}
+
 /// The page to show after applying `delta` to `page`, clamped to `[0, pages-1]`.
 pub fn final_page(page: usize, delta: i32, pages: usize) -> usize {
     let last = pages.max(1) as i64 - 1;
@@ -204,5 +250,49 @@ mod tests {
         let mut q = VecDeque::new();
         tap(&mut q, 500, 700); // middle: hits nothing
         assert_eq!(run(&mut q, 1).barrier.as_deref(), Some("tap 500,700"));
+    }
+
+    /// Run the key classifier over a queue (same fake frame; a key is the middle band).
+    fn run_keys(q: &mut VecDeque<Item>) -> KeyBatch<String> {
+        let mut rec = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
+        let mut t = 0u64;
+        drain_keys(
+            || q.pop_front(),
+            |it| match it {
+                Item::Power => KeyStep::Barrier("power".to_string()),
+                Item::Raw(e) => {
+                    t += 10;
+                    match rec.event(e, t) {
+                        None | Some(Gesture::Down(..)) => KeyStep::Skip,
+                        Some(Gesture::Tap(x, y)) => {
+                            let k = match (x, y) {
+                                (500, 700) => Some(Target::Key('a')),
+                                (500, 800) => Some(Target::KeyBackspace),
+                                _ => hit(x, y),
+                            };
+                            match k.filter(is_key) {
+                                Some(k) => KeyStep::Key(k),
+                                None => KeyStep::Barrier(format!("tap {x},{y}")),
+                            }
+                        }
+                        Some(Gesture::Swipe(_)) => KeyStep::Barrier("swipe".to_string()),
+                        Some(Gesture::Exit) => KeyStep::Barrier("exit".to_string()),
+                    }
+                }
+            },
+        )
+    }
+
+    #[test]
+    fn keys_fold_in_order_downs_skip_and_a_non_key_tap_is_a_barrier() {
+        let mut q = VecDeque::new();
+        tap(&mut q, 500, 700);
+        tap(&mut q, 500, 800);
+        tap(&mut q, 500, 50); // Back: a barrier
+        tap(&mut q, 500, 700);
+        let b = run_keys(&mut q);
+        assert_eq!(b.keys, [Target::Key('a'), Target::KeyBackspace]);
+        assert_eq!(b.barrier.as_deref(), Some("tap 500,50"));
+        assert_eq!(q.len(), 7, "the later tap stays queued untouched");
     }
 }

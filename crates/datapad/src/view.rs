@@ -304,6 +304,25 @@ pub fn drain_step<T>(
     }
 }
 
+/// What one gesture drained behind a search key means: another key folds in (in order), a down
+/// is skipped, any other semantic gesture is a barrier handed back as `hold(g)`.
+pub fn key_step<T>(
+    view: &View,
+    frame: Option<&Frame>,
+    shown: bool,
+    g: Option<Gesture>,
+    hold: impl FnOnce(Gesture) -> T,
+) -> coalesce::KeyStep<T> {
+    match g {
+        None | Some(Gesture::Down(..)) => coalesce::KeyStep::Skip,
+        Some(g @ (Gesture::Exit | Gesture::Swipe(_))) => coalesce::KeyStep::Barrier(hold(g)),
+        Some(g) => match resolve(view, frame, shown, g) {
+            Some(t) if coalesce::is_key(&t) => coalesce::KeyStep::Key(t),
+            _ => coalesce::KeyStep::Barrier(hold(g)),
+        },
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

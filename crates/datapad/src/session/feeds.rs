@@ -67,6 +67,14 @@ impl Session {
         self.open_search(from);
     }
 
+    /// The query and results page of the search view on screen (empty and 0 elsewhere).
+    pub(super) fn search_state(&self) -> (String, usize) {
+        match &self.view {
+            View::Search { query, page, .. } => (query.clone(), *page),
+            _ => (String::new(), 0),
+        }
+    }
+
     /// A search key or page edit of the view on screen: `true` when something changed (the page
     /// resets to 0 on a query edit).
     pub(super) fn search_key(&mut self, t: &Target) -> bool {
