@@ -8,6 +8,7 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 - datapad: long reading lists (Backlog) page much faster after their first open in a session: title wrapping is remembered.
 - datapad: gauges draw about ten times faster, so the dashboard (Light, Home, tab select, refresh, wake) redraws much sooner.
 - datapad: cached feeds are read and parsed once per refresh instead of on every tap and redraw, and opening an item parses it once.
+- datapad: a quick second tap on a dashboard queue tab opens its list, even when it lands before the tab's selection has finished drawing.
 
 ## 0.14.0 — 2026-11-28
 

@@ -201,6 +201,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                     t = disp.whole_critical(&f, w, m);
                 }
                 s.highlighted = None;
+                s.whole_replaced();
                 if t.complete.is_some() {
                     s.away_pending = None;
                     s.drawn(Drawn::Away { by_press }, Instant::now());
@@ -236,6 +237,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                 if let Some(t) = shown.timing.submitted {
                     s.nav_quiet = Some(t);
                 }
+                s.whole_sent(shown.timing.submitted.is_some());
                 s.drawn(Drawn::Whole, Instant::now());
                 if turned {
                     s.turn_quiet = Some(Instant::now());
@@ -276,6 +278,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                     }
                 }
                 s.highlighted = None;
+                s.whole_replaced();
                 s.drawn(Drawn::Whole, Instant::now());
                 s.overlay_quiet = Some(Instant::now());
             }
@@ -327,6 +330,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         if let Some(t) = disp.whole(f, w, m).submitted {
                             s.nav_quiet = Some(t);
                         }
+                        s.whole_replaced();
                         s.drawn(Drawn::Tick, Instant::now());
                     }
                 }
@@ -711,8 +715,13 @@ fn run_loop(live: Live) -> (i32, After) {
                 // The last search key the key drain folded in (its release instant).
                 let last_key: Cell<Option<Instant>> = Cell::new(None);
                 let handler_start = Instant::now();
-                let req = s.on_tap_keys(
+                let in_tab = match g {
+                    Gesture::Tap(..) => Session::tab_cell_hit(s.frame.as_ref(), x, y),
+                    _ => None,
+                };
+                let req = s.on_tap_at(
                     target.as_ref(),
+                    in_tab,
                     t_down,
                     now,
                     |s, first| {

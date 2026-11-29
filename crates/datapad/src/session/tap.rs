@@ -63,6 +63,36 @@ enum Leave {
 }
 
 impl Session {
+    /// The queue tab cell holding the touch point: the `Target::Queue` cells of the topmost row of
+    /// them (the tab strip sits above the footer `open list` button, which is also a `Queue`
+    /// target and must never qualify).
+    pub fn tab_cell_hit(frame: Option<&ui::Frame>, x: i32, y: i32) -> Option<QueueId> {
+        let f = frame?;
+        let top = f
+            .targets
+            .iter()
+            .filter(|(_, t)| matches!(t, Target::Queue(_)))
+            .map(|(r, _)| r.y)
+            .min()?;
+        f.targets.iter().find_map(|(r, t)| match t {
+            Target::Queue(q) if r.y == top && r.contains(x, y) => Some(*q),
+            _ => None,
+        })
+    }
+
+    /// A whole-frame send completed its submission (`submitted`): a pending tab select becomes
+    /// the last sent frame's select; a failed submission, or a whole send with no pending
+    /// select, leaves none.
+    pub fn whole_sent(&mut self, submitted: bool) {
+        let p = self.select_pending.take();
+        self.select_sent = if submitted { p } else { None };
+    }
+
+    /// Another whole-sized send (away, overlay, scheduler tick) replaced the select frame.
+    pub fn whole_replaced(&mut self) {
+        self.select_sent = None;
+    }
+
     /// A tap or swipe resolved to `target` (touched down at `t_down`). A page turn calls
     /// `drain(self, first)` to fold the already-queued turns: it returns `(net delta, turns)`.
     /// The targets every view treats alike go first ([`Session::tap_any`]); the rest dispatch on
@@ -80,9 +110,24 @@ impl Session {
 
     /// [`Session::on_tap`] with a search-key drain: a key handled in the search view calls
     /// `keys(self)` to fold the already-queued key taps, applied in order behind it.
+    #[cfg(test)]
     pub fn on_tap_keys(
         &mut self,
         target: Option<&Target>,
+        t_down: Instant,
+        now: u64,
+        drain: impl FnOnce(&Session, i32) -> (i32, usize),
+        keys: impl FnOnce(&Session) -> Vec<Target>,
+    ) -> Req {
+        self.on_tap_at(target, None, t_down, now, drain, keys)
+    }
+
+    /// [`Session::on_tap_keys`] with the queue tab cell the touch point lies in (`in_tab`, from
+    /// [`tab_cell_hit`]; `None` for a swipe or a touch outside the strip).
+    pub fn on_tap_at(
+        &mut self,
+        target: Option<&Target>,
+        in_tab: Option<QueueId>,
         t_down: Instant,
         now: u64,
         drain: impl FnOnce(&Session, i32) -> (i32, usize),
@@ -101,10 +146,24 @@ impl Session {
         let search_stale = matches!(self.view, View::Search { .. })
             && !target.is_some_and(coalesce::is_key)
             && is_stale(self.search_quiet, t_down);
-        if is_stale(self.nav_quiet, t_down) || search_stale {
+        // Exception: a second tap in the tab cell the last sent frame just selected opens its
+        // list (consumed once; a third stale tap gets none).
+        let second = match target {
+            Some(Target::Queue(q)) => {
+                matches!(self.view, View::Dashboard)
+                    && in_tab == Some(*q)
+                    && self.select_sent == Some(*q)
+            }
+            _ => false,
+        };
+        if second && is_stale(self.nav_quiet, t_down) {
+            logf!("tap: second tap on the just-selected tab");
+        } else if is_stale(self.nav_quiet, t_down) || search_stale {
             logf!("tap: dropped (touched before its frame)");
             return req;
         }
+        self.select_sent = None;
+        self.select_pending = None;
         // Any tap abandons a pending uncached open (a row tap below may set a new one).
         let abandoned = self.pending.take();
         self.pending_nav = None;
@@ -292,6 +351,7 @@ impl Session {
             self.go(View::Index { queue: *q, page });
         } else {
             self.queue_tab = *q;
+            self.select_pending = Some(*q);
         }
         Redraw::NAV
     }

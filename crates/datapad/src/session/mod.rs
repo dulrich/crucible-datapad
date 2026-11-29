@@ -188,6 +188,10 @@ pub struct Session {
     /// scheduler's whole tick, overlays): a tap touched down before it is dropped (it was aimed at
     /// the frame before). The exit hold never consults it.
     pub nav_quiet: Option<Instant>,
+    /// Queue tab a dashboard tap selected whose whole frame is not yet sent, and the tab whose
+    /// selecting frame was the last whole send: a stale second tap in that tab's cell opens it.
+    pub select_pending: Option<QueueId>,
+    pub select_sent: Option<QueueId>,
     /// The successful submission of the last search redraw: in the search view a non-key tap
     /// touched down before it is dropped (keys stay live: the keyboard does not move).
     pub search_quiet: Option<Instant>,
@@ -297,6 +301,8 @@ impl Session {
             turn_quiet: None,
             overlay_quiet: None,
             nav_quiet: None,
+            select_pending: None,
+            select_sent: None,
             search_quiet: None,
             away_pending: None,
             controls: false,

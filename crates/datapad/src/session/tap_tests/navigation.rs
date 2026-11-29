@@ -449,3 +449,158 @@ fn row_tap_held_behind_a_list_page_turn_is_dropped() {
     s.on_tap(Some(&row), after, 0, no_drain);
     assert!(matches!(s.view, View::Item { .. }), "{:?}", s.view);
 }
+
+// A tab select, its whole frame sent at `t + 5 ms`, then a second tap on the cell.
+fn cell(s: &Session, q: QueueId, topmost: bool) -> (i32, i32) {
+    let f = s.frame.as_ref().expect("frame");
+    let mut cells: Vec<_> = f
+        .targets
+        .iter()
+        .filter(|(_, t)| *t == Target::Queue(q))
+        .map(|(r, _)| *r)
+        .collect();
+    cells.sort_by_key(|r| r.y);
+    let r = if topmost { cells.first() } else { cells.last() }.expect("a cell");
+    (r.x + (r.w / 2) as i32, r.y + (r.h / 2) as i32)
+}
+
+fn tap_cell(s: &mut Session, q: QueueId, topmost: bool, target: Target, at: Instant) -> Req {
+    s.render(now_secs());
+    let (x, y) = cell(s, q, topmost);
+    let hit = Session::tab_cell_hit(s.frame.as_ref(), x, y);
+    s.on_tap_at(Some(&target), hit, at, 0, no_drain, |_| Vec::new())
+}
+
+fn select_sent(s: &mut Session, q: QueueId, t: Instant) {
+    cache_index(s, 3, |_| Some("today"));
+    let r = tap_cell(s, q, true, Target::Queue(q), t);
+    assert_eq!(r.draws, [whole(Wave::Nav, false)]);
+    assert_eq!(s.queue_tab, q);
+    s.nav_quiet = Some(t + std::time::Duration::from_millis(5));
+    s.whole_sent(true);
+}
+
+#[test]
+fn stale_second_tap_in_the_just_selected_tab_cell_opens_the_list() {
+    for q in [QueueId::Works, QueueId::Bookshelf] {
+        let mut t = session("second-tap");
+        let s = &mut t.s;
+        let t0 = Instant::now();
+        select_sent(s, q, t0);
+        let stale = t0 + std::time::Duration::from_millis(2);
+        tap_cell(s, q, true, Target::Queue(q), stale);
+        assert!(
+            matches!(&s.view, View::Index { queue, .. } if *queue == q),
+            "{q:?}: {:?}",
+            s.view
+        );
+        // Consumed: a third stale tap gets no exception.
+        s.view = View::Dashboard;
+        s.queue_tab = q;
+        s.nav_quiet = Some(t0 + std::time::Duration::from_millis(50));
+        let r = tap_cell(s, q, true, Target::Queue(q), stale);
+        assert_eq!(r, Req::default());
+        assert_eq!(s.view, View::Dashboard);
+    }
+}
+
+#[test]
+fn second_tap_not_stale_opens_the_list_and_a_fresh_footer_tap_opens() {
+    let mut t = session("second-fresh");
+    let s = &mut t.s;
+    let t0 = Instant::now();
+    select_sent(s, QueueId::Works, t0);
+    let after = t0 + std::time::Duration::from_millis(10);
+    tap_cell(
+        s,
+        QueueId::Works,
+        true,
+        Target::Queue(QueueId::Works),
+        after,
+    );
+    assert!(matches!(s.view, View::Index { .. }), "{:?}", s.view);
+    let mut t = session("footer-fresh");
+    let s = &mut t.s;
+    select_sent(s, QueueId::Works, t0);
+    tap_cell(
+        s,
+        QueueId::Works,
+        false,
+        Target::Queue(QueueId::Works),
+        after,
+    );
+    assert!(matches!(s.view, View::Index { .. }), "{:?}", s.view);
+}
+
+#[test]
+fn stale_taps_that_do_not_qualify_stay_dropped() {
+    let t0 = Instant::now();
+    let stale = t0 + std::time::Duration::from_millis(2);
+    let q = QueueId::Works;
+    // The footer `open list` button (same target, lower y).
+    let mut t = session("second-footer");
+    let s = &mut t.s;
+    select_sent(s, q, t0);
+    let r = tap_cell(s, q, false, Target::Queue(q), stale);
+    assert_eq!(r, Req::default());
+    assert_eq!(s.view, View::Dashboard);
+    // A different tab.
+    let mut t = session("second-other");
+    let s = &mut t.s;
+    select_sent(s, q, t0);
+    let r = tap_cell(
+        s,
+        QueueId::Today,
+        true,
+        Target::Queue(QueueId::Today),
+        stale,
+    );
+    assert_eq!(r, Req::default());
+    assert_eq!(s.queue_tab, q);
+    // A row.
+    let mut t = session("second-row");
+    let s = &mut t.s;
+    select_sent(s, QueueId::Today, t0);
+    s.render(now_secs());
+    let row = result_targets(s).first().cloned().expect("a row");
+    let r = s.on_tap_at(Some(&row), None, stale, 0, no_drain, |_| Vec::new());
+    assert_eq!(r, Req::default());
+    // A swipe-like tap (no cell).
+    let mut t = session("second-swipe");
+    let s = &mut t.s;
+    select_sent(s, q, t0);
+    let r = s.on_tap_at(Some(&Target::Queue(q)), None, stale, 0, no_drain, |_| {
+        Vec::new()
+    });
+    assert_eq!(r, Req::default());
+}
+
+#[test]
+fn failed_submission_or_a_replacing_whole_send_clears_the_exception() {
+    let t0 = Instant::now();
+    let stale = t0 + std::time::Duration::from_millis(2);
+    let q = QueueId::Works;
+    // Failed submission: never sent.
+    let mut t = session("second-failed");
+    let s = &mut t.s;
+    cache_index(s, 3, |_| Some("today"));
+    tap_cell(s, q, true, Target::Queue(q), t0);
+    s.nav_quiet = Some(t0 + std::time::Duration::from_millis(5));
+    s.whole_sent(false);
+    let r = tap_cell(s, q, true, Target::Queue(q), stale);
+    assert_eq!(r, Req::default());
+    // A whole tick (or any other send) replaced the select frame.
+    let mut t = session("second-replaced");
+    let s = &mut t.s;
+    select_sent(s, q, t0);
+    s.whole_replaced();
+    let r = tap_cell(s, q, true, Target::Queue(q), stale);
+    assert_eq!(r, Req::default());
+    // A whole send with no pending select clears it too.
+    let mut t = session("second-nopending");
+    let s = &mut t.s;
+    select_sent(s, q, t0);
+    s.whole_sent(true);
+    let r = tap_cell(s, q, true, Target::Queue(q), stale);
+    assert_eq!(r, Req::default());
+}
