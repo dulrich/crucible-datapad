@@ -4,6 +4,10 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.15.0 — 2026-11-28
+
+Faster drawing and taps: hardware floating point on the device, much faster gauges, feeds parsed once per refresh, remembered list wraps, and a quick second tab tap opens its list.
+
 - datapad: the device build uses hardware floating point (VFP): startup font loading and all text layout and glyph drawing are several times faster.
 - datapad: long reading lists (Backlog) page much faster after their first open in a session: title wrapping is remembered.
 - datapad: gauges draw about ten times faster, so the dashboard (Light, Home, tab select, refresh, wake) redraws much sooner.
