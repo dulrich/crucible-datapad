@@ -364,10 +364,7 @@ pub fn run() -> i32 {
     }
     let (code, after) = session(
         cfg,
-        Display {
-            fb: Oriented::new(fb, state.orientation),
-            marker: 0,
-        },
+        Display::new(Oriented::new(fb, state.orientation)),
         state,
         light_ok,
     );

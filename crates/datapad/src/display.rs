@@ -9,9 +9,20 @@ use crate::logf;
 
 const WAIT: Duration = Duration::from_secs(5);
 
-pub struct Display {
-    pub fb: Oriented<Framebuffer>,
-    pub marker: u32,
+/// A submitted EPDC update not yet known complete: marker, physical rect, waveform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InFlight {
+    marker: u32,
+    rect: Rect,
+    wf: Waveform,
+}
+
+pub struct Display<S: Screen = Framebuffer> {
+    pub fb: Oriented<S>,
+    marker: u32,
+    /// Submissions whose marker has not yet been waited to `Ok`, oldest first. An entry leaves
+    /// only on an `Ok` wait on its marker (never by age, count or a failed wait).
+    unresolved: Vec<InFlight>,
 }
 
 /// When an update was submitted and (if waited on) completed.
@@ -19,9 +30,64 @@ pub struct Display {
 pub struct Timing {
     pub submitted: Option<Instant>,
     pub complete: Option<Instant>,
+    /// Time spent in barrier waits on intersecting in-flight updates before the draw.
+    pub fence: Duration,
 }
 
-impl Display {
+/// Positive-area overlap (touching edges do not intersect).
+fn intersects(a: Rect, b: Rect) -> bool {
+    let (ax1, ay1) = (a.x as i64 + a.w as i64, a.y as i64 + a.h as i64);
+    let (bx1, by1) = (b.x as i64 + b.w as i64, b.y as i64 + b.h as i64);
+    (a.x as i64) < bx1 && (b.x as i64) < ax1 && (a.y as i64) < by1 && (b.y as i64) < ay1
+}
+
+impl<S: Screen> Display<S> {
+    pub fn new(fb: Oriented<S>) -> Self {
+        Display {
+            fb,
+            marker: 0,
+            unresolved: Vec::new(),
+        }
+    }
+
+    fn physical(&self, rect: Rect) -> Rect {
+        let g = self.fb.inner().geometry();
+        screen::to_physical_rect(self.fb.orientation(), g.width, g.height, rect)
+    }
+
+    /// Wait on every unresolved submission intersecting `phys` (oldest first) before a draw over
+    /// it. `Ok` resolves the entry; a failed wait keeps it and the draw proceeds.
+    fn fence(&mut self, phys: Rect) -> Duration {
+        let t0 = Instant::now();
+        let mut i = 0;
+        while i < self.unresolved.len() {
+            let e = self.unresolved[i];
+            if !intersects(e.rect, phys) {
+                i += 1;
+                continue;
+            }
+            match self.fb.wait(e.marker, WAIT) {
+                Ok(_) => {
+                    self.unresolved.remove(i);
+                }
+                Err(err) => {
+                    logf!(
+                        "display: fence timeout marker={} {:?}: {err}",
+                        e.marker,
+                        e.rect
+                    );
+                    i += 1;
+                }
+            }
+        }
+        t0.elapsed()
+    }
+
+    fn next_marker(&mut self) -> u32 {
+        self.marker = self.marker.wrapping_add(1).max(1);
+        self.marker
+    }
+
     pub fn update(
         &mut self,
         surface: &screen::Surface,
@@ -29,35 +95,52 @@ impl Display {
         wf: Waveform,
         mode: UpdateMode,
     ) -> Timing {
-        self.marker = self.marker.wrapping_add(1).max(1);
-        let m = self.marker;
         let mut t = Timing::default();
+        let phys = self.physical(rect);
+        t.fence = self.fence(phys);
+        let m = self.next_marker();
         let r = self
             .fb
             .present(surface, rect)
             .and_then(|_| self.fb.send_update(rect, wf, mode, m))
             .and_then(|_| {
+                self.unresolved.push(InFlight {
+                    marker: m,
+                    rect: phys,
+                    wf,
+                });
                 t.submitted = Some(Instant::now());
                 self.fb.wait(m, WAIT)
             });
         match r {
-            Ok(_) => t.complete = Some(Instant::now()),
+            Ok(_) => {
+                t.complete = Some(Instant::now());
+                self.unresolved.retain(|e| e.marker != m);
+            }
             Err(e) => logf!("display update {rect:?} {wf:?}: {e}"),
         }
         t
     }
 
-    /// Present and submit without waiting on the marker (the touch-down highlight).
-    pub fn flash(&mut self, surface: &screen::Surface, rect: Rect, wf: Waveform) {
-        self.marker = self.marker.wrapping_add(1).max(1);
-        let m = self.marker;
+    /// Present and submit without waiting on the marker (the touch-down highlight). Fences
+    /// intersecting in-flight updates first; returns the fence wait time.
+    pub fn flash(&mut self, surface: &screen::Surface, rect: Rect, wf: Waveform) -> Duration {
+        let phys = self.physical(rect);
+        let fence = self.fence(phys);
+        let m = self.next_marker();
         let r = self
             .fb
             .present(surface, rect)
             .and_then(|_| self.fb.send_update(rect, wf, UpdateMode::Partial, m));
-        if let Err(e) = r {
-            logf!("display flash {rect:?} {wf:?}: {e}");
+        match r {
+            Ok(_) => self.unresolved.push(InFlight {
+                marker: m,
+                rect: phys,
+                wf,
+            }),
+            Err(e) => logf!("display flash {rect:?} {wf:?}: {e}"),
         }
+        fence
     }
 
     /// The whole frame in one update.
@@ -151,7 +234,165 @@ pub const HIGHLIGHT_PX: u32 = 4;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use screen::Orientation;
+    use screen::{Geometry, Orientation, Software, WaitOutcome};
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ev {
+        Present(Rect),
+        Send(u32, Rect),
+        Wait(u32),
+    }
+
+    /// Recording screen double; waits on markers in `fail` time out.
+    struct Rec {
+        soft: Software,
+        log: Vec<Ev>,
+        fail: Rc<RefCell<HashSet<u32>>>,
+    }
+
+    impl Screen for Rec {
+        fn geometry(&self) -> Geometry {
+            self.soft.geometry()
+        }
+        fn present(&mut self, s: &screen::Surface, r: Rect) -> screen::Result<()> {
+            self.log.push(Ev::Present(r));
+            self.soft.present(s, r)
+        }
+        fn send_update(
+            &mut self,
+            r: Rect,
+            wf: Waveform,
+            mode: UpdateMode,
+            m: u32,
+        ) -> screen::Result<i32> {
+            self.log.push(Ev::Send(m, r));
+            self.soft.send_update(r, wf, mode, m)
+        }
+        fn wait(&mut self, m: u32, t: Duration) -> screen::Result<WaitOutcome> {
+            self.log.push(Ev::Wait(m));
+            if self.fail.borrow().contains(&m) {
+                return Err(screen::Error::Timeout(t));
+            }
+            Ok(WaitOutcome {
+                raw: 0,
+                elapsed: Duration::ZERO,
+            })
+        }
+    }
+
+    fn rig(o: Orientation) -> (Display<Rec>, Rc<RefCell<HashSet<u32>>>, screen::Surface) {
+        let fail = Rc::new(RefCell::new(HashSet::new()));
+        let rec = Rec {
+            soft: Software::new(100, 200),
+            log: Vec::new(),
+            fail: fail.clone(),
+        };
+        (
+            Display::new(Oriented::new(rec, o)),
+            fail,
+            screen::Surface::new(200, 200, 255),
+        )
+    }
+
+    const WF: Waveform = Waveform::Du;
+    const PM: UpdateMode = UpdateMode::Partial;
+
+    fn pos(d: &Display<Rec>, ev: impl Fn(&Ev) -> bool) -> Option<usize> {
+        d.fb.inner().log.iter().position(ev)
+    }
+
+    fn markers(d: &Display<Rec>) -> Vec<u32> {
+        d.unresolved.iter().map(|e| e.marker).collect()
+    }
+
+    #[test]
+    fn flash_then_intersecting_update_fences_first() {
+        let (mut d, _f, s) = rig(Orientation::Portrait);
+        d.flash(&s, Rect::new(0, 0, 50, 50), WF);
+        assert_eq!(markers(&d), vec![1]);
+        d.update(&s, Rect::new(40, 40, 30, 30), WF, PM);
+        let w = pos(&d, |e| *e == Ev::Wait(1)).expect("fence wait");
+        let p = pos(&d, |e| matches!(e, Ev::Present(r) if r.x == 40)).unwrap();
+        assert!(w < p, "fence before present");
+        assert!(markers(&d).is_empty(), "both resolved");
+    }
+
+    #[test]
+    fn disjoint_update_does_not_fence() {
+        let (mut d, _f, s) = rig(Orientation::Portrait);
+        d.flash(&s, Rect::new(0, 0, 50, 50), WF);
+        d.update(&s, Rect::new(50, 0, 30, 30), WF, PM); // touching edge only
+        assert_eq!(pos(&d, |e| *e == Ev::Wait(1)), None);
+        assert_eq!(markers(&d), vec![1]);
+    }
+
+    #[test]
+    fn failed_wait_stays_unresolved_and_fences_next_draw() {
+        let (mut d, fail, s) = rig(Orientation::Portrait);
+        fail.borrow_mut().extend([1, 2]);
+        let r = Rect::new(0, 0, 50, 50);
+        d.update(&s, r, WF, PM);
+        assert_eq!(markers(&d), vec![1], "own wait failed");
+        d.update(&s, r, WF, PM); // fence on 1 fails too; its own wait (2) fails
+        let log = &d.fb.inner().log;
+        let presents: Vec<usize> = (0..log.len())
+            .filter(|&i| matches!(log[i], Ev::Present(_)))
+            .collect();
+        // Wait(1) #1 is the first update's own wait; the fence wait is the second one.
+        let w = log.iter().rposition(|e| *e == Ev::Wait(1)).unwrap();
+        let p = presents[1];
+        assert!(log.iter().filter(|e| **e == Ev::Wait(1)).count() == 2);
+        assert!(w < p, "fenced before the second present");
+        assert!(
+            pos(&d, |e| matches!(e, Ev::Send(2, _))).is_some(),
+            "draw still sent"
+        );
+        assert_eq!(markers(&d), vec![1, 2]);
+    }
+
+    #[test]
+    fn fence_follows_physical_overlap_across_orientations() {
+        let (mut d, _f, s) = rig(Orientation::Landscape);
+        // Landscape logical (0,0,20,20) -> physical top-right (80,0,20,20).
+        d.flash(&s, Rect::new(0, 0, 20, 20), WF);
+        d.fb.set_orientation(Orientation::Portrait);
+        // Portrait (0,0,20,20) is logically identical but physically disjoint: no fence.
+        d.update(&s, Rect::new(0, 0, 20, 20), WF, PM);
+        assert_eq!(pos(&d, |e| *e == Ev::Wait(1)), None);
+        // Portrait (85,5,10,10) logically disjoint from (0,0,20,20), physically inside it.
+        d.update(&s, Rect::new(85, 5, 10, 10), WF, PM);
+        assert!(pos(&d, |e| *e == Ev::Wait(1)).is_some());
+    }
+
+    #[test]
+    fn flash_fences_an_in_flight_predecessor() {
+        let (mut d, fail, s) = rig(Orientation::Portrait);
+        fail.borrow_mut().insert(1);
+        let r = Rect::new(10, 10, 30, 30);
+        d.update(&s, r, WF, PM);
+        assert_eq!(markers(&d), vec![1]);
+        fail.borrow_mut().clear();
+        d.flash(&s, r, WF);
+        let log = &d.fb.inner().log;
+        let w = log.iter().rposition(|e| *e == Ev::Wait(1)).unwrap();
+        let p = log
+            .iter()
+            .position(|e| matches!(e, Ev::Send(2, _)))
+            .unwrap();
+        let pr = log
+            .iter()
+            .rposition(|e| matches!(e, Ev::Present(_)))
+            .unwrap();
+        assert!(w < pr && pr < p, "fence wait precedes flash present");
+        assert_eq!(
+            markers(&d),
+            vec![2],
+            "predecessor resolved, flash in flight"
+        );
+    }
 
     #[test]
     fn diff_rect_is_the_changed_bounding_box() {
