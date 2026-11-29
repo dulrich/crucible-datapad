@@ -4,6 +4,10 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.16.0 — 2026-11-29
+
+Faster lists, feeds and note opens: text wraps in one pass, cached feeds decode once, notes with images read only the drawn page's images, and mark-reads reach crucible-vault again.
+
 - datapad-feed: speaks crucible-vault socket protocol 2 (the daemon refuses version 1 since its protocol-2 release), so bundle rebuilds and mark-read writes work again; the reading list had stopped updating and every mark-read returned 502.
 - Faster text wrapping: long lists and note pages.
 - Faster feed parsing.
