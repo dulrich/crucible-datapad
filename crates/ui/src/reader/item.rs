@@ -20,8 +20,9 @@ pub struct ItemLayout {
 }
 
 impl ItemLayout {
-    /// Lay `item` out for `orientation`. `images` maps an image block's `src` to its pixels
-    /// (copied here once); a missing or mismatched image draws its placeholder.
+    /// Lay `item` out for `orientation`. `images` maps an image block's `src` to its pixels; only
+    /// the size is kept (a missing, unreadable or mismatched image lays out as its placeholder),
+    /// and the pixels are supplied again at draw time ([`ItemLayout::page_frame_with`]).
     pub fn new<'a>(
         fonts: &Fonts,
         item: &ReadingItem,
@@ -29,14 +30,26 @@ impl ItemLayout {
         preset: u8,
         images: &dyn Fn(&str) -> Option<Gray<'a>>,
     ) -> ItemLayout {
-        ItemLayout::from_blocks(
+        ItemLayout::new_dims(fonts, item, orientation, preset, &gray_dims(images))
+    }
+
+    /// [`ItemLayout::new`] from decoded sizes: `dims` gives the `(w, h)` of a `src` whose file is a
+    /// readable PGM (header valid, raster complete), else `None`.
+    pub fn new_dims(
+        fonts: &Fonts,
+        item: &ReadingItem,
+        orientation: Orientation,
+        preset: u8,
+        dims: &dyn Fn(&str) -> Option<(u32, u32)>,
+    ) -> ItemLayout {
+        ItemLayout::from_blocks_dims(
             fonts,
             &item.title,
             Some((&item.title, item.publication.as_deref())),
             &item.blocks,
             orientation,
             preset,
-            images,
+            dims,
         )
     }
 
@@ -52,6 +65,27 @@ impl ItemLayout {
         preset: u8,
         images: &dyn Fn(&str) -> Option<Gray<'a>>,
     ) -> ItemLayout {
+        ItemLayout::from_blocks_dims(
+            fonts,
+            header,
+            lead,
+            blocks,
+            orientation,
+            preset,
+            &gray_dims(images),
+        )
+    }
+
+    /// [`ItemLayout::from_blocks`] from decoded sizes (see [`ItemLayout::new_dims`]).
+    pub fn from_blocks_dims(
+        fonts: &Fonts,
+        header: &str,
+        lead: Option<(&str, Option<&str>)>,
+        blocks: &[Block],
+        orientation: Orientation,
+        preset: u8,
+        dims: &dyn Fn(&str) -> Option<(u32, u32)>,
+    ) -> ItemLayout {
         ItemLayout::build(
             fonts,
             header,
@@ -59,18 +93,18 @@ impl ItemLayout {
             blocks,
             Geo::immersive(orientation),
             preset,
-            images,
+            dims,
         )
     }
 
-    fn build<'a>(
+    fn build(
         fonts: &Fonts,
         header: &str,
         lead: Option<(&str, Option<&str>)>,
         blocks: &[Block],
         g: Geo,
         preset: u8,
-        images: &dyn Fn(&str) -> Option<Gray<'a>>,
+        images: &dyn Fn(&str) -> Option<(u32, u32)>,
     ) -> ItemLayout {
         let preset = preset.min(READER_SIZES.len() as u8 - 1);
         let built = build_lines(fonts, lead, blocks, PRESET_SCALE[preset as usize], images);
@@ -108,8 +142,18 @@ impl ItemLayout {
             &note.blocks,
             Geo::new(orientation),
             preset,
-            images,
+            &gray_dims(images),
         )
+    }
+
+    /// The `src` of every found image line on `page` (clamped), in page order: the images a draw
+    /// of that page needs pixels for.
+    pub fn page_image_srcs(&self, page: usize) -> Vec<&str> {
+        let page = page.min(self.pages.len() - 1);
+        self.pages[page]
+            .iter()
+            .filter_map(|&(i, _)| self.lines[i].img.as_ref()?.src.as_deref())
+            .collect()
     }
 
     pub fn orientation(&self) -> Orientation {
@@ -208,11 +252,25 @@ impl ItemLayout {
         nav: &BarNav,
         controls: Option<&ReaderControls>,
     ) -> Frame {
+        self.page_frame_with(fonts, page, nav, controls, &|_| None)
+    }
+
+    /// [`ItemLayout::page_frame`] with `pixels`, the draw-time lookup from an image block's `src`
+    /// to its pixels. A found image whose lookup is `None`, or whose size differs from the laid-out
+    /// one, draws the placeholder at the laid-out height.
+    pub fn page_frame_with<'a>(
+        &self,
+        fonts: &Fonts,
+        page: usize,
+        nav: &BarNav,
+        controls: Option<&ReaderControls>,
+        pixels: &dyn Fn(&str) -> Option<Gray<'a>>,
+    ) -> Frame {
         let g = self.g;
         let count = self.pages.len();
         let page = page.min(count - 1);
         let mut c = Canvas::new(fonts, g.o);
-        let notes = self.draw_lines(&mut c, page);
+        let notes = self.draw_lines(&mut c, page, pixels);
         match controls {
             None => {
                 draw_info(&mut c, g, &self.title, page, count, nav.progress);
@@ -243,7 +301,7 @@ impl ItemLayout {
         let mut c = Canvas::new(fonts, g.o);
         let back = back_header(&mut c, &self.title);
         let zones = pager_footer(&mut c, g, page, count);
-        let notes = self.draw_lines(&mut c, page);
+        let notes = self.draw_lines(&mut c, page, &|_| None);
         // Controls first, then note targets, then the page zones (first match wins).
         c.targets.push(back);
         c.targets.extend(notes);
@@ -252,14 +310,19 @@ impl ItemLayout {
     }
 
     /// Draw `page`'s lines; the note-reference hit rects (underlined spans, widened to a fingertip).
-    fn draw_lines(&self, c: &mut Canvas, page: usize) -> Vec<(Rect, Target)> {
+    fn draw_lines<'a>(
+        &self,
+        c: &mut Canvas,
+        page: usize,
+        pixels: &dyn Fn(&str) -> Option<Gray<'a>>,
+    ) -> Vec<(Rect, Target)> {
         let g = self.g;
         let fonts = c.f;
         let mut notes: Vec<(Rect, Target)> = Vec::new();
         for &(i, y) in &self.pages[page] {
             let l = &self.lines[i];
             if let Some(img) = &l.img {
-                draw_image(g, fonts, &mut c.s, img, y, l.h);
+                draw_image(g, fonts, &mut c.s, img, y, l.h, pixels);
                 continue;
             }
             let x = g.tx + l.indent;
@@ -290,6 +353,18 @@ impl ItemLayout {
             }
         }
         notes
+    }
+}
+
+/// Adapt a pixel lookup to a size lookup: a buffer counts only when [`parse_pgm`]-style checks
+/// hold (both sides positive, raster complete).
+fn gray_dims<'f, 'a>(
+    images: &'f dyn Fn(&str) -> Option<Gray<'a>>,
+) -> impl Fn(&str) -> Option<(u32, u32)> + 'f + use<'f, 'a> {
+    move |s| {
+        images(s)
+            .filter(|g| g.w > 0 && g.h > 0 && g.data.len() >= g.w as usize * g.h as usize)
+            .map(|g| (g.w, g.h))
     }
 }
 

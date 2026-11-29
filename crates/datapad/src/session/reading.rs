@@ -6,16 +6,17 @@ use crate::net;
 use crate::sched::Wave;
 use crate::session::{frac_percent, percent, NetCmd, Req, Resume, Session};
 use crate::state::{BookAnchor, NoteAnchor};
-use crate::store::{load_images, needs_fetch_with};
+use crate::store::{image_heads, needs_fetch_with, read_image_body, ImgHead};
 use crate::view::{Origin, View};
 use feeds::cache::{CacheError, Cached};
 use feeds::models::{item_key, Book};
 use screen::Orientation;
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 use ui::{BarNav, Frame, ItemLayout, ReaderControls, ReadingItem, Source};
 
-/// Raw PGM bytes of images, keyed by wire `src`.
-type Images = HashMap<String, Vec<u8>>;
+/// The open-time record of a note's images (header size and readability), keyed by wire `src`.
+type Heads = HashMap<String, ImgHead>;
 
 /// A section laid out for one orientation and preset.
 pub(super) struct SecLayout {
@@ -33,26 +34,37 @@ pub(super) struct BookSrc {
 
 /// The open item or book (any of its views): a note is a one-section book (section 0, laid out
 /// from the item its view carries). One layout cache keyed on (section, orientation, preset),
-/// one image map; the network policy for images stays per kind (a note loads its images at open,
-/// a book per section with the fetch hints of [`Session::book_hints`]).
+/// one image map; the images stay per kind: a note records image headers at open and reads the
+/// pixel bytes of the drawn page ([`Session::load_page_images`]), a book loads a section's images
+/// whole with the fetch hints of [`Session::book_hints`].
 pub(super) struct Reading {
     /// `None` = a note.
     pub(super) book: Option<BookSrc>,
     /// The laid-out section ([`Reading::fresh`] is the one freshness test).
     pub(super) sec: Option<SecLayout>,
-    /// Raw PGMs of section `images_for`, keyed by wire `src`.
+    /// Raw PGMs keyed by wire `src`: a book's section `images_for`, or a note's drawn page (never
+    /// more than that page's images).
     pub(super) images: HashMap<String, Vec<u8>>,
     pub(super) images_for: Option<u32>,
+    /// A note's open-time image record (empty for a book).
+    pub(super) heads: Heads,
+    /// The srcs whose bodies were last read for the note page on screen (tried, readable or not).
+    pub(super) loaded: Vec<String>,
+    /// Srcs whose draw-time read failed, already logged this open.
+    pub(super) warned: HashSet<String>,
 }
 
 impl Reading {
-    /// A note with its images (loaded when it was opened).
-    fn note(images: HashMap<String, Vec<u8>>) -> Reading {
+    /// A note with its image header record (made when it was opened).
+    fn note(heads: Heads) -> Reading {
         Reading {
             book: None,
             sec: None,
-            images,
+            images: HashMap::new(),
             images_for: Some(0),
+            heads,
+            loaded: Vec::new(),
+            warned: HashSet::new(),
         }
     }
 
@@ -92,6 +104,17 @@ impl Reading {
     }
 }
 
+/// The pixels of `src` from raw PGMs (`None` when absent or not a readable PGM).
+fn pixels_of<'a>(images: &'a HashMap<String, Vec<u8>>, src: &str) -> Option<ui::Gray<'a>> {
+    let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
+    Some(ui::Gray { w, h, data })
+}
+
+/// The decoded size of a readable image, for the layout: from a note's header record.
+fn head_dims(heads: &Heads, src: &str) -> Option<(u32, u32)> {
+    heads.get(src).filter(|h| h.readable).map(|h| (h.w, h.h))
+}
+
 /// The title of `section`: the first contents entry that lands in it, else the book's title.
 fn section_title(book: &Book, section: u32) -> &str {
     book.toc
@@ -128,6 +151,7 @@ impl Session {
     pub(super) fn reading_frame(&self, now: u64) -> Option<Frame> {
         let r = self.read.as_ref()?;
         let shown = self.controls;
+        let look = |src: &str| pixels_of(&r.images, src);
         match (&self.view, &r.book) {
             (
                 View::Item {
@@ -159,7 +183,7 @@ impl Session {
                         marked,
                     },
                 });
-                Some(l.page_frame(&self.fonts, *page, &nav, c.as_ref()))
+                Some(l.page_frame_with(&self.fonts, *page, &nav, c.as_ref(), &look))
             }
             (View::Book { section, page, .. }, Some(b)) => {
                 let l = r.fresh(*section, self.orientation, self.prefs.reader_preset())?;
@@ -177,7 +201,7 @@ impl Session {
                         author: b.book.author.as_deref(),
                     },
                 });
-                Some(l.page_frame(&self.fonts, *page, &nav, c.as_ref()))
+                Some(l.page_frame_with(&self.fonts, *page, &nav, c.as_ref(), &look))
             }
             _ => None,
         }
@@ -202,12 +226,9 @@ impl Session {
         if r.fresh(section, self.orientation, preset).is_none() {
             let layout = match (&self.view, &r.book) {
                 (View::Item { item, .. }, None) => {
-                    let images = &r.images;
-                    let look = |src: &str| {
-                        let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
-                        Some(ui::Gray { w, h, data })
-                    };
-                    ItemLayout::new(&self.fonts, item, self.orientation, preset, &look)
+                    let heads = &r.heads;
+                    let dims = |src: &str| head_dims(heads, src);
+                    ItemLayout::new_dims(&self.fonts, item, self.orientation, preset, &dims)
                 }
                 (View::Book { .. }, Some(b)) => {
                     let sec = self.store.load_section(&b.book.id, &b.rev, section)?;
@@ -216,18 +237,16 @@ impl Session {
                         r.images_for = Some(section);
                     }
                     let images = &r.images;
-                    let look = |src: &str| {
-                        let (w, h, data) = ui::parse_pgm(images.get(src)?)?;
-                        Some(ui::Gray { w, h, data })
-                    };
-                    ItemLayout::from_blocks(
+                    // Dims from the bytes already in hand (a section's images are eager).
+                    let dims = |src: &str| pixels_of(images, src).map(|g| (g.w, g.h));
+                    ItemLayout::from_blocks_dims(
                         &self.fonts,
                         &b.book.title,
                         None,
                         &sec.blocks,
                         self.orientation,
                         preset,
-                        &look,
+                        &dims,
                     )
                 }
                 _ => return None,
@@ -253,7 +272,7 @@ impl Session {
 
     /// Open `id` from the cache only (never brings Wi-Fi up). Images on disk are shown, the rest
     /// are placeholders. The item and its images; `None` = not cached.
-    pub(super) fn open_cached(&self, id: &str) -> Option<(ReadingItem, Images)> {
+    pub(super) fn open_cached(&self, id: &str) -> Option<(ReadingItem, Heads)> {
         self.open_read(id, self.cache.read::<ReadingItem>(&item_key(id)))
     }
 
@@ -262,7 +281,7 @@ impl Session {
         &self,
         id: &str,
         read: Result<Option<Cached<ReadingItem>>, CacheError>,
-    ) -> Option<(ReadingItem, Images)> {
+    ) -> Option<(ReadingItem, Heads)> {
         let item = match read {
             Ok(Some(c)) => c.value,
             Ok(None) => return None,
@@ -271,14 +290,77 @@ impl Session {
                 return None;
             }
         };
-        // Images are keyed to the id that was opened, never to an id the payload claims.
-        let images = if item.id == id {
-            load_images(self.cache.dir(), &item)
+        // Images are keyed to the id that was opened, never to an id the payload claims. Only the
+        // headers are read here; pixel bytes follow per drawn page.
+        let heads = if item.id == id {
+            let t = Instant::now();
+            let heads = image_heads(self.cache.dir(), &item);
+            logf!(
+                "item {id}: images {} headers in {:.1} ms",
+                heads.len(),
+                t.elapsed().as_secs_f64() * 1e3
+            );
+            heads
         } else {
             logf!("item {id}: payload id {:?} differs; no images", item.id);
             HashMap::new()
         };
-        Some((item, images))
+        Some((item, heads))
+    }
+
+    /// Read the pixel bytes of the found images on the note page about to be drawn into
+    /// `Reading.images`, replacing the previous page's. A redraw of the same page reads nothing; a
+    /// body that cannot be read, is short, or whose header size differs from the open-time record
+    /// is left out (the page draws its placeholder at the laid-out height) and logged once per src.
+    pub(super) fn load_page_images(&mut self) {
+        let View::Item { item, page, .. } = &self.view else {
+            return;
+        };
+        let Some(r) = self.read.as_mut().filter(|r| r.book.is_none()) else {
+            return;
+        };
+        let Some(l) = r.sec.as_ref().map(|s| &s.layout) else {
+            return;
+        };
+        let mut srcs: Vec<String> = Vec::new();
+        for s in l.page_image_srcs(*page) {
+            if !srcs.iter().any(|x| x == s) {
+                srcs.push(s.to_string());
+            }
+        }
+        if srcs == r.loaded {
+            return;
+        }
+        r.images.clear();
+        let t = Instant::now();
+        let mut bytes = 0usize;
+        for src in &srcs {
+            let body = read_image_body(self.cache.dir(), &item.id, src);
+            let why = match (&body, r.heads.get(src)) {
+                (None, _) => "unreadable",
+                (Some(b), Some(h)) => match ui::parse_pgm(b) {
+                    Some((w, hh, _)) if (w, hh) == (h.w, h.h) => "",
+                    Some(_) => "size changed since open",
+                    None => "short or invalid",
+                },
+                (Some(_), None) => "no open record",
+            };
+            if let (true, Some(b)) = (why.is_empty(), body) {
+                bytes += b.len();
+                r.images.insert(src.clone(), b);
+            } else if r.warned.insert(src.clone()) {
+                logf!("item {}: image {src}: {why}; placeholder", item.id);
+            }
+        }
+        if !srcs.is_empty() {
+            logf!(
+                "item {}: page {page} images {} ({bytes} bytes) in {:.1} ms",
+                item.id,
+                srcs.len(),
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        r.loaded = srcs;
     }
 
     /// The reading position of the item or book under any sub-view, from its live layout:
@@ -358,7 +440,7 @@ impl Session {
     /// Open a cached item from the current index page or the dashboard, or from the open item
     /// (next/prev keeps its queue and origin). The page is the remembered one when it was left
     /// under this orientation and reader preset, else 0; `render` clamps it to the page count.
-    pub(super) fn open_item(&mut self, item: ReadingItem, images: Images) {
+    pub(super) fn open_item(&mut self, item: ReadingItem, heads: Heads) {
         let (queue, origin) = match &self.view {
             View::Index { queue, page } => (*queue, Origin::Index(*page)),
             View::Item { queue, origin, .. } => (*queue, *origin),
@@ -380,7 +462,7 @@ impl Session {
         }
         // Every open starts hidden; a prev/next step under the stay-shown setting shows them after.
         self.controls = false;
-        self.read = Some(Reading::note(images));
+        self.read = Some(Reading::note(heads));
         self.go(View::Item {
             item: Box::new(item),
             page: 0,
@@ -403,12 +485,12 @@ impl Session {
             .and_then(|i| i.items.iter().rev().find(|e| e.id == id))
             .and_then(|e| e.rev.clone());
         let stale = needs_fetch_with(&self.cache, id, index_rev.as_deref(), cached);
-        if let Some((item, images)) = self.open_read(id, read) {
+        if let Some((item, heads)) = self.open_read(id, read) {
             if stale {
                 // Shown as cached now; refreshed in the background (no hot swap).
                 req.net.push(NetCmd::Prefetch(vec![id.to_string()]));
             }
-            self.open_item(item, images);
+            self.open_item(item, heads);
             Some(Wave::Nav)
         } else if self.cfg.reading_base().is_some() {
             self.pending = Some(id.to_string());
@@ -427,6 +509,7 @@ mod tests {
     use crate::net::NetDone;
     use crate::sched::Wave;
     use crate::session::testkit::*;
+    use crate::session::Session;
     use crate::session::{Draw, NetCmd, Req};
     use crate::state;
     use crate::state::State;
@@ -836,5 +919,163 @@ mod tests {
         // Index without a rev: a cached item is current, nothing is prefetched.
         assert!(s.open_row("a", &mut req).is_some());
         assert!(req.net.is_empty(), "{:?}", req.net);
+    }
+
+    /// A note of `texts` paragraphs, an image block (declared `600x300`), as many paragraphs and a
+    /// second image block; the files `0.pgm`/`1.pgm` hold `fill` rasters of `dims` (a file absent
+    /// when `None`).
+    fn cache_image_note(s: &Session, texts: usize, dims: [Option<(u32, u32)>; 2], fills: [u8; 2]) {
+        let para = serde_json::json!({"kind": "paragraph", "text": "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor."});
+        let image = |n: u32| {
+            serde_json::json!({"kind": "image", "src": format!("img/img/{n}.pgm"),
+                               "w": 600, "h": 300, "alt": "pic"})
+        };
+        let mut blocks = vec![para.clone(); texts];
+        blocks.push(image(0));
+        blocks.extend(vec![para; texts]);
+        blocks.push(image(1));
+        let body = serde_json::json!({"id": "img", "title": "t", "blocks": blocks}).to_string();
+        s.cache.write(&item_key("img"), &body).unwrap();
+        let dir = s.cache.dir().join("img/img");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (n, d) in dims.iter().enumerate() {
+            if let Some((w, h)) = *d {
+                put_pgm(&dir.join(format!("{n}.pgm")), w, h, fills[n]);
+            }
+        }
+    }
+
+    fn put_pgm(path: &std::path::Path, w: u32, h: u32, v: u8) {
+        let mut b = format!("P5\n{w} {h}\n255\n").into_bytes();
+        b.extend(std::iter::repeat_n(v, (w * h) as usize));
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// Open the cached `img` note and lay it out (page 0 drawn).
+    fn open_img(s: &mut Session) {
+        let (item, heads) = s.open_cached("img").unwrap();
+        s.open_item(item, heads);
+        s.render(0);
+    }
+
+    /// Pages that carry a found image, with the page breaks as `(srcs per page)`.
+    fn image_pages(s: &Session) -> (Vec<usize>, Vec<Vec<String>>) {
+        let l = s.layout().unwrap();
+        let per: Vec<Vec<String>> = (0..l.page_count())
+            .map(|p| l.page_image_srcs(p).into_iter().map(String::from).collect())
+            .collect();
+        let with = (0..per.len()).filter(|&p| !per[p].is_empty()).collect();
+        (with, per)
+    }
+
+    /// Pixels of `v` on the drawn frame.
+    fn count(s: &Session, v: u8) -> usize {
+        s.frame
+            .as_ref()
+            .unwrap()
+            .surface
+            .data()
+            .iter()
+            .filter(|&&p| p == v)
+            .count()
+    }
+
+    fn show(s: &mut Session, page: usize) {
+        s.view.set_page(page);
+        s.render(0);
+    }
+
+    #[test]
+    fn a_note_whose_first_page_has_no_image_reads_no_body() {
+        let mut t = session("img-first");
+        let s = &mut t.s;
+        cache_image_note(s, 40, [Some((600, 300)), Some((600, 300))], [0x77, 0x77]);
+        let before = crate::store::body_reads();
+        open_img(s);
+        let (with, _) = image_pages(s);
+        assert!(with[0] > 0, "the fixture pushes the first image off page 0");
+        assert_eq!(s.read.as_ref().unwrap().heads.len(), 2);
+        assert_eq!(crate::store::body_reads(), before, "open + page 0: no body");
+        assert!(s.read.as_ref().unwrap().images.is_empty());
+    }
+
+    #[test]
+    fn drawing_an_image_page_reads_only_its_images_and_a_redraw_reads_none() {
+        let mut t = session("img-page");
+        let s = &mut t.s;
+        cache_image_note(s, 40, [Some((600, 300)), Some((600, 300))], [0x77, 0x77]);
+        open_img(s);
+        let (with, per) = image_pages(s);
+        let p = with[0];
+        let before = crate::store::body_reads();
+        show(s, p);
+        assert_eq!(crate::store::body_reads() - before, per[p].len());
+        assert!(count(s, 0x77) >= 600 * 300, "the page draws its raster");
+        // The same page again, controls shown and hidden: nothing is read.
+        s.controls = true;
+        s.render(0);
+        s.controls = false;
+        s.render(0);
+        assert_eq!(crate::store::body_reads() - before, per[p].len());
+        assert_eq!(s.read.as_ref().unwrap().images.len(), per[p].len());
+        // A page of the other image replaces it; a text-only page holds none.
+        show(s, *with.last().unwrap());
+        assert!(s.read.as_ref().unwrap().images.len() <= 1);
+        show(s, 0);
+        assert!(s.read.as_ref().unwrap().images.is_empty());
+    }
+
+    #[test]
+    fn a_vanished_or_resized_file_draws_the_placeholder_without_reflow() {
+        for scenario in ["deleted", "other-dims", "same-size"] {
+            let mut t = session(&format!("img-{scenario}"));
+            let s = &mut t.s;
+            cache_image_note(s, 40, [Some((600, 300)), Some((600, 300))], [0x77, 0x77]);
+            open_img(s);
+            let (with, per) = image_pages(s);
+            let count_before = s.layout().unwrap().page_count();
+            let p = with[0];
+            let path = s.cache.dir().join("img/img/0.pgm");
+            match scenario {
+                "deleted" => std::fs::remove_file(&path).unwrap(),
+                "other-dims" => put_pgm(&path, 300, 300, 0x77),
+                _ => put_pgm(&path, 600, 300, 0x22),
+            }
+            show(s, p);
+            match scenario {
+                "same-size" => {
+                    assert!(count(s, 0x22) >= 600 * 300, "the new raster is drawn");
+                    assert!(count(s, 0x77) < 600 * 300, "{}", count(s, 0x77));
+                }
+                _ => {
+                    assert!(count(s, 0x77) < 600 * 300, "{scenario}: placeholder");
+                    assert!(s.read.as_ref().unwrap().warned.contains("img/img/0.pgm"));
+                }
+            }
+            // The layout is the one made at open, and a re-layout from the record equals it.
+            assert_eq!(s.layout().unwrap().page_count(), count_before);
+            s.drop_layouts();
+            s.render(0);
+            let (_, again) = image_pages(s);
+            assert_eq!(again, per, "{scenario}: page breaks unchanged");
+        }
+    }
+
+    #[test]
+    fn a_pgm_whose_size_differs_from_its_block_lays_out_as_the_placeholder() {
+        let mut t = session("img-mismatch");
+        let s = &mut t.s;
+        cache_image_note(s, 40, [Some((100, 50)), None], [0x77, 0x77]);
+        let before = crate::store::body_reads();
+        open_img(s);
+        let (with, _) = image_pages(s);
+        assert!(
+            with.is_empty(),
+            "no found image: every line is a placeholder"
+        );
+        for p in 0..s.layout().unwrap().page_count() {
+            show(s, p);
+        }
+        assert_eq!(crate::store::body_reads(), before);
     }
 }

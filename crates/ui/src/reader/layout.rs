@@ -6,9 +6,13 @@ pub(super) const PLACEHOLDER_H: i32 = 120;
 pub(super) const QUOTE_INDENT: i32 = 36;
 pub(super) const LEVEL_INDENT: i32 = 36;
 
+/// An image line: the layout keeps only what drawing needs; pixels come from a lookup at draw time.
 pub(super) struct Img {
-    /// Pixel source when the buffer is present and matches `w`x`h`.
-    pub(super) pixels: Option<(u32, u32, Vec<u8>)>,
+    /// The block's `src` when the image was found (readable, decoded size = declared size).
+    pub(super) src: Option<String>,
+    /// The laid-out (decoded) size; a draw-time buffer of another size draws the placeholder.
+    pub(super) w: u32,
+    pub(super) h: u32,
     pub(super) alt: String,
 }
 
@@ -288,12 +292,12 @@ pub(super) fn plain(text: &str, w: Weight) -> Run<'_> {
 }
 
 /// `lead`: an optional `(title, publication)` laid out before the blocks.
-pub(super) fn build_lines<'a>(
+pub(super) fn build_lines(
     f: &Fonts,
     lead: Option<(&str, Option<&str>)>,
     blocks: &[Block],
     k: f32,
-    images: &dyn Fn(&str) -> Option<Gray<'a>>,
+    images: &dyn Fn(&str) -> Option<(u32, u32)>,
 ) -> Built {
     let mut out = Vec::new();
     let mut note_ids = Vec::new();
@@ -362,11 +366,12 @@ pub(super) fn build_lines<'a>(
     }
 }
 
-/// One atomic image line: the supplied buffer when it matches the declared size, else a placeholder.
-pub(super) fn image_line<'a>(
+/// One atomic image line: found when `dims` gives the decoded size of a readable image equal to
+/// the declared one, else a placeholder.
+pub(super) fn image_line(
     b: &Block,
     block: u32,
-    images: &dyn Fn(&str) -> Option<Gray<'a>>,
+    images: &dyn Fn(&str) -> Option<(u32, u32)>,
 ) -> Line {
     let alt = b
         .alt
@@ -375,19 +380,14 @@ pub(super) fn image_line<'a>(
         .filter(|a| !a.is_empty())
         .unwrap_or("image")
         .to_string();
-    let found = b.src.as_deref().and_then(images).filter(|g| {
-        Some(g.w) == b.w
-            && Some(g.h) == b.h
-            && g.w > 0
-            && g.h > 0
-            && g.data.len() >= g.w as usize * g.h as usize
-    });
-    let (h, pixels) = match found {
-        Some(g) => (
-            g.h as i32,
-            Some((g.w, g.h, g.data[..g.w as usize * g.h as usize].to_vec())),
-        ),
-        None => (PLACEHOLDER_H, None),
+    let found = b
+        .src
+        .as_deref()
+        .and_then(|s| images(s).map(|d| (s, d)))
+        .filter(|&(_, (w, h))| Some(w) == b.w && Some(h) == b.h && w > 0 && h > 0);
+    let (h, img) = match found {
+        Some((s, (w, h))) => (h as i32, (Some(s.to_string()), w, h)),
+        None => (PLACEHOLDER_H, (None, 0, 0)),
     };
     Line {
         pieces: Vec::new(),
@@ -404,7 +404,12 @@ pub(super) fn image_line<'a>(
         h,
         bullet: None,
         bar: false,
-        img: Some(Img { pixels, alt }),
+        img: Some(Img {
+            src: img.0,
+            w: img.1,
+            h: img.2,
+            alt,
+        }),
     }
 }
 

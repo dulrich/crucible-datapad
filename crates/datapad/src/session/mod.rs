@@ -490,7 +490,10 @@ impl Session {
                 self.search_frame(&query, page, now)
             }
             View::Item { .. } | View::Book { .. } => {
-                match self.settle().and_then(|_| self.reading_frame(now)) {
+                match self.settle().and_then(|_| {
+                    self.load_page_images();
+                    self.reading_frame(now)
+                }) {
                     Some(f) => f,
                     None => {
                         logf!("book: section unreadable; back to the Bookshelf");

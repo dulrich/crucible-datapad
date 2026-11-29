@@ -79,16 +79,17 @@ fn image_never_splits_across_pages() {
             it.blocks.insert(0, para.clone());
         }
         let pages = ItemLayout::new(&f, &it, P, 1, &look)
-            .page_frame(&f, 0, &BarNav::default(), None)
+            .page_frame_with(&f, 0, &BarNav::default(), None, &look)
             .pages;
         let per_page: Vec<usize> = (0..pages)
             .map(|p| {
                 solid_rows(
-                    &ItemLayout::new(&f, &it, P, 1, &look).page_frame(
+                    &ItemLayout::new(&f, &it, P, 1, &look).page_frame_with(
                         &f,
                         p,
                         &BarNav::default(),
                         None,
+                        &look,
                     ),
                     0x77,
                     600,
@@ -160,7 +161,13 @@ fn oversized_image_and_deep_levels_do_not_panic() {
         })
     };
     let it = common::image_item(Some("item-0/img/0.pgm"), 900, 1500, "tall");
-    let fr = ItemLayout::new(&f, &it, P, 1, &look).page_frame(&f, 1, &BarNav::default(), None);
+    let fr = ItemLayout::new(&f, &it, P, 1, &look).page_frame_with(
+        &f,
+        1,
+        &BarNav::default(),
+        None,
+        &look,
+    );
     let pages = fr.pages;
     assert!(pages >= 2);
     assert!(solid_rows(&fr, 0x77, 600) <= 1344, "clipped to the body");

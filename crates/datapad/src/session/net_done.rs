@@ -87,14 +87,14 @@ impl Session {
                     }
                     // A row tapped on the dashboard opens too (the view is still the dashboard).
                     if let (
-                        Some((item, images)),
+                        Some((item, heads)),
                         View::Dashboard
                         | View::Index { .. }
                         | View::Item { .. }
                         | View::Search { .. },
                     ) = (item, &self.view)
                     {
-                        self.open_item(item, images);
+                        self.open_item(item, heads);
                         self.controls = nav && self.prefs.after_nav().shows_controls();
                     }
                     if !away {

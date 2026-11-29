@@ -76,6 +76,9 @@ impl Session {
             sec: None,
             images: HashMap::new(),
             images_for: None,
+            heads: HashMap::new(),
+            loaded: Vec::new(),
+            warned: HashSet::new(),
         });
         self.controls = false;
         self.go(View::Book {

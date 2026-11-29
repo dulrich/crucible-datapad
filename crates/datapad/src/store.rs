@@ -370,16 +370,76 @@ fn fetch_item_images(
     ok
 }
 
-/// The item's on-disk images keyed by `src` (raw PGM bytes; the reader validates sizes).
-pub fn load_images(cache_dir: &Path, item: &ReadingItem) -> HashMap<String, Vec<u8>> {
+/// What an open reads of one image file: the decoded header size, and whether the whole file is a
+/// readable PGM (what [`ui::parse_pgm`] accepts: valid strict header, both sides positive, the
+/// raster complete).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImgHead {
+    pub w: u32,
+    pub h: u32,
+    pub readable: bool,
+}
+
+/// Largest prefix the header pass reads (a header is ~15 bytes; the strict tokenizer allows any
+/// run of whitespace, so a longer one counts as no header).
+const HEAD_PREFIX_MAX: usize = 64 * 1024;
+
+/// The header record of one file: a bounded prefix (grown while the header may continue) plus the
+/// length from metadata; never the body. `None` = missing or no valid header.
+fn head_of(path: &Path) -> Option<ImgHead> {
+    use std::io::{Read, Seek};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut want = 64usize;
+    loop {
+        let mut buf = Vec::new();
+        f.seek(std::io::SeekFrom::Start(0)).ok()?;
+        let mut r = (&mut f).take(want as u64);
+        r.read_to_end(&mut buf).ok()?;
+        if let Some((w, h, off)) = feeds::pgm::header(&buf, feeds::pgm::Syntax::Strict) {
+            let n = u64::from(w) * u64::from(h);
+            let readable = w > 0 && h > 0 && len.saturating_sub(off as u64) >= n;
+            return Some(ImgHead { w, h, readable });
+        }
+        let more = (buf.len() as u64) < len && buf.starts_with(b"P5") && want < HEAD_PREFIX_MAX;
+        if !more {
+            return None;
+        }
+        want *= 2;
+    }
+}
+
+/// The open-time record of an item's on-disk images, keyed by `src`: a file with a valid header
+/// (a missing file, garbage, a foreign-id or null `src` has no entry). Reads headers only.
+pub fn image_heads(cache_dir: &Path, item: &ReadingItem) -> HashMap<String, ImgHead> {
     item_images(item)
         .into_iter()
         .filter_map(|(src, n)| {
-            let bytes = std::fs::read(image_path(cache_dir, &item.id, n)).ok()?;
-            ui::parse_pgm(&bytes)?;
-            Some((src, bytes))
+            let head = head_of(&image_path(cache_dir, &item.id, n))?;
+            Some((src, head))
         })
         .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Image bodies read on this thread ([`read_image_body`]).
+    static BODY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Image bodies read so far on this thread (tests).
+#[cfg(test)]
+pub fn body_reads() -> usize {
+    BODY_READS.with(std::cell::Cell::get)
+}
+
+/// The whole file of an item's image `src` (keyed to `item_id`, as at open); `None` when `src` is
+/// not this item's or the file cannot be read.
+pub fn read_image_body(cache_dir: &Path, item_id: &str, src: &str) -> Option<Vec<u8>> {
+    let n = image_index(item_id, src)?;
+    #[cfg(test)]
+    BODY_READS.with(|c| c.set(c.get() + 1));
+    std::fs::read(image_path(cache_dir, item_id, n)).ok()
 }
 
 /// Eviction selection: the image directories (names) whose item id is not in `keep`.
@@ -509,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn load_images_reads_valid_pgm_only() {
+    fn image_heads_record_valid_headers_and_readability() {
         let d = tmp("load");
         let it: ReadingItem = serde_json::from_value(serde_json::json!({
             "id":"abc","title":"t","blocks":[
@@ -517,16 +577,39 @@ mod tests {
               {"kind":"image","level":null,"src":"abc/img/1.pgm","w":2,"h":1,"alt":"b"},
               {"kind":"image","level":null,"src":"abc/img/2.pgm","w":2,"h":1,"alt":"c"},
               {"kind":"image","level":null,"src":"zzz/img/0.pgm","w":2,"h":1,"alt":"d"},
-              {"kind":"image","level":null,"src":null,"w":2,"h":1,"alt":"e"}]
+              {"kind":"image","level":null,"src":null,"w":2,"h":1,"alt":"e"},
+              {"kind":"image","level":null,"src":"abc/img/3.pgm","w":2,"h":1,"alt":"f"},
+              {"kind":"image","level":null,"src":"abc/img/4.pgm","w":2,"h":1,"alt":"g"},
+              {"kind":"image","level":null,"src":"abc/img/5.pgm","w":2,"h":1,"alt":"h"}]
         }))
         .unwrap();
         let dir = d.join("img/abc");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("0.pgm"), b"P5\n2 1\n255\n\x11\x22").unwrap();
         std::fs::write(dir.join("1.pgm"), b"garbage").unwrap();
-        let m = load_images(&d, &it);
-        assert_eq!(m.len(), 1, "only the good, on-disk, valid image");
-        assert!(m.contains_key("abc/img/0.pgm"));
+        // A valid header with a short raster: dims known, not readable.
+        std::fs::write(dir.join("3.pgm"), b"P5\n2 1\n255\n\x11").unwrap();
+        // A header longer than the first prefix (the strict tokenizer allows any whitespace run).
+        let mut long = b"P5".to_vec();
+        long.extend(std::iter::repeat_n(b' ', 300));
+        long.extend_from_slice(b"2 1 255\n\x11\x22\x33");
+        std::fs::write(dir.join("4.pgm"), &long).unwrap();
+        // A zero side is never readable.
+        std::fs::write(dir.join("5.pgm"), b"P5\n0 1\n255\n").unwrap();
+        let m = image_heads(&d, &it);
+        let head = |w, h, readable| ImgHead { w, h, readable };
+        assert_eq!(m.len(), 4, "good, short, long-header and zero-side only");
+        assert_eq!(m["abc/img/0.pgm"], head(2, 1, true));
+        assert_eq!(m["abc/img/3.pgm"], head(2, 1, false));
+        assert_eq!(m["abc/img/4.pgm"], head(2, 1, true));
+        assert_eq!(m["abc/img/5.pgm"], head(0, 1, false));
+        // Every file agrees with the whole-file parse the layout used before.
+        for (src, h) in &m {
+            let n = image_index("abc", src).unwrap();
+            let bytes = std::fs::read(image_path(&d, "abc", n)).unwrap();
+            assert_eq!(ui::parse_pgm(&bytes).is_some(), h.readable, "{src}");
+        }
+        assert_eq!(body_reads(), 0, "headers never read a body");
         let _ = std::fs::remove_dir_all(&d);
     }
 

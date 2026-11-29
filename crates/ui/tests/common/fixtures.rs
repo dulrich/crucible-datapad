@@ -215,7 +215,13 @@ pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
                     data: &buf[..],
                 })
             };
-            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, &BarNav::default(), None)
+            ItemLayout::new(f, &it, P, 1, &look).page_frame_with(
+                f,
+                0,
+                &BarNav::default(),
+                None,
+                &look,
+            )
         }),
         row("reading-item-image-placeholder", Os::Portrait, |_| {
             let buf = gradient(100, 50);
@@ -238,7 +244,13 @@ pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
                     data: &buf[..],
                 })
             };
-            ItemLayout::new(f, &it, P, 1, &look).page_frame(f, 0, &BarNav::default(), None)
+            ItemLayout::new(f, &it, P, 1, &look).page_frame_with(
+                f,
+                0,
+                &BarNav::default(),
+                None,
+                &look,
+            )
         }),
         strip_row("reading-index-today", Os::Both, |o| {
             reading_index(

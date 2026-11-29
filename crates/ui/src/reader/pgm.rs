@@ -20,14 +20,28 @@ pub fn parse_pgm(b: &[u8]) -> Option<(u32, u32, &[u8])> {
     (body.len() >= n).then(|| (w, h, &body[..n]))
 }
 
-pub(super) fn draw_image(g: Geo, f: &Fonts, s: &mut Surface, img: &Img, y: i32, h: i32) {
-    match &img.pixels {
-        Some((w, ph, data)) => {
+/// Draw an image line: the pixels `pixels` supplies for a found image when their size is the
+/// laid-out one, else the framed placeholder at the laid-out height `h` (never a reflow).
+pub(super) fn draw_image<'a>(
+    g: Geo,
+    f: &Fonts,
+    s: &mut Surface,
+    img: &Img,
+    y: i32,
+    h: i32,
+    pixels: &dyn Fn(&str) -> Option<Gray<'a>>,
+) {
+    let gray =
+        img.src.as_deref().and_then(pixels).filter(|p| {
+            p.w == img.w && p.h == img.h && p.data.len() >= p.w as usize * p.h as usize
+        });
+    match gray {
+        Some(p) => {
             // Clip to the page body (an image taller than it cannot be split).
-            let rows = (*ph).min((g.body_bottom() - y).max(0) as u32);
-            let x = g.tx + (MEASURE - *w as i32) / 2;
-            let n = *w as usize * rows as usize;
-            s.blit(&data[..n], *w, rows, x, y);
+            let rows = p.h.min((g.body_bottom() - y).max(0) as u32);
+            let x = g.tx + (MEASURE - p.w as i32) / 2;
+            let n = p.w as usize * rows as usize;
+            s.blit(&p.data[..n], p.w, rows, x, y);
         }
         None => {
             let r = Rect::new(g.tx, y, MEASURE as u32, h as u32);
