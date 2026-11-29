@@ -1,7 +1,7 @@
 //! Atomic per-feed file cache. Each key is stored as `<key>.json` holding the envelope
 //! `{"fetchedAt":<unix secs>,"body":<raw JSON>}`, written via `<key>.json.tmp` + fsync + rename.
 
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Deserializer, Error as _, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Write;
@@ -87,6 +87,49 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The stored `{fetchedAt, body}` envelope, decoded in one pass (object only; unknown fields ignored).
+struct Envelope<T> {
+    fetched_at: Option<u64>,
+    body: Option<T>,
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Envelope<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = Envelope<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a cache envelope object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Envelope<T>, A::Error> {
+                let mut fetched_at = None;
+                let mut body = None;
+                while let Some(k) = m.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match &*k {
+                        "fetchedAt" => {
+                            if fetched_at.is_some() {
+                                return Err(A::Error::duplicate_field("fetchedAt"));
+                            }
+                            fetched_at = Some(m.next_value::<u64>()?);
+                        }
+                        "body" => {
+                            if body.is_some() {
+                                return Err(A::Error::duplicate_field("body"));
+                            }
+                            body = Some(m.next_value::<T>()?);
+                        }
+                        _ => {
+                            m.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Envelope { fetched_at, body })
+            }
+        }
+        d.deserialize_map(V(std::marker::PhantomData))
+    }
+}
+
 /// Longest cache key (`[0-9A-Za-z_-]`, non-empty) accepted by [`Cache`].
 pub const MAX_KEY_LEN: usize = 64;
 
@@ -169,17 +212,14 @@ impl Cache {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let mut env: Value =
+        let env: Envelope<T> =
             serde_json::from_str(&text).map_err(|e| CacheError::Corrupt(e.to_string()))?;
         let fetched_at = env
-            .get("fetchedAt")
-            .and_then(Value::as_u64)
+            .fetched_at
             .ok_or_else(|| CacheError::Corrupt("missing fetchedAt".into()))?;
-        let body = env
-            .get_mut("body")
-            .map(Value::take)
+        let value = env
+            .body
             .ok_or_else(|| CacheError::Corrupt("missing body".into()))?;
-        let value = serde_json::from_value(body).map_err(|e| CacheError::Corrupt(e.to_string()))?;
         Ok(Some(Cached {
             value,
             fetched_at,
@@ -278,6 +318,39 @@ mod tests {
         fs::write(c.dir().join("k.json"), b"garbage").unwrap();
         assert!(matches!(
             c.read_at::<RateLimits>("k", 1),
+            Err(CacheError::Corrupt(_))
+        ));
+    }
+
+    fn raw(c: &Cache, key: &str, text: &str) {
+        fs::create_dir_all(c.dir()).unwrap();
+        fs::write(c.dir().join(format!("{key}.json")), text).unwrap();
+    }
+
+    #[test]
+    fn envelope_decode_rules() {
+        type O = Option<RateLimits>;
+        let c = Cache::new(tmp("env"));
+        let corrupt = |r: Result<Option<Cached<O>>, CacheError>, msg: Option<&str>| match r {
+            Err(CacheError::Corrupt(m)) => msg.is_none_or(|x| x == m),
+            _ => false,
+        };
+        raw(&c, "a", r#"{"fetchedAt":5}"#);
+        assert!(corrupt(c.read_at("a", 6), Some("missing body")));
+        raw(&c, "a", r#"{"fetchedAt":5,"body":null,"x":[1]}"#);
+        let r = c.read_at::<O>("a", 6).unwrap().unwrap();
+        assert_eq!((r.value.is_none(), r.fetched_at, r.age_secs), (true, 5, 1));
+        raw(&c, "a", r#"{"body":null}"#);
+        assert!(corrupt(c.read_at("a", 6), Some("missing fetchedAt")));
+        raw(&c, "a", "[5,null]");
+        assert!(corrupt(c.read_at("a", 6), None));
+        for f in ["1.5", "-1", "\"5\""] {
+            raw(&c, "a", &format!(r#"{{"fetchedAt":{f},"body":null}}"#));
+            assert!(corrupt(c.read_at("a", 6), None), "{f}");
+        }
+        raw(&c, "a", r#"{"fetchedAt":5,"body":null}"#);
+        assert!(matches!(
+            c.read_at::<RateLimits>("a", 6),
             Err(CacheError::Corrupt(_))
         ));
     }
