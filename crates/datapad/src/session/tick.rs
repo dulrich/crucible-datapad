@@ -86,6 +86,7 @@ impl Session {
                 self.orientation,
                 self.away_next,
                 &self.rotation,
+                self.prefs.quote_size(),
                 &self.fonts,
             );
             let content = sel.content;

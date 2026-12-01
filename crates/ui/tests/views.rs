@@ -210,6 +210,7 @@ fn settings_segments_emit_their_indices_in_both_orientations() {
         ])
         .chain(ui::UsbMode::ALL.map(|v| Target::Set(Setting::UsbMode(v))))
         .chain(ui::AfterNav::ALL.map(|v| Target::Set(Setting::AfterNav(v))))
+        .chain(ui::QuoteSize::ALL.map(|v| Target::Set(Setting::QuoteSize(v))))
         .collect();
     for o in [P, L] {
         let fr = ui::settings(&f, &common::settings_input(), o);

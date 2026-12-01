@@ -97,8 +97,8 @@ search-no-match-landscape strip=35fbf563cc6cb98a body=3e23ffe8141fe785
 search-results strip=8fa3b8ce5714e7c5 body=afbd0a6694d90341
 search-results-landscape strip=829856d24a6d752c body=a6090d2caf4af22a
 search-results-p2 strip=8fa3b8ce5714e7c5 body=d86a5fd698f7b8c0
-settings body=9accf34ea2a2f4f9
-settings-landscape body=466c2d220b5583e5
+settings body=e1a6a80fb35089b9
+settings-landscape body=a5b88fe81e54342d
 toc-index body=7b933e076747bd7d
 toc-index-empty body=0f75e30c4f9e0a7a
 toc-index-page2 body=d00498542a17c14a

@@ -18,8 +18,8 @@ pub use screen::Orientation;
 use screen::{Rect, Surface};
 
 pub use away::{
-    away, away_with, quote_fits, quote_fits_in, AwayContent, QuoteBox, CHIP_BAND, CHIP_FOOTPRINT,
-    QUOTE_BOX_PAD, QUOTE_EDGE_PAD,
+    away, away_with, quote_fits, quote_fits_in, quote_line_cap, AwayContent, QuoteBox, QuoteSize,
+    CHIP_BAND, CHIP_FOOTPRINT, QUOTE_BOX_PAD, QUOTE_EDGE_PAD,
 };
 pub use dashboard::{
     busy_rects, dashboard, queue_count, queue_entries, DashboardInput, DeviceStatus, UsbControl,
@@ -43,6 +43,8 @@ pub use text::{Fonts, UnsupportedGlyphs, Weight};
 pub const READER_SIZES: [&str; 3] = ["Small", "Medium", "Large"];
 /// Dashboard list density presets, in `Setting::Density` order (default `1`, Comfortable).
 pub const DENSITIES: [&str; 2] = ["Compact", "Comfortable"];
+/// Away quote size choices, in `Setting::QuoteSize` order (default `0`, A).
+pub const QUOTE_SIZES: [&str; 3] = ["A", "B", "C"];
 /// "After prev / next" choices, in `Setting::AfterNav` order (default `0`, stay shown).
 pub const AFTER_NAV: [&str; 2] = ["Stay shown", "Hide"];
 /// Refresh interval choices in minutes, in `Setting::Refresh` order.
@@ -211,6 +213,8 @@ pub enum Setting {
     UsbMode(UsbMode),
     BurnStyle(BurnStyle),
     AfterNav(AfterNav),
+    /// The away quote size.
+    QuoteSize(QuoteSize),
     /// One front-light level step (`-1` / `+1`) of the selected preset; the device accepts it only
     /// when the whole resulting triple stays strictly ordered and in range.
     LightStep(i8),

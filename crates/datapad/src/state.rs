@@ -122,6 +122,9 @@ pub struct Prefs {
     /// `ui::AFTER_NAV` (default 0, stay shown). Stored and shown; the reader consults it from WP-3.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_nav: Option<u8>,
+    /// Away quote size, an index into `ui::QUOTE_SIZES` (default 0, A); read at each away frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote_size: Option<u8>,
     /// The Settings light-level override `[moon, contrast, sun]`; beats `config.json`
     /// `light_levels`. Strictly increasing and each at most `FL_MAX`, else dropped at load.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -238,6 +241,8 @@ struct StateFile {
     #[serde(default)]
     after_nav: serde_json::Value,
     #[serde(default)]
+    quote_size: serde_json::Value,
+    #[serde(default)]
     light_levels: serde_json::Value,
     #[serde(default)]
     books: serde_json::Value,
@@ -343,6 +348,7 @@ impl State {
             usb_mode: f.usb_mode.as_str().and_then(UsbMode::parse),
             burn_style: small_index(&f.burn_style, ui::BurnStyle::ALL.len()),
             after_nav: small_index(&f.after_nav, ui::AFTER_NAV.len()),
+            quote_size: small_index(&f.quote_size, ui::QUOTE_SIZES.len()),
             light_levels: light_levels_override(&f.light_levels),
             book_anchors: parse_keyed(&f.books, BOOK_ANCHORS_MAX, move |a: &BookAnchor| {
                 percent_ok(a.percent)
@@ -462,6 +468,13 @@ impl Prefs {
     pub fn after_nav(&self) -> ui::AfterNav {
         self.after_nav
             .and_then(ui::AfterNav::from_index)
+            .unwrap_or_default()
+    }
+
+    /// The away quote size in force (default A).
+    pub fn quote_size(&self) -> ui::QuoteSize {
+        self.quote_size
+            .and_then(ui::QuoteSize::from_index)
             .unwrap_or_default()
     }
 
@@ -644,13 +657,40 @@ mod tests {
             assert_eq!(s.prefs.after_nav_preset(), 0);
         }
         assert!(n.to_json().contains(r#""after_nav":1"#));
+        // The quote size: a valid index loads and round-trips, an old file has none (size A), a
+        // wrong value drops only that field.
+        let z = State::parse(r#"{"orientation":"portrait","light":0,"quote_size":2,"density":0}"#)
+            .unwrap();
+        assert_eq!(z.prefs.quote_size, Some(2));
+        assert_eq!(z.prefs.quote_size(), ui::QuoteSize::C);
+        assert!(z.to_json().contains(r#""quote_size":2"#));
+        assert_eq!(
+            State::parse(&z.to_json()).unwrap().prefs.quote_size,
+            Some(2)
+        );
+        assert_eq!(
+            (old.prefs.quote_size, old.prefs.quote_size()),
+            (None, ui::QuoteSize::A)
+        );
+        for bad in ["3", "-1", "\"b\"", "0.5", "null", "false"] {
+            let t =
+                format!(r#"{{"orientation":"portrait","light":0,"quote_size":{bad},"density":0}}"#);
+            let s = State::parse(&t).unwrap();
+            assert_eq!(
+                (s.prefs.quote_size, s.prefs.density),
+                (None, Some(0)),
+                "{bad}"
+            );
+            assert_eq!(s.prefs.quote_size(), ui::QuoteSize::A);
+        }
         // Unset overrides are not written.
         let j = State::default().to_json();
         assert!(
             !j.contains("reader_size")
                 && !j.contains("usb_mode")
                 && !j.contains("burn_style")
-                && !j.contains("after_nav"),
+                && !j.contains("after_nav")
+                && !j.contains("quote_size"),
             "{j}"
         );
     }
@@ -853,6 +893,7 @@ mod tests {
                 usb_mode: Some(UsbMode::Handback),
                 burn_style: Some(1),
                 after_nav: None,
+                quote_size: None,
                 light_levels: None,
                 book_anchors: vec![book("b1", "r1", 4, 0), book("b2", "r9", 0, 100)],
                 note_anchors: vec![note("n1", 0, 0), note("n/2", 9, 63)],

@@ -7,8 +7,9 @@ use crate::controls::{outline_button, seg_control, step_control};
 use crate::reader::back_rect;
 use crate::text::{Fonts, Weight};
 use crate::{
-    AfterNav, BurnStyle, Density, Frame, Orientation, ReaderSize, Setting, Target, UsbMode,
-    AFTER_NAV, AUTO_AWAY_CHOICES_MIN, DENSITIES, READER_SIZES, REFRESH_CHOICES_MIN,
+    AfterNav, BurnStyle, Density, Frame, Orientation, QuoteSize, ReaderSize, Setting, Target,
+    UsbMode, AFTER_NAV, AUTO_AWAY_CHOICES_MIN, DENSITIES, QUOTE_SIZES, READER_SIZES,
+    REFRESH_CHOICES_MIN,
 };
 use screen::Rect;
 
@@ -52,6 +53,17 @@ fn exit_y() -> i32 {
     foot_y() + EXIT_GAP
 }
 
+/// Where the Quote size row sits: the grid is full, so it takes a dedicated slot that moves no
+/// other control. Portrait: its own row below the Exit row (the frame is tall). Landscape: the
+/// seventh row of the second column, beside the Exit row (the frame has no room below it), clear
+/// of the footer note and the version line, which end left of that column.
+fn quote_row(orientation: Orientation, col_w: i32) -> (i32, i32) {
+    match orientation {
+        Orientation::Portrait => (M, exit_y() + EXIT_H + EXIT_GAP),
+        Orientation::Landscape => (M + col_w + M, TOP + PER_COL as i32 * PITCH),
+    }
+}
+
 /// The values Settings shows as selected (indices as in the matching `Target`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsInput {
@@ -81,11 +93,13 @@ pub struct SettingsInput {
     pub burn_style: u8,
     /// Index into [`AFTER_NAV`] (0 stay shown, 1 hide).
     pub after_nav: u8,
+    /// Index into [`QUOTE_SIZES`] (0 A, 1 B, 2 C).
+    pub quote_size: u8,
     /// The version line, e.g. `datapad 0.9.0 (abc1234)`.
     pub version: String,
 }
 
-/// Draw Settings for `orientation`: both orientations lay the twelve controls out in two columns (six each). A value outside a control's range leaves every segment of it unselected.
+/// Draw Settings for `orientation`: both orientations lay twelve controls out in two columns (six each), plus the Quote size row in its own slot ([`quote_row`]). A value outside a control's range leaves every segment of it unselected.
 pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) -> Frame {
     let mut c = Canvas::new(fonts, orientation);
     let wi = c.s.width() as i32;
@@ -247,6 +261,25 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             mk,
         ));
     }
+    let (qx, qy) = quote_row(orientation, col_w);
+    c.text(Weight::Bold, "Quote size", 28.0, qx, qy + 28, 0);
+    c.right(
+        Weight::Regular,
+        "next away frame",
+        24.0,
+        qx + col_w,
+        qy + 28,
+        0x70,
+    );
+    c.targets.extend(seg_control(
+        &mut c.s,
+        fonts,
+        Rect::new(qx, qy + CTL_DY, col_w as u32, CTL_H as u32),
+        &QUOTE_SIZES,
+        &[28.0; 3],
+        sel(input.quote_size),
+        |i| Target::Set(Setting::QuoteSize(QuoteSize::ALL[usize::from(i)])),
+    ));
     c.text(
         Weight::Regular,
         "Changes save at once; USB mode applies at the next launch.",
@@ -296,21 +329,22 @@ mod tests {
             usb_mode: 0,
             burn_style: 0,
             after_nav: 0,
+            quote_size: 0,
             version: "datapad 0.9.0 (abc1234)".to_string(),
         }
     }
 
-    /// All twelve controls, the Exit button and the footer sit inside the frame with a 32 px margin,
+    /// All thirteen controls (twelve in the grid plus the Quote size row), the Exit button and the footer sit inside the frame with a 32 px margin,
     /// in both orientations; every target is at least 80 px both ways, none overlap, and every
     /// segment hit-tests to its own target.
     #[test]
-    fn twelve_controls_exit_and_footer_fit_both_orientations() {
+    fn thirteen_controls_exit_and_footer_fit_both_orientations() {
         let f = Fonts::embedded();
         for o in [Orientation::Portrait, Orientation::Landscape] {
             let fr = settings(&f, &input(), o);
             let (w, h) = fr.size();
             let (w, h) = (w as i32, h as i32);
-            let (mut burn, mut after, mut exit, mut auto) = (0, 0, 0, 0);
+            let (mut burn, mut after, mut exit, mut auto, mut qsize) = (0, 0, 0, 0, 0);
             for (i, (r, t)) in fr.targets.iter().enumerate() {
                 assert!(r.x >= 32 && r.y >= 32, "{o:?} {t:?} {r:?}");
                 assert!(r.x + r.w as i32 <= w - 32, "{o:?} {t:?} {r:?}");
@@ -323,6 +357,7 @@ mod tests {
                     Target::Set(Setting::BurnStyle(_)) => burn += 1,
                     Target::Set(Setting::AfterNav(_)) => after += 1,
                     Target::Set(Setting::AutoAway(_)) => auto += 1,
+                    Target::Set(Setting::QuoteSize(_)) => qsize += 1,
                     Target::Exit => exit += 1,
                     _ => {}
                 }
@@ -333,22 +368,74 @@ mod tests {
                     "{o:?} {t:?}"
                 );
             }
-            assert_eq!((burn, after, exit), (3, 2, 1), "{o:?}");
+            assert_eq!((burn, after, exit, qsize), (3, 2, 1, 3), "{o:?}");
             let last_bottom = fr
                 .targets
                 .iter()
                 .map(|(r, _)| r.y + r.h as i32)
                 .max()
                 .unwrap();
-            assert_eq!(last_bottom, exit_y() + EXIT_H, "{o:?} exit is the lowest");
+            let q_bottom = fr
+                .targets
+                .iter()
+                .filter(|(_, t)| matches!(t, Target::Set(Setting::QuoteSize(_))))
+                .map(|(r, _)| r.y + r.h as i32)
+                .max()
+                .unwrap();
+            let lowest = match o {
+                Orientation::Portrait => q_bottom,
+                Orientation::Landscape => exit_y() + EXIT_H,
+            };
+            assert_eq!(last_bottom, lowest, "{o:?} lowest control");
             assert_eq!(auto, 4, "{o:?}");
             assert!(last_bottom <= h - 32, "{o:?} exit in frame");
-            // 12 controls: 5+3+2(stepper)+2+3+2+2+3+3+4+2+2 segments, plus Back and Exit
+            // 13 controls: 5+3+2(stepper)+2+3+2+2+3+3+4+2+2+3 segments, plus Back and Exit
             assert_eq!(
                 fr.targets.len(),
-                5 + 3 + 2 + 2 + 3 + 2 + 2 + 3 + 3 + 4 + 2 + 2 + 1 + 1,
+                5 + 3 + 2 + 2 + 3 + 2 + 2 + 3 + 3 + 4 + 2 + 2 + 3 + 1 + 1,
                 "{o:?}"
             );
+        }
+    }
+
+    /// The Quote size row clears the footer note and the version line (text ink) in both
+    /// orientations: no text sits within 16 px of its label or control.
+    #[test]
+    fn quote_size_row_clears_footer_and_version_text() {
+        let f = Fonts::embedded();
+        let i = input();
+        for o in [Orientation::Portrait, Orientation::Landscape] {
+            let col_w = (crate::size(o).0 as i32 - 3 * M) / 2;
+            let (qx, qy) = quote_row(o, col_w);
+            // The row's rect: its label line through the control.
+            let (rx0, ry0, rx1, ry1) = (qx, qy + 4, qx + col_w, qy + CTL_DY + CTL_H);
+            // Footer note: baseline foot_y(), 22 px, from x = M.
+            let note = "Changes save at once; USB mode applies at the next launch.";
+            let nw = f.measure(Weight::Regular, note, 22.0);
+            let note_box = (M, foot_y() - 22, M + nw, foot_y() + 8);
+            // Version: 24 px, baseline exit_y() + EXIT_H / 2 + 8, from x = M + EXIT_W + 32.
+            let vw = f
+                .measure(Weight::Regular, &i.version, 24.0)
+                .min(crate::size(o).0 as i32 - 2 * M - EXIT_W - 32);
+            let vb = exit_y() + EXIT_H / 2 + 8;
+            let ver_box = (M + EXIT_W + 32, vb - 24, M + EXIT_W + 32 + vw, vb + 8);
+            for (name, (x0, y0, x1, y1)) in [("note", note_box), ("version", ver_box)] {
+                let apart = x1 + 16 <= rx0 || rx1 + 16 <= x0 || y1 + 16 <= ry0 || ry1 + 16 <= y0;
+                assert!(
+                    apart,
+                    "{o:?}: {name} {x0},{y0},{x1},{y1} vs row {rx0},{ry0},{rx1},{ry1}"
+                );
+            }
+            // The row also clears the Exit button and every other target.
+            let fr = settings(&f, &i, o);
+            let exit = fr
+                .targets
+                .iter()
+                .find(|(_, t)| *t == Target::Exit)
+                .unwrap()
+                .0;
+            let row = Rect::new(rx0, ry0, (rx1 - rx0) as u32, (ry1 - ry0) as u32);
+            assert!(!row.intersects(&exit), "{o:?}");
         }
     }
 

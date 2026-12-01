@@ -310,6 +310,8 @@ impl Session {
             Setting::BurnStyle(v) => self.prefs.burn_style = Some(v.index()),
             // Stored and shown; a prev/next step on an item or book follows it.
             Setting::AfterNav(v) => self.prefs.after_nav = Some(v.index()),
+            // Read by the next away frame's selection and draw; the rotation cursor is untouched.
+            Setting::QuoteSize(v) => self.prefs.quote_size = Some(v.index()),
             // Persisted only: the running session keeps the mode it launched with.
             Setting::UsbMode(m) => self.prefs.usb_mode = Some(m),
             // One step of the selected preset's level; a refused step draws and saves nothing.

@@ -13,7 +13,7 @@ use feeds::models::{
     away_image_src, valid_item_id, AwayIndex, GalleryEntry, Orientation, QuoteAnchor, Quotiness,
     Region,
 };
-use ui::{AwayContent, QuoteBox};
+use ui::{AwayContent, QuoteBox, QuoteSize};
 
 use crate::config::AwayMode;
 use crate::lifecycle::beat;
@@ -361,6 +361,7 @@ pub struct Selection {
 struct Walk<'a> {
     fonts: &'a ui::Fonts,
     o: Orientation,
+    size: QuoteSize,
     next: u32,
     cands: Vec<Cand<'a>>,
     /// Validated image bytes per candidate (`None`: missing or not a panel-sized P5); each file is
@@ -370,7 +371,7 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn fits(&self, qbox: QuoteBox, q: &feeds::models::Quote) -> bool {
-        ui::quote_fits_in(self.fonts, self.o, &qbox, q)
+        ui::quote_fits_in(self.fonts, self.o, &qbox, self.size, q)
     }
 
     /// Whether candidate `i`'s file reads and is a P5 of exactly the panel size.
@@ -491,6 +492,7 @@ pub fn load_content(
     o: Orientation,
     next: u32,
     rot: &Rotation,
+    size: QuoteSize,
     fonts: &ui::Fonts,
 ) -> Selection {
     let t0 = Instant::now();
@@ -534,6 +536,7 @@ pub fn load_content(
     let mut w = Walk {
         fonts,
         o,
+        size,
         next,
         cands,
         loaded: HashMap::new(),
@@ -568,11 +571,11 @@ pub fn load_content(
             visited = v + 1;
             // `Some(None)`: the plain box; `Some(Some(_))`: over an image.
             let r: Option<Option<Placed>> = if !mixed && eff == AwayMode::Quote {
-                w.fits(QuoteBox::Implicit, q).then_some(None)
+                w.fits(QuoteBox::Plain, q).then_some(None)
             } else if !mixed {
                 w.place_image(q).map(Some)
             } else {
-                let plain = w.fits(QuoteBox::Implicit, q);
+                let plain = w.fits(QuoteBox::Plain, q);
                 if plain && deficit {
                     Some(None)
                 } else if let Some(p) = w.place_image(q) {
@@ -618,7 +621,9 @@ pub fn load_content(
         out.served = n;
         out.visited = visited;
         logf!(
-            "away: {eff:?} served {n} quotes, visited {visited}, outcome {outcome}, {} ms",
+            "away: {eff:?} {} size {}, served {n} quotes, visited {visited}, outcome {outcome}, {} ms",
+            o.name(),
+            size.name(),
             t0.elapsed().as_millis()
         );
     } else if eff.wants_image() {
@@ -637,6 +642,7 @@ pub fn load_content(
         image,
         quote,
         quote_box,
+        size,
     };
     out
 }
@@ -651,7 +657,7 @@ mod tests {
 
     /// One stateless entry: the first quote of the order, no Mixed history.
     fn load(mode: AwayMode, cache: &Cache, o: Orientation, next: u32, f: &Fonts) -> AwayContent {
-        load_content(mode, cache, o, next, &Rotation::default(), f).content
+        load_content(mode, cache, o, next, &Rotation::default(), QuoteSize::A, f).content
     }
 
     /// `n` consecutive entries from `first`, carrying the rotation like `toggle_away`.
@@ -666,7 +672,7 @@ mod tests {
         let f = Fonts::embedded();
         (first..first + n)
             .map(|next| {
-                let s = load_content(mode, cache, o, next, rot, &f);
+                let s = load_content(mode, cache, o, next, rot, QuoteSize::A, &f);
                 *rot = s.rotation;
                 s.content
             })
@@ -954,7 +960,7 @@ mod tests {
             assert!(c.image.is_some());
             let q = c.quote.expect("a short quote fits a band");
             assert!(matches!(c.quote_box, QuoteBox::Region(_)));
-            assert!(ui::quote_fits_in(&f, P, &c.quote_box, &q), "n={n}");
+            assert!(ui::quote_fits_in(&f, P, &c.quote_box, c.size, &q), "n={n}");
             if !seen.contains(&c.quote_box) {
                 seen.push(c.quote_box);
             }
@@ -985,8 +991,11 @@ mod tests {
         let kinds: HashSet<_> = (0..40)
             .map(|n| {
                 let before = rot.clone();
-                let s = load_content(AwayMode::Mixed, &cache, P, n, &rot, &f);
-                assert_eq!(s, load_content(AwayMode::Mixed, &cache, P, n, &before, &f));
+                let s = load_content(AwayMode::Mixed, &cache, P, n, &rot, QuoteSize::A, &f);
+                assert_eq!(
+                    s,
+                    load_content(AwayMode::Mixed, &cache, P, n, &before, QuoteSize::A, &f)
+                );
                 rot = s.rotation;
                 (s.content.image.is_some(), s.content.quote.is_some())
             })
@@ -1082,7 +1091,7 @@ mod tests {
             let seen = texts(&got);
             for c in &got {
                 let q = c.quote.as_ref().expect("a fitting quote exists");
-                assert!(ui::quote_fits(&f, o, q));
+                assert!(ui::quote_fits(&f, o, QuoteSize::A, q));
             }
             assert_ne!(seen[0], seen[1], "the two fitting quotes alternate");
             assert_eq!((&seen[0], &seen[1]), (&seen[2], &seen[3]));
@@ -1152,7 +1161,7 @@ mod tests {
     }
 
     fn fits_in(f: &Fonts, b: QuoteBox, q: &Quote) -> bool {
-        ui::quote_fits_in(f, P, &b, q)
+        ui::quote_fits_in(f, P, &b, QuoteSize::A, q)
     }
 
     #[test]
@@ -1167,7 +1176,7 @@ mod tests {
             let lap: HashSet<_> = t[..n].iter().collect();
             assert_eq!(lap.len(), n, "{mode:?}: N entries show N distinct quotes");
             assert_eq!(t[n], t[0], "{mode:?}: entry N+1 repeats the first");
-            let s = load_content(mode, &cache, P, 99, &rot, &f);
+            let s = load_content(mode, &cache, P, 99, &rot, QuoteSize::A, &f);
             assert_eq!(
                 (s.served, s.visited),
                 (n, 1),
@@ -1287,6 +1296,7 @@ mod tests {
             P,
             0,
             &Rotation::default(),
+            QuoteSize::A,
             &f,
         );
         assert!(s.content.image.is_some() && s.content.quote.is_none());
@@ -1298,12 +1308,28 @@ mod tests {
         // An undecodable image: none, cursor untouched.
         let (d3, bad) = seed("noimg-bad", &one_image(pool(3), None), &[]);
         std::fs::write(d3.join("away/img-portrait.pgm"), b"P5\n1 1\n255\n\x00").unwrap();
-        let s = load_content(AwayMode::GalleryQuote, &bad, P, 0, &Rotation::default(), &f);
+        let s = load_content(
+            AwayMode::GalleryQuote,
+            &bad,
+            P,
+            0,
+            &Rotation::default(),
+            QuoteSize::A,
+            &f,
+        );
         assert_eq!(s.content, AwayContent::default());
         assert_eq!(s.rotation, Rotation::default());
         // A missing file: the image is not a candidate at all.
         std::fs::remove_file(d3.join("away/img-portrait.pgm")).unwrap();
-        let s = load_content(AwayMode::GalleryQuote, &bad, P, 0, &Rotation::default(), &f);
+        let s = load_content(
+            AwayMode::GalleryQuote,
+            &bad,
+            P,
+            0,
+            &Rotation::default(),
+            QuoteSize::A,
+            &f,
+        );
         assert_eq!(
             (s.content, s.rotation),
             (AwayContent::default(), Rotation::default())
@@ -1337,12 +1363,21 @@ mod tests {
             P,
             0,
             &Rotation::default(),
+            QuoteSize::A,
             &f,
         );
         assert_eq!((s.served, s.visited), (4, 4), "one pass, no more");
         assert!(s.content.image.is_some() && s.content.quote.is_none());
         assert_eq!(s.rotation, Rotation::default());
-        let q = load_content(AwayMode::Quote, &cache, P, 0, &Rotation::default(), &f);
+        let q = load_content(
+            AwayMode::Quote,
+            &cache,
+            P,
+            0,
+            &Rotation::default(),
+            QuoteSize::A,
+            &f,
+        );
         assert_eq!((q.served, q.visited, q.content.quote), (4, 4, None));
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1399,6 +1434,37 @@ mod tests {
         );
     }
 
+    /// The plain check uses the no-image geometry and the image placement the image geometry: a
+    /// quote between the two caps shows plain but is not placed over an unassessed image at A,
+    /// and the chosen size travels in the content (a smaller size takes it over the image).
+    #[test]
+    fn plain_and_image_envelopes_differ_and_the_size_travels() {
+        let f = Fonts::embedded();
+        let plain_cap = ui::quote_line_cap(P, &QuoteBox::Plain, QuoteSize::A, false).unwrap();
+        let img_cap = ui::quote_line_cap(P, &QuoteBox::Implicit, QuoteSize::A, false).unwrap();
+        assert!(plain_cap > img_cap, "premise: {plain_cap} > {img_cap}");
+        let mut text = String::new();
+        while f.wrap(ui::Weight::Medium, text.trim(), 54.0, 852).len() < plain_cap {
+            text.push_str("measure ");
+        }
+        let q = quote(&text);
+        assert!(fits_in(&f, QuoteBox::Plain, &q) && !fits_in(&f, QuoteBox::Implicit, &q));
+        let (d, cache) = seed("envelopes", &one_image(vec![q.clone()], None), &[]);
+        let rot = Rotation::default();
+        let quote_mode = load_content(AwayMode::Quote, &cache, P, 0, &rot, QuoteSize::A, &f);
+        assert_eq!(quote_mode.content.quote.as_ref(), Some(&q));
+        assert!(quote_mode.content.image.is_none());
+        assert_eq!(quote_mode.content.size, QuoteSize::A);
+        let gq = load_content(AwayMode::GalleryQuote, &cache, P, 0, &rot, QuoteSize::A, &f);
+        assert!(gq.content.quote.is_none(), "not placed over the image at A");
+        // Size C's smaller lines make the same quote fit over the image, and the size is carried.
+        let gq = load_content(AwayMode::GalleryQuote, &cache, P, 0, &rot, QuoteSize::C, &f);
+        assert_eq!(gq.content.quote.as_ref(), Some(&q));
+        assert!(gq.content.image.is_some());
+        assert_eq!(gq.content.size, QuoteSize::C);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn mixed_with_no_plain_only_quotes_splits_50_30_20() {
         let (d, cache) = seed("mix-none", &one_image(pool(40), None), &[]);
@@ -1421,7 +1487,7 @@ mod tests {
         // Plain-only: fits the plain box but not the one region the image has.
         let plain_only: Vec<Quote> = (0..60)
             .map(|k| quote(&format!("{k} {}", "a medium quote needs width ".repeat(8))))
-            .filter(|q| fits_in(&f, QuoteBox::Implicit, q) && !fits_in(&f, top, q))
+            .filter(|q| fits_in(&f, QuoteBox::Plain, q) && !fits_in(&f, top, q))
             .take(20)
             .collect();
         assert_eq!(plain_only.len(), 20, "premise: 20 plain-only variants");

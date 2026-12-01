@@ -554,6 +554,7 @@ pub fn settings_input() -> SettingsInput {
         usb_mode: 0,
         burn_style: 1,
         after_nav: 1,
+        quote_size: 0,
         version: "datapad 0.9.0 (abc1234)".to_string(),
     }
 }

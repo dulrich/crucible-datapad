@@ -307,3 +307,28 @@ fn light_step_with_control_off_does_nothing() {
     assert_eq!(t.s.light.levels(), [0, 4, 8]);
     assert!(!t.dir.join("state.json").exists());
 }
+
+#[test]
+fn quote_size_cycles_a_b_c_persists_and_leaves_the_cursor() {
+    let mut t = session("quotesize");
+    let s = &mut t.s;
+    let now = Instant::now();
+    s.view = View::Settings {
+        from: Box::new(View::Dashboard),
+    };
+    assert_eq!(s.settings_input().quote_size, 0, "default A");
+    let cursor = s.rotation.clone();
+    for (v, idx) in [
+        (ui::QuoteSize::A, 0),
+        (ui::QuoteSize::B, 1),
+        (ui::QuoteSize::C, 2),
+    ] {
+        s.on_tap(Some(&Target::Set(Setting::QuoteSize(v))), now, 0, no_drain);
+        assert_eq!(s.settings_input().quote_size, idx);
+        assert_eq!(s.prefs.quote_size(), v);
+        let (st, err) = State::load(&s.state_path);
+        assert_eq!(err, None);
+        assert_eq!(st.prefs.quote_size, Some(idx), "persisted");
+    }
+    assert_eq!(s.rotation, cursor, "the quote rotation cursor is not reset");
+}
