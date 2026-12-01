@@ -22,8 +22,10 @@ pub use gallery::{
 };
 pub use quotes::{dedupe_key, quote_window, vault_quotes, QuoteScan};
 
-/// Default `--quote-window`: quotes served per day from the merged pool (0 = all).
-pub const DEFAULT_QUOTE_WINDOW: usize = 120;
+/// Default `--quote-window`: 0 = serve the whole merged pool, so the device's persisted rotation
+/// cycles every quote; `--quote-window N` still caps the daily window (the operational fallback if
+/// the pool nears the device's body limit).
+pub const DEFAULT_QUOTE_WINDOW: usize = 0;
 
 /// How often the away builder rebuilds (gallery stamps + quote notes; cheap when unchanged).
 pub const AWAY_POLL: Duration = Duration::from_secs(60);

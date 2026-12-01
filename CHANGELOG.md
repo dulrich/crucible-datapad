@@ -4,6 +4,9 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+- datapad: the away screen picks the quote first and walks a persisted order (by quote text hash), so no quote shows twice within a lap through all quotes; a quote is shown only where it fits. In gallery+quote a quote never shows without an image: when none can be placed, the frame shows the bare image or none (it used to fall back to the quote alone). In Mixed, a quote that fits no image shows alone, and quotes that fit an image also show alone while that share is under 20 %.
+- datapad-feed: serves the whole quote pool by default (`--quote-window` defaults to 0 = all; `--quote-window N` still caps it).
+
 ## 0.16.0 — 2026-11-29
 
 Faster lists, feeds and note opens: text wraps in one pass, cached feeds decode once, notes with images read only the drawn page's images, and mark-reads reach crucible-vault again.

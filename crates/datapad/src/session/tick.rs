@@ -80,14 +80,17 @@ impl Session {
         if step.draw_away {
             self.power_run = false;
             let mode = self.effective_mode();
-            let content = away::load_content(
+            let sel = away::load_content(
                 mode,
                 &self.cache,
                 self.orientation,
                 self.away_next,
+                &self.rotation,
                 &self.fonts,
             );
+            let content = sel.content;
             if mode != AwayMode::None {
+                self.rotation = sel.rotation;
                 self.away_next = self.away_next.wrapping_add(1);
                 self.persist();
             }

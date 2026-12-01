@@ -36,7 +36,7 @@ and the EPUB library GET /books/index.json, /books/<id>/<rev>/book.json, /books/
   --fleet-url URL  Command Center fleet endpoint; polled every 30 s only when given (without it /fleet.json is 503)\n\
   --gallery DIR    away gallery images, png/jpg/webp/gif or panel-sized P5 pgm, first 48 by name\n\
                    (default $HOME/Pictures/datapad-gallery; missing = empty gallery)\n\
-  --quote-window N  quotes served per day from the merged pool, rotating daily (default 120; 0 = all)\n\
+  --quote-window N  quotes served per day from the merged pool, rotating daily (default 0 = all)\n\
   --books DIR      EPUB library dir (default $DATAPAD_FEED_BOOKS, else\n\
                    $XDG_DATA_HOME/datapad-feed/books, else $HOME/.local/share/datapad-feed/books;\n\
                    missing or unreadable = empty books index)\n\
@@ -442,7 +442,7 @@ mod tests {
         let Ok(Action::Serve(o)) = get(&["serve"]) else {
             panic!()
         };
-        assert_eq!(o.quote_window, 120);
+        assert_eq!(o.quote_window, 0);
         let Ok(Action::Serve(o)) = get(&["serve", "--quote-window", "7"]) else {
             panic!()
         };

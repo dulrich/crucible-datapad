@@ -215,6 +215,8 @@ pub struct Session {
     pub power_run: bool,
     /// Away rotation index (persisted in `state.json`).
     pub away_next: u32,
+    /// The quote cursor and Mixed estimator (persisted in `state.json`), advanced with `away_next`.
+    pub rotation: crate::state::Rotation,
     /// The mode picked on the dashboard control (persisted); overrides `cfg.away.mode`.
     pub away_mode: Option<AwayMode>,
     pub state_path: PathBuf,
@@ -311,6 +313,7 @@ impl Session {
             power_quiet: None,
             power_run: false,
             away_next: state.away_next,
+            rotation: state.rotation.clone(),
             away_mode: state.away_mode,
             state_path,
             queue_tab: QueueId::Today,
@@ -560,6 +563,7 @@ impl Session {
             orientation: self.orientation,
             light: self.light.selected(),
             away_next: self.away_next,
+            rotation: self.rotation.clone(),
             away_mode: self.away_mode,
             prefs: self.prefs.clone(),
         };

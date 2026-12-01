@@ -28,9 +28,64 @@ pub struct State {
         serialize_with = "ser_away_mode"
     )]
     pub away_mode: Option<AwayMode>,
-    /// Settings overrides and reading positions (written after the four session fields above).
+    /// The quote rotation's cursor and the Mixed estimator (each omitted while unset).
+    #[serde(flatten)]
+    pub rotation: Rotation,
+    /// Settings overrides and reading positions (written after the session fields above).
     #[serde(flatten)]
     pub prefs: Prefs,
+}
+
+/// A position in the away quote order (`crate::away`): the FNV-1a 64 hash `h` of the trimmed quote
+/// text and the text `t` itself, which orders distinct quotes with equal hashes. The cursor is the
+/// last quote shown; the next entry takes the first quote after it, wrapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteCursor {
+    pub h: u64,
+    pub t: String,
+}
+
+/// Decayed counts of Mixed entries: `n` all of them, `q` those shown as a quote alone. Halved when
+/// `n` passes [`MixedShare::WINDOW`], so the share follows the last ~100 entries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MixedShare {
+    pub n: u16,
+    pub q: u16,
+}
+
+impl MixedShare {
+    pub const WINDOW: u16 = 100;
+
+    /// One more Mixed entry, `quote_only` or not.
+    pub fn record(self, quote_only: bool) -> MixedShare {
+        let (mut n, mut q) = (self.n + 1, self.q + u16::from(quote_only));
+        if n > Self::WINDOW {
+            n -= n / 2;
+            q -= q / 2;
+        }
+        MixedShare { n, q }
+    }
+
+    /// The realized quote-only share is below 20 % of the counted entries.
+    pub fn deficit(self) -> bool {
+        u32::from(self.q) * 5 < u32::from(self.n)
+    }
+}
+
+/// The away rotation state persisted in `state.json` next to `away_next`. An unset cursor starts
+/// the quote order; both fields are omitted while unset, so a file without them round-trips.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Rotation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote_cursor: Option<QuoteCursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mixed_share: Option<MixedShare>,
+}
+
+impl Rotation {
+    pub fn share(&self) -> MixedShare {
+        self.mixed_share.unwrap_or_default()
+    }
 }
 
 /// The part of `state.json` the session keeps as one value: the Settings overrides (each
@@ -135,6 +190,7 @@ impl Default for State {
             light: 0,
             away_next: 0,
             away_mode: None,
+            rotation: Rotation::default(),
             prefs: Prefs::default(),
         }
     }
@@ -160,6 +216,10 @@ struct StateFile {
     away_next: u32,
     #[serde(default)]
     away_mode: Option<String>,
+    #[serde(default)]
+    quote_cursor: serde_json::Value,
+    #[serde(default)]
+    mixed_share: serde_json::Value,
     // Raw values: a wrong type or range in one override drops that field, never the file.
     #[serde(default)]
     reader_size: serde_json::Value,
@@ -298,6 +358,13 @@ impl State {
             away_next: f.away_next,
             // An unknown name is ignored (the config default applies), never a parse failure.
             away_mode: f.away_mode.as_deref().and_then(AwayMode::parse),
+            // A malformed cursor or share drops only itself (the order starts over).
+            rotation: Rotation {
+                quote_cursor: QuoteCursor::deserialize(&f.quote_cursor).ok(),
+                mixed_share: MixedShare::deserialize(&f.mixed_share)
+                    .ok()
+                    .filter(|m| m.q <= m.n),
+            },
             prefs,
         })
     }
@@ -776,6 +843,7 @@ mod tests {
             light: 2,
             away_next: 41,
             away_mode: Some(AwayMode::GalleryQuote),
+            rotation: Rotation::default(),
             prefs: Prefs {
                 reader_size: Some(2),
                 density: Some(0),
@@ -897,5 +965,32 @@ mod tests {
     fn state_bytes_pinned_default() {
         let want = "{\"orientation\":\"portrait\",\"light\":0,\"away_next\":0}\n";
         assert_eq!(State::default().to_json(), want);
+    }
+
+    #[test]
+    fn rotation_round_trips_and_a_016_file_is_unchanged() {
+        let old =
+            "{\"orientation\":\"portrait\",\"light\":1,\"away_next\":4,\"away_mode\":\"mixed\"}\n";
+        let s = State::parse(old).unwrap();
+        assert_eq!(s.rotation, Rotation::default());
+        assert_eq!(s.to_json(), old, "no cursor keys written while unset");
+        let mut st = s;
+        st.rotation = Rotation {
+            quote_cursor: Some(QuoteCursor {
+                h: u64::MAX,
+                t: "a \"quote\"".into(),
+            }),
+            mixed_share: Some(MixedShare { n: 40, q: 9 }),
+        };
+        let j = st.to_json();
+        assert!(
+            j.contains(r#""quote_cursor":{"h":18446744073709551615,"t":"a \"quote\""},"mixed_share":{"n":40,"q":9}"#),
+            "{j}"
+        );
+        assert_eq!(State::parse(&j), Some(st.clone()));
+        // Malformed values drop only themselves.
+        let bad = r#"{"orientation":"portrait","light":2,"quote_cursor":{"h":"x"},"mixed_share":{"n":1,"q":5}}"#;
+        let s = State::parse(bad).unwrap();
+        assert_eq!((s.light, s.rotation), (2, Rotation::default()));
     }
 }

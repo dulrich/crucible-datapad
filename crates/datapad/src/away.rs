@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use feeds::cache::Cache;
 use feeds::http::get_with;
@@ -18,6 +18,7 @@ use ui::{AwayContent, QuoteBox};
 use crate::config::AwayMode;
 use crate::lifecycle::beat;
 use crate::logf;
+use crate::state::{QuoteCursor, Rotation};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -317,20 +318,193 @@ struct Cand<'a> {
     rev_ok: bool,
 }
 
+/// A quote's place in the stable rotation order: [`quote_hash`] of its trimmed text, ties (equal
+/// hashes of distinct texts) ordered by the text itself. The cursor stores both parts, so it is a
+/// total position over distinct quotes whatever the pool does around it.
+fn quote_key(q: &feeds::models::Quote) -> (u64, &str) {
+    let t = q.text.trim();
+    (quote_hash(t), t)
+}
+
+/// FNV-1a 64 over the text's bytes.
+fn quote_hash(t: &str) -> u64 {
+    t.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Where the selection placed the frame, for the diagnostic line.
+struct Placed {
+    cand: usize,
+    qbox: QuoteBox,
+    /// Index into the image's valid regions (`None`: the implicit centre block).
+    region: Option<usize>,
+}
+
+/// A candidate quote box on an image: the box, its weight and its region index (`None`: implicit).
+type Boxed = (QuoteBox, u32, Option<usize>);
+
+/// What a selection returns: the frame content and the rotation state to carry (unchanged when no
+/// quote was placed, so a pass-over or a rejected image never consumes the cursor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub content: AwayContent,
+    pub rotation: Rotation,
+    /// Quotes served (distinct, non-blank) and visited by this entry's walk, for the diagnostic
+    /// and the pass-length tests (both `0` when the mode wants no quote).
+    pub served: usize,
+    pub visited: usize,
+}
+
+/// The quote/image walk of one entry: the cached images, a memo of their validated bytes and the
+/// quote-fit work.
+struct Walk<'a> {
+    fonts: &'a ui::Fonts,
+    o: Orientation,
+    next: u32,
+    cands: Vec<Cand<'a>>,
+    /// Validated image bytes per candidate (`None`: missing or not a panel-sized P5); each file is
+    /// read at most once per entry.
+    loaded: HashMap<usize, Option<Vec<u8>>>,
+}
+
+impl Walk<'_> {
+    fn fits(&self, qbox: QuoteBox, q: &feeds::models::Quote) -> bool {
+        ui::quote_fits_in(self.fonts, self.o, &qbox, q)
+    }
+
+    /// Whether candidate `i`'s file reads and is a P5 of exactly the panel size.
+    fn loads(&mut self, i: usize) -> bool {
+        if !self.loaded.contains_key(&i) {
+            let path = self.cands[i].path.clone();
+            let bytes = std::fs::read(&path)
+                .ok()
+                .and_then(|b| match ui::parse_pgm(&b) {
+                    Some((w, h, _)) if (w, h) == self.o.size() => Some(b),
+                    _ => {
+                        logf!("away: {} is not a {:?} P5", path.display(), self.o.size());
+                        None
+                    }
+                });
+            self.loaded.insert(i, bytes);
+        }
+        self.loaded[&i].is_some()
+    }
+
+    fn take(&mut self, i: usize) -> Option<Vec<u8>> {
+        self.loaded.remove(&i).flatten()
+    }
+
+    /// The gallery-only pick: every cached image, weighted low-quotiness first, indexed by `next`;
+    /// `None` when none is cached or the pick does not load.
+    fn bare_image(&mut self) -> Option<(usize, Vec<u8>)> {
+        let weights: Vec<u32> = self
+            .cands
+            .iter()
+            .map(|c| quotiness_weight(c.g.quotiness(self.o), false))
+            .collect();
+        let order = weighted_order(&weights);
+        let i = *order.get(self.next as usize % order.len().max(1))?;
+        self.loads(i).then(|| (i, self.take(i).unwrap_or_default()))
+    }
+
+    /// Place `q` over an image: only rev-matched images with a region the quote fits are eligible
+    /// (an unassessed image offers the implicit block); among them the quotiness-weighted rotation
+    /// picks by `next`, skipping an image that does not load; on it the fitting regions rotate by
+    /// weight, one step per image-rotation lap. `None` when no eligible image loads.
+    fn place_image(&mut self, q: &feeds::models::Quote) -> Option<Placed> {
+        let mut memo: Vec<(QuoteBox, bool)> = Vec::new();
+        let mut elig: Vec<(usize, Vec<Boxed>)> = Vec::new();
+        for (ci, c) in self.cands.iter().enumerate() {
+            if !c.rev_ok {
+                continue;
+            }
+            let boxes: Vec<Boxed> = match &c.quoting {
+                Quoting::Off => continue,
+                Quoting::Regions(rs) => rs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| (QuoteBox::Region(*r), r.weight as u32, Some(i)))
+                    .collect(),
+                Quoting::Unassessed => vec![(QuoteBox::Implicit, 1, None)],
+            };
+            let fit: Vec<_> = boxes
+                .into_iter()
+                .filter(|b| match memo.iter().find(|m| m.0 == b.0) {
+                    Some(m) => m.1,
+                    None => {
+                        let f = self.fits(b.0, q);
+                        memo.push((b.0, f));
+                        f
+                    }
+                })
+                .collect();
+            if !fit.is_empty() {
+                elig.push((ci, fit));
+            }
+        }
+        let weights: Vec<u32> = elig
+            .iter()
+            .map(|(ci, _)| quotiness_weight(self.cands[*ci].g.quotiness(self.o), true))
+            .collect();
+        let order = weighted_order(&weights);
+        if order.is_empty() {
+            return None;
+        }
+        let slot = self.next as usize;
+        let mut tried = HashSet::new();
+        for step in 0..order.len() {
+            let e = order[(slot + step) % order.len()];
+            if !tried.insert(e) || !self.loads(elig[e].0) {
+                continue;
+            }
+            let (ci, fit) = &elig[e];
+            let bw: Vec<u32> = fit.iter().map(|b| b.1).collect();
+            let border = weighted_order(&bw);
+            let lap = slot / order.len();
+            let pick = &fit[border.get(lap % border.len().max(1)).copied().unwrap_or(0)];
+            return Some(Placed {
+                cand: *ci,
+                qbox: pick.0,
+                region: pick.2,
+            });
+        }
+        None
+    }
+}
+
 /// What the away frame shows on this entry, from the cache only (no network). `mode` is the
-/// effective mode (`Mixed` resolves per entry from `next`). A missing asset for the mode falls back
-/// (the other half, or `none`) and logs why; a quote that does not fit its box is never shown.
+/// effective mode (`Mixed` resolves per entry from `next`).
+///
+/// Quote-first: the quotes (trimmed, de-duplicated) are ordered by [`quote_key`]; the entry takes
+/// the first one after `rot.quote_cursor`, wrapping, that the mode can place right now, and the
+/// returned rotation holds it as the new cursor. A quote the mode cannot place is passed over
+/// without being consumed. `gallery+quote` places only over an image (rev-matched, with a fitting
+/// region, loading as a panel-sized P5) and never shows a quote alone; with nothing placeable it
+/// shows the bare image or none. `Mixed` adapts: in a quote-bearing slot a quote that fits no
+/// image region shows alone, and one that fits an image also shows alone while the decayed
+/// quote-only share of all Mixed entries (`rot.mixed_share`) is below 20 %, so the long-run split
+/// is 50 / 30 / 20 with no plain-only quotes and 0 / 30 / 70 when every quote is plain-only.
 pub fn load_content(
     mode: AwayMode,
     cache: &Cache,
     o: Orientation,
     next: u32,
+    rot: &Rotation,
     fonts: &ui::Fonts,
-) -> AwayContent {
+) -> Selection {
+    let t0 = Instant::now();
+    let mut out = Selection {
+        content: AwayContent::default(),
+        rotation: rot.clone(),
+        served: 0,
+        visited: 0,
+    };
     if mode == AwayMode::None {
-        return AwayContent::default();
+        return out;
     }
     let eff = mode.resolve(next);
+    let mixed = mode == AwayMode::Mixed;
     let Some(index) = cache
         .read::<AwayIndex>(K_AWAY)
         .ok()
@@ -338,7 +512,10 @@ pub fn load_content(
         .map(|c| c.value)
     else {
         logf!("away: {mode:?} mode, no cached index; showing none");
-        return AwayContent::default();
+        if mixed {
+            out.rotation.mixed_share = Some(rot.share().record(false));
+        }
+        return out;
     };
     let revs = stored_revs(cache);
     let dir = cache.dir().join(AWAY_DIR);
@@ -354,138 +531,153 @@ pub fn load_content(
         })
         .filter(|c| regular_file(&c.path))
         .collect();
-    // Image pool: under a quote only rev-matched images with room for one (explicit or implicit
-    // region); solo, every cached image (a stale file may still show bare).
-    let pool: Vec<&Cand> = match eff {
-        AwayMode::GalleryQuote => cands
-            .iter()
-            .filter(|c| c.rev_ok && c.quoting != Quoting::Off)
-            .collect(),
-        AwayMode::Gallery => cands.iter().collect(),
-        _ => Vec::new(),
+    let mut w = Walk {
+        fonts,
+        o,
+        next,
+        cands,
+        loaded: HashMap::new(),
     };
-    let weights: Vec<u32> = pool
-        .iter()
-        .map(|c| quotiness_weight(c.g.quotiness(o), eff == AwayMode::GalleryQuote))
-        .collect();
-    let order = weighted_order(&weights);
-    let slot = next as usize;
-    let picked = (!order.is_empty()).then(|| pool[order[slot % order.len()]]);
-    let image = picked.and_then(|c| {
-        let bytes = std::fs::read(&c.path).ok()?;
-        match ui::parse_pgm(&bytes) {
-            Some((w, h, _)) if (w, h) == o.size() => Some(bytes),
-            _ => {
-                logf!("away: {} is not a {:?} P5", c.path.display(), o.size());
-                None
-            }
-        }
-    });
 
-    let all_quotes = index
-        .quotes
-        .iter()
-        .filter(|q| !q.text.trim().is_empty())
-        .count();
-    let fitting = |b: &QuoteBox| -> Vec<&feeds::models::Quote> {
-        index
-            .quotes
-            .iter()
-            .filter(|q| ui::quote_fits_in(fonts, o, b, q))
-            .collect()
-    };
-    let implicit = if eff.wants_quote() {
-        fitting(&QuoteBox::Implicit)
-    } else {
-        Vec::new()
-    };
-    let too_long = all_quotes - implicit.len();
-    if eff.wants_quote() && too_long > 0 {
-        logf!(
-            "away: skipped {too_long} of {all_quotes} quotes as too long for {}",
-            o.name()
-        );
-    }
+    let mut image: Option<Vec<u8>> = None;
     let mut quote = None;
     let mut quote_box = QuoteBox::Implicit;
+    let mut outcome = String::from("none");
     if eff.wants_quote() {
-        match (&image, picked) {
-            (Some(_), Some(c)) => {
-                // The image's boxes by weight: the rotation's pick first, then the rest by weight.
-                let boxes: Vec<(QuoteBox, u32)> = match &c.quoting {
-                    Quoting::Regions(rs) => rs
-                        .iter()
-                        .map(|r| (QuoteBox::Region(*r), r.weight as u32))
-                        .collect(),
-                    _ => vec![(QuoteBox::Implicit, 1)],
-                };
-                let bw: Vec<u32> = boxes.iter().map(|b| b.1).collect();
-                let border = weighted_order(&bw);
-                // One pass over the image rotation advances the region pick (`lap`).
-                let lap = slot / order.len().max(1);
-                let first = border[lap % border.len()];
-                let mut tries = vec![first];
-                let mut rest: Vec<usize> = (0..boxes.len()).filter(|&i| i != first).collect();
-                rest.sort_by_key(|&i| std::cmp::Reverse(boxes[i].1));
-                tries.extend(rest);
-                for i in tries {
-                    let b = boxes[i].0;
-                    let fit = if b == QuoteBox::Implicit {
-                        implicit.clone()
-                    } else {
-                        fitting(&b)
-                    };
-                    if !fit.is_empty() {
-                        quote = Some(fit[slot % fit.len()].clone());
-                        quote_box = b;
-                        break;
-                    }
+        let mut served: Vec<(u64, &str, &feeds::models::Quote)> = index
+            .quotes
+            .iter()
+            .filter(|q| !q.text.trim().is_empty())
+            .map(|q| {
+                let (h, t) = quote_key(q);
+                (h, t, q)
+            })
+            .collect();
+        served.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        served.dedup_by(|a, b| (a.0, a.1) == (b.0, b.1));
+        let n = served.len();
+        let start = match &rot.quote_cursor {
+            Some(c) => served.partition_point(|s| (s.0, s.1) <= (c.h, c.t.as_str())),
+            None => 0,
+        };
+        let deficit = mixed && rot.share().deficit();
+        let mut visited = 0;
+        let mut placed = None;
+        for v in 0..n {
+            let (h, t, q) = served[(start + v) % n];
+            visited = v + 1;
+            // `Some(None)`: the plain box; `Some(Some(_))`: over an image.
+            let r: Option<Option<Placed>> = if !mixed && eff == AwayMode::Quote {
+                w.fits(QuoteBox::Implicit, q).then_some(None)
+            } else if !mixed {
+                w.place_image(q).map(Some)
+            } else {
+                let plain = w.fits(QuoteBox::Implicit, q);
+                if plain && deficit {
+                    Some(None)
+                } else if let Some(p) = w.place_image(q) {
+                    Some(Some(p))
+                } else {
+                    plain.then_some(None)
                 }
-                if quote.is_none() && all_quotes > 0 {
-                    logf!("away: no quote fits any region of the image; showing the image only");
+            };
+            if let Some(p) = r {
+                placed = Some((h, t, q, p));
+                break;
+            }
+        }
+        match placed {
+            Some((h, t, q, p)) => {
+                out.rotation.quote_cursor = Some(QuoteCursor {
+                    h,
+                    t: t.to_string(),
+                });
+                quote = Some(q.clone());
+                match p {
+                    Some(p) => {
+                        image = w.take(p.cand);
+                        quote_box = p.qbox;
+                        outcome = format!(
+                            "{} + quote region {}",
+                            w.cands[p.cand].g.id,
+                            p.region.map_or("implicit".to_string(), |r| r.to_string())
+                        );
+                    }
+                    None => outcome = "quote plain".to_string(),
                 }
             }
-            _ => {
-                if !implicit.is_empty() {
-                    quote = Some(implicit[slot % implicit.len()].clone());
+            None => {
+                if eff == AwayMode::GalleryQuote {
+                    if let Some((i, b)) = w.bare_image() {
+                        outcome = format!("{} bare", w.cands[i].g.id);
+                        image = Some(b);
+                    }
                 }
             }
         }
-    }
-    if eff.wants_image() && image.is_none() {
+        out.served = n;
+        out.visited = visited;
         logf!(
-            "away: {eff:?} mode, no cached image for {}; showing {}",
-            o.name(),
-            if quote.is_some() {
-                "the quote only"
-            } else {
-                "none"
-            }
+            "away: {eff:?} served {n} quotes, visited {visited}, outcome {outcome}, {} ms",
+            t0.elapsed().as_millis()
         );
+    } else if eff.wants_image() {
+        image = w.bare_image().map(|(_, b)| b);
+        if image.is_none() {
+            logf!(
+                "away: {eff:?} mode, no cached image for {}; showing none",
+                o.name()
+            );
+        }
     }
-    if eff.wants_quote() && quote.is_none() {
-        logf!(
-            "away: {eff:?} mode, no cached quote; showing {}",
-            if image.is_some() {
-                "the image only"
-            } else {
-                "none"
-            }
-        );
+    if mixed {
+        out.rotation.mixed_share = Some(rot.share().record(quote.is_some() && image.is_none()));
     }
-    AwayContent {
+    out.content = AwayContent {
         image,
         quote,
         quote_box,
-    }
+    };
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::MixedShare;
     use feeds::models::Quote;
     use std::path::PathBuf;
     use ui::Fonts;
+
+    /// One stateless entry: the first quote of the order, no Mixed history.
+    fn load(mode: AwayMode, cache: &Cache, o: Orientation, next: u32, f: &Fonts) -> AwayContent {
+        load_content(mode, cache, o, next, &Rotation::default(), f).content
+    }
+
+    /// `n` consecutive entries from `first`, carrying the rotation like `toggle_away`.
+    fn run(
+        mode: AwayMode,
+        cache: &Cache,
+        o: Orientation,
+        first: u32,
+        n: u32,
+        rot: &mut Rotation,
+    ) -> Vec<AwayContent> {
+        let f = Fonts::embedded();
+        (first..first + n)
+            .map(|next| {
+                let s = load_content(mode, cache, o, next, rot, &f);
+                *rot = s.rotation;
+                s.content
+            })
+            .collect()
+    }
+
+    fn texts(v: &[AwayContent]) -> Vec<String> {
+        v.iter()
+            .map(|c| c.quote.as_ref().map_or(String::new(), |q| q.text.clone()))
+            .collect()
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("datapad-away-{tag}-{}", std::process::id()));
@@ -622,7 +814,7 @@ mod tests {
         let f = Fonts::embedded();
         let mut seen = HashSet::new();
         for n in 0..12 {
-            let c = load_content(AwayMode::GalleryQuote, &cache, P, n, &f);
+            let c = load(AwayMode::GalleryQuote, &cache, P, n, &f);
             let img = which(&c).unwrap();
             assert_ne!(img, 0, "a quote: off image is not in the pool");
             assert!(c.quote.is_some());
@@ -636,7 +828,7 @@ mod tests {
         }
         assert_eq!(seen, HashSet::from([1, 2]));
         let bare: HashSet<_> = (0..12)
-            .map(|n| load_content(AwayMode::Gallery, &cache, P, n, &f))
+            .map(|n| load(AwayMode::Gallery, &cache, P, n, &f))
             .inspect(|c| assert!(c.quote.is_none()))
             .filter_map(|c| which(&c))
             .collect();
@@ -659,21 +851,22 @@ mod tests {
         let (d, cache) = seed("pool", &idx, &["stale"]);
         let f = Fonts::embedded();
         let under: HashSet<_> = (0..24)
-            .map(|n| load_content(AwayMode::GalleryQuote, &cache, P, n, &f))
+            .map(|n| load(AwayMode::GalleryQuote, &cache, P, n, &f))
             .inspect(|c| assert!(c.quote.is_some()))
             .filter_map(|c| which(&c))
             .collect();
         assert_eq!(under, HashSet::from([2, 3]), "no-quote and stale excluded");
         let solo: Vec<_> = (0..24)
-            .map(|n| load_content(AwayMode::Gallery, &cache, P, n, &f))
+            .map(|n| load(AwayMode::Gallery, &cache, P, n, &f))
             .collect();
         assert!(solo.iter().all(|c| c.quote.is_none()));
         let solo: HashSet<_> = solo.iter().filter_map(which).collect();
         assert_eq!(solo, HashSet::from([0, 1, 2, 3]), "gallery keeps them all");
-        // Every image rev-mismatched: nothing may carry a quote, so the quote shows alone.
+        // Every image rev-mismatched: nothing may carry a quote, and gallery+quote never shows a
+        // quote without an image, so the frame is a bare image.
         let (d2, stale_all) = seed("pool-stale", &idx, &["none", "stale", "ok", "open"]);
-        let c = load_content(AwayMode::GalleryQuote, &stale_all, P, 0, &f);
-        assert!(c.image.is_none() && c.quote.is_some());
+        let c = load(AwayMode::GalleryQuote, &stale_all, P, 0, &f);
+        assert!(c.image.is_some() && c.quote.is_none(), "bare gallery pick");
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&d2);
     }
@@ -693,7 +886,7 @@ mod tests {
         let count = |m: AwayMode| {
             let mut c = [0usize; 2];
             for n in 0..400 {
-                c[which(&load_content(m, &cache, P, n, &f)).unwrap() as usize] += 1;
+                c[which(&load(m, &cache, P, n, &f)).unwrap() as usize] += 1;
             }
             c
         };
@@ -721,7 +914,7 @@ mod tests {
         let count = |m: AwayMode, o: Orientation| {
             let mut c = [0usize; 2];
             for n in 0..400 {
-                c[which(&load_content(m, &cache, o, n, &f)).unwrap() as usize] += 1;
+                c[which(&load(m, &cache, o, n, &f)).unwrap() as usize] += 1;
             }
             c
         };
@@ -757,7 +950,7 @@ mod tests {
         let (d, cache) = seed("regionfit", &idx, &[]);
         let mut seen: Vec<QuoteBox> = Vec::new();
         for n in 0..24 {
-            let c = load_content(AwayMode::GalleryQuote, &cache, P, n, &f);
+            let c = load(AwayMode::GalleryQuote, &cache, P, n, &f);
             assert!(c.image.is_some());
             let q = c.quote.expect("a short quote fits a band");
             assert!(matches!(c.quote_box, QuoteBox::Region(_)));
@@ -775,7 +968,7 @@ mod tests {
         cache
             .write(K_AWAY, &serde_json::to_string(&only_long).unwrap())
             .unwrap();
-        let c = load_content(AwayMode::GalleryQuote, &cache, P, 0, &f);
+        let c = load(AwayMode::GalleryQuote, &cache, P, 0, &f);
         assert!(c.image.is_some() && c.quote.is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -788,11 +981,14 @@ mod tests {
         };
         let (d, cache) = seed("mixed", &idx, &[]);
         let f = Fonts::embedded();
+        let mut rot = Rotation::default();
         let kinds: HashSet<_> = (0..40)
             .map(|n| {
-                let c = load_content(AwayMode::Mixed, &cache, P, n, &f);
-                assert_eq!(c, load_content(AwayMode::Mixed, &cache, P, n, &f));
-                (c.image.is_some(), c.quote.is_some())
+                let before = rot.clone();
+                let s = load_content(AwayMode::Mixed, &cache, P, n, &rot, &f);
+                assert_eq!(s, load_content(AwayMode::Mixed, &cache, P, n, &before, &f));
+                rot = s.rotation;
+                (s.content.image.is_some(), s.content.quote.is_some())
             })
             .collect();
         assert_eq!(
@@ -818,32 +1014,42 @@ mod tests {
             .write(K_AWAY, &serde_json::to_string(&idx).unwrap())
             .unwrap();
         let p = Orientation::Portrait;
-        // Nothing cached: gallery falls back to none, gallery+quote to the quote.
+        // Nothing cached: gallery falls back to none; gallery+quote never shows a quote alone.
         assert_eq!(
-            load_content(AwayMode::Gallery, &cache, p, 0, &Fonts::embedded()),
+            load(AwayMode::Gallery, &cache, p, 0, &Fonts::embedded()),
             AwayContent::default()
         );
-        let c = load_content(AwayMode::GalleryQuote, &cache, p, 1, &Fonts::embedded());
-        assert!(c.image.is_none());
-        assert_eq!(c.quote.unwrap().text, "q1", "blank quotes are skipped");
+        assert_eq!(
+            load(AwayMode::GalleryQuote, &cache, p, 1, &Fonts::embedded()),
+            AwayContent::default()
+        );
+        let mut rot = Rotation::default();
+        let got = run(AwayMode::Quote, &cache, p, 0, 3, &mut rot);
+        let mut t = texts(&got);
+        t.sort();
+        assert_eq!(
+            t,
+            ["q0", "q0", "q1"],
+            "blank quotes are skipped, two laps visible"
+        );
         // Cached: b and c have portrait files, a does not -> [b, c]; next=1 -> c.
         let dir = d.join("away");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("b-portrait.pgm"), pgm(Orientation::Portrait)).unwrap();
         std::fs::write(dir.join("c-portrait.pgm"), b"P5\n1 1\n255\n\x00").unwrap();
         std::fs::write(dir.join("a-landscape.pgm"), pgm(Orientation::Landscape)).unwrap();
-        let c = load_content(AwayMode::Gallery, &cache, p, 0, &Fonts::embedded());
+        let c = load(AwayMode::Gallery, &cache, p, 0, &Fonts::embedded());
         assert_eq!(c.image.unwrap(), pgm(Orientation::Portrait));
-        let c = load_content(AwayMode::Gallery, &cache, p, 1, &Fonts::embedded());
+        let c = load(AwayMode::Gallery, &cache, p, 1, &Fonts::embedded());
         assert!(c.image.is_none(), "wrong-size file is refused");
         assert_eq!(
-            load_content(AwayMode::None, &cache, p, 0, &Fonts::embedded()),
+            load(AwayMode::None, &cache, p, 0, &Fonts::embedded()),
             AwayContent::default()
         );
         // No index at all.
         let empty = Cache::new(tmp("load-empty"));
         assert_eq!(
-            load_content(AwayMode::Quote, &empty, p, 0, &Fonts::embedded()),
+            load(AwayMode::Quote, &empty, p, 0, &Fonts::embedded()),
             AwayContent::default()
         );
         let _ = std::fs::remove_dir_all(&d);
@@ -871,15 +1077,16 @@ mod tests {
             .unwrap();
         let f = Fonts::embedded();
         for o in [Orientation::Portrait, Orientation::Landscape] {
-            let seen: Vec<String> = (0..4)
-                .map(|n| {
-                    let c = load_content(AwayMode::Quote, &cache, o, n, &f);
-                    let q = c.quote.expect("a fitting quote exists");
-                    assert!(ui::quote_fits(&f, o, &q));
-                    q.text
-                })
-                .collect();
-            assert_eq!(seen, ["short one", "short two", "short one", "short two"]);
+            let mut rot = Rotation::default();
+            let got = run(AwayMode::Quote, &cache, o, 0, 4, &mut rot);
+            let seen = texts(&got);
+            for c in &got {
+                let q = c.quote.as_ref().expect("a fitting quote exists");
+                assert!(ui::quote_fits(&f, o, q));
+            }
+            assert_ne!(seen[0], seen[1], "the two fitting quotes alternate");
+            assert_eq!((&seen[0], &seen[1]), (&seen[2], &seen[3]));
+            assert!(seen.iter().all(|t| t.starts_with("short")));
         }
         // Only non-fitting quotes: none is shown.
         let only = AwayIndex {
@@ -889,9 +1096,365 @@ mod tests {
         cache
             .write(K_AWAY, &serde_json::to_string(&only).unwrap())
             .unwrap();
-        let c = load_content(AwayMode::Quote, &cache, Orientation::Portrait, 0, &f);
+        let c = load(AwayMode::Quote, &cache, Orientation::Portrait, 0, &f);
         assert!(c.quote.is_none());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---- quote-first rotation ----
+
+    fn pool(n: usize) -> Vec<Quote> {
+        (0..n)
+            .map(|i| quote(&format!("quote number {i}")))
+            .collect()
+    }
+
+    fn one_image(quotes: Vec<Quote>, regions: Option<Vec<Region>>) -> AwayIndex {
+        let mut g = entry("img", true, true);
+        g.portrait_regions = regions.clone();
+        g.landscape_regions = regions;
+        AwayIndex {
+            gallery: vec![g],
+            quotes,
+        }
+    }
+
+    const BIG: Region = Region {
+        x0: 0,
+        y0: 0,
+        x1: 1000,
+        y1: 1000,
+        weight: 1,
+    };
+    const TINY: Region = Region {
+        x0: 300,
+        y0: 400,
+        x1: 700,
+        y1: 600,
+        weight: 1,
+    };
+
+    /// A quote text (variant `k` of a filler length `j`) that satisfies `want` for the portrait fonts.
+    fn find_quote(want: impl Fn(&Quote) -> bool, key_below: Option<(u64, String)>) -> Quote {
+        for j in 1..40 {
+            for k in 0..300 {
+                let q = quote(&format!("{k} {}", "a medium quote needs width ".repeat(j)));
+                let (h, t) = quote_key(&q);
+                let ok_pos = key_below
+                    .as_ref()
+                    .is_none_or(|(ch, ct)| (h, t) < (*ch, ct.as_str()));
+                if ok_pos && want(&q) {
+                    return q;
+                }
+            }
+        }
+        panic!("no quote variant found");
+    }
+
+    fn fits_in(f: &Fonts, b: QuoteBox, q: &Quote) -> bool {
+        ui::quote_fits_in(f, P, &b, q)
+    }
+
+    #[test]
+    fn a_lap_shows_every_quote_once_and_the_next_lap_repeats() {
+        let f = Fonts::embedded();
+        let n = 6;
+        for mode in [AwayMode::Quote, AwayMode::GalleryQuote] {
+            let (d, cache) = seed("lap", &one_image(pool(n), None), &[]);
+            let mut rot = Rotation::default();
+            let got = run(mode, &cache, P, 0, n as u32 + 1, &mut rot);
+            let t = texts(&got);
+            let lap: HashSet<_> = t[..n].iter().collect();
+            assert_eq!(lap.len(), n, "{mode:?}: N entries show N distinct quotes");
+            assert_eq!(t[n], t[0], "{mode:?}: entry N+1 repeats the first");
+            let s = load_content(mode, &cache, P, 99, &rot, &f);
+            assert_eq!(
+                (s.served, s.visited),
+                (n, 1),
+                "an all-placeable pool visits one quote"
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn quotes_ahead_of_the_cursor_join_the_lap_and_those_behind_wait() {
+        let mut quotes = pool(6);
+        let (d, cache) = seed("insert", &one_image(quotes.clone(), None), &[]);
+        let mut rot = Rotation::default();
+        let first = texts(&run(AwayMode::Quote, &cache, P, 0, 3, &mut rot));
+        let c = rot.quote_cursor.clone().unwrap();
+        let before = |t: &str| quote_key(&quote(t)) < (c.h, c.t.as_str());
+        let mk = |ahead: bool| {
+            (0..200)
+                .map(|i| format!("inserted {i}"))
+                .find(|t| before(t) != ahead)
+                .unwrap()
+        };
+        let (ahead, behind) = (mk(true), mk(false));
+        quotes.push(quote(&ahead));
+        quotes.push(quote(&behind));
+        cache
+            .write(
+                K_AWAY,
+                &serde_json::to_string(&one_image(quotes, None)).unwrap(),
+            )
+            .unwrap();
+        // The rest of the lap: the 3 old quotes still ahead plus the inserted-ahead one.
+        let rest = texts(&run(AwayMode::Quote, &cache, P, 3, 4, &mut rot));
+        assert!(rest.contains(&ahead), "ahead of the cursor: this lap");
+        assert!(!rest.contains(&behind), "behind the cursor: next lap");
+        assert!(
+            rest.iter().all(|t| !first.contains(t)),
+            "no repeat in the lap"
+        );
+        // The next lap shows everything once, the late one included.
+        let lap2 = texts(&run(AwayMode::Quote, &cache, P, 7, 8, &mut rot));
+        let set: HashSet<_> = lap2.iter().collect();
+        assert_eq!(set.len(), 8);
+        assert!(set.contains(&behind));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_quote_that_becomes_placeable_behind_the_cursor_waits_for_the_next_lap() {
+        let f = Fonts::embedded();
+        let top = QuoteBox::Region(TOP_BAND);
+        let (short, rest) = (pool(5), 3);
+        // First lap pass: the image only has the top band, which the medium quote does not fit.
+        let (d, cache) = seed("late", &one_image(short.clone(), Some(vec![TOP_BAND])), &[]);
+        let mut rot = Rotation::default();
+        let first = texts(&run(AwayMode::GalleryQuote, &cache, P, 0, 2, &mut rot));
+        let c = rot.quote_cursor.clone().unwrap();
+        let m = find_quote(
+            |q| fits_in(&f, QuoteBox::Region(BIG), q) && !fits_in(&f, top, q),
+            Some((c.h, c.t.clone())),
+        );
+        let mut quotes = short;
+        quotes.push(m.clone());
+        cache
+            .write(
+                K_AWAY,
+                &serde_json::to_string(&one_image(quotes.clone(), Some(vec![TOP_BAND]))).unwrap(),
+            )
+            .unwrap();
+        let mid = texts(&run(AwayMode::GalleryQuote, &cache, P, 2, 1, &mut rot));
+        // Now a region it fits appears: it is behind the cursor, so it waits.
+        cache
+            .write(
+                K_AWAY,
+                &serde_json::to_string(&one_image(quotes, Some(vec![TOP_BAND, BIG]))).unwrap(),
+            )
+            .unwrap();
+        let tail = texts(&run(
+            AwayMode::GalleryQuote,
+            &cache,
+            P,
+            3,
+            rest - 1,
+            &mut rot,
+        ));
+        let lap: Vec<String> = first.iter().chain(&mid).chain(&tail).cloned().collect();
+        assert_eq!(lap.len(), 5);
+        assert_eq!(
+            lap.iter().collect::<HashSet<_>>().len(),
+            5,
+            "no repeat in the lap"
+        );
+        assert!(!lap.contains(&m.text), "the late-placeable quote waits");
+        let next = texts(&run(AwayMode::GalleryQuote, &cache, P, 5, 6, &mut rot));
+        assert!(next.contains(&m.text), "and shows in the next lap");
+        assert_eq!(next.iter().collect::<HashSet<_>>().len(), 6);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gallery_quote_never_shows_a_quote_without_an_image() {
+        let f = Fonts::embedded();
+        // A quote that fits no region is passed over, never shown alone; the cursor skips it.
+        let mut quotes = pool(3);
+        quotes.push(long_quote());
+        let (d, cache) = seed("noimg", &one_image(quotes, Some(vec![TOP_BAND])), &[]);
+        let mut rot = Rotation::default();
+        for c in run(AwayMode::GalleryQuote, &cache, P, 0, 9, &mut rot) {
+            assert!(c.image.is_some() && c.quote.is_some_and(|q| q.text != long_quote().text));
+        }
+        // A stale image: bare image, cursor untouched.
+        let (d2, stale) = seed("noimg-stale", &one_image(pool(3), None), &["img"]);
+        let s = load_content(
+            AwayMode::GalleryQuote,
+            &stale,
+            P,
+            0,
+            &Rotation::default(),
+            &f,
+        );
+        assert!(s.content.image.is_some() && s.content.quote.is_none());
+        assert_eq!(
+            s.rotation,
+            Rotation::default(),
+            "the cursor is not consumed"
+        );
+        // An undecodable image: none, cursor untouched.
+        let (d3, bad) = seed("noimg-bad", &one_image(pool(3), None), &[]);
+        std::fs::write(d3.join("away/img-portrait.pgm"), b"P5\n1 1\n255\n\x00").unwrap();
+        let s = load_content(AwayMode::GalleryQuote, &bad, P, 0, &Rotation::default(), &f);
+        assert_eq!(s.content, AwayContent::default());
+        assert_eq!(s.rotation, Rotation::default());
+        // A missing file: the image is not a candidate at all.
+        std::fs::remove_file(d3.join("away/img-portrait.pgm")).unwrap();
+        let s = load_content(AwayMode::GalleryQuote, &bad, P, 0, &Rotation::default(), &f);
+        assert_eq!(
+            (s.content, s.rotation),
+            (AwayContent::default(), Rotation::default())
+        );
+        // Two images, one undecodable: the quote goes over the good one.
+        let two = AwayIndex {
+            gallery: vec![entry("a", true, true), entry("b", true, true)],
+            quotes: pool(3),
+        };
+        let (d4, c4) = seed("noimg-two", &two, &[]);
+        std::fs::write(d4.join("away/a-portrait.pgm"), b"junk").unwrap();
+        let mut rot = Rotation::default();
+        for c in run(AwayMode::GalleryQuote, &c4, P, 0, 8, &mut rot) {
+            assert_eq!((which(&c), c.quote.is_some()), (Some(1), true));
+        }
+        for d in [d, d2, d3, d4] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn an_all_too_long_pool_exhausts_one_pass_and_shows_a_bare_image() {
+        let f = Fonts::embedded();
+        let longs: Vec<Quote> = (0..4)
+            .map(|i| quote(&format!("{i} {}", "word ".repeat(300))))
+            .collect();
+        let (d, cache) = seed("toolong", &one_image(longs, Some(vec![TOP_BAND])), &[]);
+        let s = load_content(
+            AwayMode::GalleryQuote,
+            &cache,
+            P,
+            0,
+            &Rotation::default(),
+            &f,
+        );
+        assert_eq!((s.served, s.visited), (4, 4), "one pass, no more");
+        assert!(s.content.image.is_some() && s.content.quote.is_none());
+        assert_eq!(s.rotation, Rotation::default());
+        let q = load_content(AwayMode::Quote, &cache, P, 0, &Rotation::default(), &f);
+        assert_eq!((q.served, q.visited, q.content.quote), (4, 4, None));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_short_quote_uses_a_tiny_region_and_a_long_one_never_a_small_one() {
+        let f = Fonts::embedded();
+        let tiny = QuoteBox::Region(TINY);
+        let short = quote("hi");
+        assert!(
+            fits_in(&f, tiny, &short),
+            "premise: a short quote fits the tiny region"
+        );
+        let m = find_quote(
+            |q| fits_in(&f, QuoteBox::Region(BIG), q) && !fits_in(&f, tiny, q),
+            None,
+        );
+        let (d, cache) = seed(
+            "tiny",
+            &one_image(vec![short.clone(), m.clone()], Some(vec![TINY])),
+            &[],
+        );
+        let mut rot = Rotation::default();
+        let got = run(AwayMode::GalleryQuote, &cache, P, 0, 6, &mut rot);
+        for c in &got {
+            let q = c.quote.as_ref().unwrap();
+            assert_eq!((q.text.as_str(), c.quote_box), ("hi", tiny));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The (gallery+quote, gallery, quote-only) counts, in percent, over the last `n` of `total`
+    /// Mixed entries.
+    fn mixed_split(cache: &Cache, total: u32, n: u32) -> (u32, u32, u32) {
+        let mut rot = Rotation::default();
+        let got = run(AwayMode::Mixed, cache, P, 0, total, &mut rot);
+        let mut c = (0, 0, 0);
+        for g in &got[(total - n) as usize..] {
+            match (g.image.is_some(), g.quote.is_some()) {
+                (true, true) => c.0 += 1,
+                (true, false) => c.1 += 1,
+                (false, true) => c.2 += 1,
+                _ => panic!("a Mixed entry is never empty here"),
+            }
+        }
+        (c.0 * 100 / n, c.1 * 100 / n, c.2 * 100 / n)
+    }
+
+    fn near(got: (u32, u32, u32), want: (u32, u32, u32)) {
+        let ok = |a: u32, b: u32| a.abs_diff(b) <= 4;
+        assert!(
+            ok(got.0, want.0) && ok(got.1, want.1) && ok(got.2, want.2),
+            "got {got:?}, want about {want:?}"
+        );
+    }
+
+    #[test]
+    fn mixed_with_no_plain_only_quotes_splits_50_30_20() {
+        let (d, cache) = seed("mix-none", &one_image(pool(40), None), &[]);
+        near(mixed_split(&cache, 3000, 2000), (50, 30, 20));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mixed_with_every_quote_plain_only_splits_0_30_70() {
+        // Every image has no quote room (`regions: []`), so every quote is plain-only.
+        let (d, cache) = seed("mix-all", &one_image(pool(40), Some(vec![])), &[]);
+        near(mixed_split(&cache, 3000, 2000), (0, 30, 70));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mixed_with_some_plain_only_quotes_lands_at_the_larger_of_20_and_f() {
+        let f = Fonts::embedded();
+        let top = QuoteBox::Region(TOP_BAND);
+        // Plain-only: fits the plain box but not the one region the image has.
+        let plain_only: Vec<Quote> = (0..60)
+            .map(|k| quote(&format!("{k} {}", "a medium quote needs width ".repeat(8))))
+            .filter(|q| fits_in(&f, QuoteBox::Implicit, q) && !fits_in(&f, top, q))
+            .take(20)
+            .collect();
+        assert_eq!(plain_only.len(), 20, "premise: 20 plain-only variants");
+        // 20 of 40 plain-only: f = 70 % x 1/2 = 35 % > 20 %.
+        let mut quotes = pool(20);
+        quotes.extend(plain_only.iter().cloned());
+        let (d, cache) = seed("mix-half", &one_image(quotes, Some(vec![TOP_BAND])), &[]);
+        let g = mixed_split(&cache, 3000, 2000);
+        near(g, (35, 30, 35));
+        let _ = std::fs::remove_dir_all(&d);
+        // 2 of 40 plain-only: f = 3.5 % < 20 %, so the quote-only share is held at 20 %.
+        let mut quotes = pool(38);
+        quotes.extend(plain_only.iter().take(2).cloned());
+        let (d, cache) = seed("mix-few", &one_image(quotes, Some(vec![TOP_BAND])), &[]);
+        near(mixed_split(&cache, 3000, 2000), (50, 30, 20));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_mixed_estimator_decays_and_detects_a_deficit() {
+        assert!(
+            !MixedShare::default().deficit(),
+            "no history: no forced quote-only"
+        );
+        let mut m = MixedShare::default();
+        for _ in 0..1000 {
+            m = m.record(false);
+        }
+        assert!(m.n <= MixedShare::WINDOW && m.deficit());
+        for _ in 0..1000 {
+            m = m.record(true);
+        }
+        assert!(m.q <= m.n && !m.deficit());
     }
 
     #[test]
