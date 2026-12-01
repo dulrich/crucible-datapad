@@ -4,6 +4,10 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.18.0 — 2026-12-01
+
+Away quotes get height-derived line limits and a quote size picked in Settings, for an on-device A / B / C trial.
+
 - datapad: away quote line limits come from the geometry each box is drawn in (the plain screen and the implicit block over an image have their own envelopes; a region keeps its usable-rect height) instead of a fixed 10 / 7 lines, so quotes that fit are no longer refused; Settings gains a **Quote size** row (A default, B, C) that applies from the next away frame.
 
 ## 0.17.0 — 2026-12-01
