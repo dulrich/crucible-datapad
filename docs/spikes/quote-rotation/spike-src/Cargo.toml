@@ -1,0 +1,10 @@
+[package]
+name = "quote-rotation-spike"
+version = "0.0.0"
+edition = "2021"
+[workspace]
+[dependencies]
+ui = { path = "../../../crates/ui" }
+feeds = { path = "../../../crates/feeds" }
+datapad-feed = { path = "../../../crates/feed" }
+serde_json = "*"
