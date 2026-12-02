@@ -4,6 +4,10 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.19.0 — 2026-12-01
+
+Settings splits into Reading, Away and System tabs, and the away quotes draw from selectable sets: 3-2-1 quotes, ideas and questions, plus fortune files served by the exporter.
+
 - datapad: the Settings Away tab gains Quote sets toggles (up to 6, from the exporter's `sets`, saved as `quote_sets` in `state.json`); the away quote walk only uses enabled sets (default 3-2-1 quotes), the last effective set cannot be turned off, and the selection log line names the set count.
 
 - datapad: Settings is split into Reading, Away and System tabs under the title; opening it from a note or book page lands on Reading, otherwise on the tab last shown this session (System at first), kept in memory only. The Away tab reserves room for the coming quote-dataset toggles, and Quote size is now an ordinary Away row.
