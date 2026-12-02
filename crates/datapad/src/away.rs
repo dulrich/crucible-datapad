@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use feeds::cache::Cache;
 use feeds::http::get_with;
 use feeds::models::{
-    away_image_src, valid_item_id, AwayIndex, GalleryEntry, Orientation, QuoteAnchor, Quotiness,
-    Region,
+    away_image_src, valid_item_id, AwayIndex, GalleryEntry, Orientation, QuoteAnchor, QuoteSet,
+    Quotiness, Region, SET_321_QUOTES,
 };
 use ui::{AwayContent, QuoteBox, QuoteSize};
 
@@ -24,6 +24,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Cache key of the away index (merged: see [`merge_index`]).
 pub const K_AWAY: &str = "away-index";
+/// Cache key of the merged index's `sets` alone (a small JSON array of `QuoteSet`), so Settings
+/// never parses the whole index.
+pub const K_AWAY_SETS: &str = "away-sets";
 /// Cache key of the image rev map `{ "<id>-<orientation>": "<rev the file was fetched at>" }`.
 pub const K_AWAY_REVS: &str = "away-revs";
 /// Image cache subdirectory of the feed cache: `away/<id>-<orientation>.pgm`.
@@ -61,6 +64,72 @@ pub fn merge_index(fresh: AwayIndex, cached: Option<AwayIndex>) -> AwayIndex {
     }
 }
 
+/// Write the merged index's `sets` under [`K_AWAY_SETS`].
+fn write_sets(cache: &Cache, merged: &AwayIndex) -> Result<(), String> {
+    let body = serde_json::to_string(&merged.sets).map_err(|e| e.to_string())?;
+    cache.write(K_AWAY_SETS, &body).map_err(|e| e.to_string())
+}
+
+/// The cached quote sets (empty on a miss or a parse error).
+pub fn cached_sets(cache: &Cache) -> Vec<QuoteSet> {
+    cache
+        .read::<Vec<QuoteSet>>(K_AWAY_SETS)
+        .ok()
+        .flatten()
+        .map(|c| c.value)
+        .unwrap_or_default()
+}
+
+/// The effective quote-set selection: the saved ids that appear in `sets` (all saved ids when
+/// `sets` is empty); when that leaves nothing, `["321-quotes"]` (the saved list is never rewritten).
+pub fn effective_sets(saved: &[String], sets: &[QuoteSet]) -> Vec<String> {
+    let eff: Vec<String> = saved
+        .iter()
+        .filter(|id| sets.is_empty() || sets.iter().any(|s| &s.id == *id))
+        .cloned()
+        .collect();
+    if eff.is_empty() {
+        vec![SET_321_QUOTES.to_string()]
+    } else {
+        eff
+    }
+}
+
+/// The Settings toggle rows `(id, label, on)`, at most [`ui::QUOTE_SET_SLOTS`], in index order; with
+/// no cached sets the single row `321-quotes` / "3-2-1 quotes". `on` is membership in the
+/// effective selection.
+pub fn set_rows(saved: &[String], sets: &[QuoteSet]) -> Vec<(String, String, bool)> {
+    let eff = effective_sets(saved, sets);
+    if sets.is_empty() {
+        let id = SET_321_QUOTES.to_string();
+        let on = eff.contains(&id);
+        return vec![(id, "3-2-1 quotes".to_string(), on)];
+    }
+    sets.iter()
+        .take(ui::QUOTE_SET_SLOTS)
+        .map(|q| (q.id.clone(), q.label.clone(), eff.contains(&q.id)))
+        .collect()
+}
+
+/// The saved list after toggling set `id`, or `None` when refused: turning on past
+/// [`crate::state::QUOTE_SETS_MAX`] ids, or turning off the last effective set. The new list is
+/// built from the effective selection (stale ids drop on a change).
+pub fn toggled_sets(saved: &[String], sets: &[QuoteSet], id: &str) -> Option<Vec<String>> {
+    let mut eff = effective_sets(saved, sets);
+    if let Some(i) = eff.iter().position(|e| e == id) {
+        if eff.len() == 1 {
+            return None;
+        }
+        eff.remove(i);
+    } else {
+        if eff.len() >= crate::state::QUOTE_SETS_MAX {
+            return None;
+        }
+        eff.push(id.to_string());
+    }
+    Some(eff)
+}
+
 /// Fetch `/away/index.json` into the cache (merged with the cached one). `true` when written.
 pub fn fetch_index(cache: &Cache, url: &str, bearer: Option<&str>) -> bool {
     let r = get_with(url, FETCH_TIMEOUT, bearer)
@@ -75,7 +144,8 @@ pub fn fetch_index(cache: &Cache, url: &str, bearer: Option<&str>) -> bool {
                 .map(|c| c.value);
             let merged = merge_index(fresh, cached);
             let body = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
-            cache.write(K_AWAY, &body).map_err(|e| e.to_string())
+            cache.write(K_AWAY, &body).map_err(|e| e.to_string())?;
+            write_sets(cache, &merged)
         });
     beat();
     match r {
@@ -485,6 +555,7 @@ impl Walk<'_> {
 /// image region shows alone, and one that fits an image also shows alone while the decayed
 /// quote-only share of all Mixed entries (`rot.mixed_share`) is below 20 %, so the long-run split
 /// is 50 / 30 / 20 with no plain-only quotes and 0 / 30 / 70 when every quote is plain-only.
+#[allow(clippy::too_many_arguments)]
 pub fn load_content(
     mode: AwayMode,
     cache: &Cache,
@@ -492,6 +563,7 @@ pub fn load_content(
     next: u32,
     rot: &Rotation,
     size: QuoteSize,
+    saved_sets: &[String],
     fonts: &ui::Fonts,
 ) -> Selection {
     let t0 = Instant::now();
@@ -518,6 +590,7 @@ pub fn load_content(
         }
         return out;
     };
+    let enabled = effective_sets(saved_sets, &index.sets);
     let revs = stored_revs(cache);
     let dir = cache.dir().join(AWAY_DIR);
     let cands: Vec<Cand> = index
@@ -549,7 +622,7 @@ pub fn load_content(
         let mut served: Vec<(u64, &str, &feeds::models::Quote)> = index
             .quotes
             .iter()
-            .filter(|q| !q.text.trim().is_empty())
+            .filter(|q| !q.text.trim().is_empty() && enabled.contains(&q.set))
             .map(|q| {
                 let (h, t) = quote_key(q);
                 (h, t, q)
@@ -620,9 +693,10 @@ pub fn load_content(
         out.served = n;
         out.visited = visited;
         logf!(
-            "away: {eff:?} {} size {}, served {n} quotes, visited {visited}, outcome {outcome}, {} ms",
+            "away: {eff:?} {} size {}, sets {}, served {n} quotes, visited {visited}, outcome {outcome}, {} ms",
             o.name(),
             size.name(),
+            enabled.len(),
             t0.elapsed().as_millis()
         );
     } else if eff.wants_image() {
@@ -656,7 +730,17 @@ mod tests {
 
     /// One stateless entry: the first quote of the order, no Mixed history.
     fn load(mode: AwayMode, cache: &Cache, o: Orientation, next: u32, f: &Fonts) -> AwayContent {
-        load_content(mode, cache, o, next, &Rotation::default(), QuoteSize::A, f).content
+        load_content(
+            mode,
+            cache,
+            o,
+            next,
+            &Rotation::default(),
+            QuoteSize::A,
+            &s321(),
+            f,
+        )
+        .content
     }
 
     /// `n` consecutive entries from `first`, carrying the rotation like `toggle_away`.
@@ -671,7 +755,7 @@ mod tests {
         let f = Fonts::embedded();
         (first..first + n)
             .map(|next| {
-                let s = load_content(mode, cache, o, next, rot, QuoteSize::A, &f);
+                let s = load_content(mode, cache, o, next, rot, QuoteSize::A, &s321(), &f);
                 *rot = s.rotation;
                 s.content
             })
@@ -753,6 +837,130 @@ mod tests {
 
     const P: Orientation = Orientation::Portrait;
     const L: Orientation = Orientation::Landscape;
+
+    /// The default enabled selection.
+    fn s321() -> Vec<String> {
+        vec!["321-quotes".to_string()]
+    }
+
+    fn qs(id: &str) -> QuoteSet {
+        QuoteSet {
+            id: id.into(),
+            label: id.into(),
+            count: 1,
+        }
+    }
+
+    fn quote_in(t: &str, set: &str) -> Quote {
+        Quote {
+            set: set.into(),
+            ..quote(t)
+        }
+    }
+
+    fn two_set_index() -> AwayIndex {
+        AwayIndex {
+            sets: vec![qs("321-quotes"), qs("wisdom")],
+            gallery: Vec::new(),
+            quotes: (0..4)
+                .map(|i| quote_in(&format!("a{i}"), "321-quotes"))
+                .chain((0..4).map(|i| quote_in(&format!("w{i}"), "wisdom")))
+                .collect(),
+        }
+    }
+
+    fn pool_of(cache: &Cache, sets: &[&str], rot: &mut Rotation, n: u32) -> Vec<String> {
+        let f = Fonts::embedded();
+        let sets: Vec<String> = sets.iter().map(|s| s.to_string()).collect();
+        (0..n)
+            .map(|i| {
+                let s = load_content(AwayMode::Quote, cache, P, i, rot, QuoteSize::A, &sets, &f);
+                *rot = s.rotation;
+                s.content.quote.map_or(String::new(), |q| q.text)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn selection_walks_only_enabled_sets_and_keeps_the_cursor() {
+        let (d, cache) = seed("sets", &two_set_index(), &[]);
+        let mut rot = Rotation::default();
+        let a = pool_of(&cache, &["321-quotes"], &mut rot, 4);
+        assert!(a.iter().all(|t| t.starts_with('a')), "{a:?}");
+        assert_eq!(a.iter().collect::<HashSet<_>>().len(), 4);
+        let cursor = rot.quote_cursor.clone();
+        // switching to wisdom keeps the cursor: the next quote is the first of wisdom after it
+        let w = pool_of(&cache, &["wisdom"], &mut rot, 4);
+        assert!(w.iter().all(|t| t.starts_with('w')), "{w:?}");
+        assert_eq!(w.iter().collect::<HashSet<_>>().len(), 4);
+        let mut rot2 = Rotation {
+            quote_cursor: cursor,
+            ..Rotation::default()
+        };
+        let both = pool_of(&cache, &["321-quotes", "wisdom"], &mut rot2, 8);
+        assert_eq!(both.iter().collect::<HashSet<_>>().len(), 8, "{both:?}");
+        // an enabled id missing from the index (with the index naming sets) falls back to 321
+        let mut rot3 = Rotation::default();
+        let g = pool_of(&cache, &["gone"], &mut rot3, 2);
+        assert!(g.iter().all(|t| t.starts_with('a')), "{g:?}");
+        // an id with no quotes (named in the index) matches nothing
+        let mut idx = two_set_index();
+        idx.sets.push(qs("empty"));
+        let (d2, cache2) = seed("sets-empty", &idx, &[]);
+        let none = pool_of(&cache2, &["empty"], &mut Rotation::default(), 1);
+        assert_eq!(none, [""]);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn effective_sets_intersects_and_falls_back() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let sets = [qs("321-quotes"), qs("wisdom")];
+        assert_eq!(
+            effective_sets(&ids(&["wisdom", "x"]), &sets),
+            ids(&["wisdom"])
+        );
+        assert_eq!(effective_sets(&ids(&["x"]), &sets), s321());
+        assert_eq!(effective_sets(&ids(&[]), &sets), s321());
+        assert_eq!(effective_sets(&ids(&["x", "y"]), &[]), ids(&["x", "y"]));
+        assert_eq!(effective_sets(&[], &[]), s321());
+    }
+
+    #[test]
+    fn toggled_sets_refuses_the_last_and_the_ninth() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let sets = [qs("321-quotes"), qs("wisdom")];
+        assert_eq!(toggled_sets(&s321(), &sets, "321-quotes"), None);
+        assert_eq!(
+            toggled_sets(&s321(), &sets, "wisdom"),
+            Some(ids(&["321-quotes", "wisdom"]))
+        );
+        assert_eq!(
+            toggled_sets(&ids(&["321-quotes", "wisdom"]), &sets, "321-quotes"),
+            Some(ids(&["wisdom"]))
+        );
+        let eight: Vec<String> = (0..8).map(|i| format!("s{i}")).collect();
+        assert_eq!(toggled_sets(&eight, &[], "new"), None);
+    }
+
+    #[test]
+    fn sets_sidecar_round_trips_and_misses_empty() {
+        let d = tmp("sidecar");
+        let cache = Cache::new(&d);
+        assert!(cached_sets(&cache).is_empty(), "a miss");
+        write_sets(&cache, &two_set_index()).unwrap();
+        assert_eq!(cached_sets(&cache), two_set_index().sets);
+        cache.write(K_AWAY_SETS, "{\"a\":1}").unwrap();
+        assert!(cached_sets(&cache).is_empty(), "a parse error");
+        let rows = set_rows(&s321(), &two_set_index().sets);
+        assert_eq!(rows.iter().map(|r| r.2).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(
+            set_rows(&s321(), &[]),
+            [("321-quotes".into(), "3-2-1 quotes".into(), true)]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn weighted_order_is_the_old_rotation_for_equal_weights() {
@@ -998,10 +1206,28 @@ mod tests {
         let kinds: HashSet<_> = (0..40)
             .map(|n| {
                 let before = rot.clone();
-                let s = load_content(AwayMode::Mixed, &cache, P, n, &rot, QuoteSize::A, &f);
+                let s = load_content(
+                    AwayMode::Mixed,
+                    &cache,
+                    P,
+                    n,
+                    &rot,
+                    QuoteSize::A,
+                    &s321(),
+                    &f,
+                );
                 assert_eq!(
                     s,
-                    load_content(AwayMode::Mixed, &cache, P, n, &before, QuoteSize::A, &f)
+                    load_content(
+                        AwayMode::Mixed,
+                        &cache,
+                        P,
+                        n,
+                        &before,
+                        QuoteSize::A,
+                        &s321(),
+                        &f
+                    )
                 );
                 rot = s.rotation;
                 (s.content.image.is_some(), s.content.quote.is_some())
@@ -1187,7 +1413,7 @@ mod tests {
             let lap: HashSet<_> = t[..n].iter().collect();
             assert_eq!(lap.len(), n, "{mode:?}: N entries show N distinct quotes");
             assert_eq!(t[n], t[0], "{mode:?}: entry N+1 repeats the first");
-            let s = load_content(mode, &cache, P, 99, &rot, QuoteSize::A, &f);
+            let s = load_content(mode, &cache, P, 99, &rot, QuoteSize::A, &s321(), &f);
             assert_eq!(
                 (s.served, s.visited),
                 (n, 1),
@@ -1308,6 +1534,7 @@ mod tests {
             0,
             &Rotation::default(),
             QuoteSize::A,
+            &s321(),
             &f,
         );
         assert!(s.content.image.is_some() && s.content.quote.is_none());
@@ -1326,6 +1553,7 @@ mod tests {
             0,
             &Rotation::default(),
             QuoteSize::A,
+            &s321(),
             &f,
         );
         assert_eq!(s.content, AwayContent::default());
@@ -1339,6 +1567,7 @@ mod tests {
             0,
             &Rotation::default(),
             QuoteSize::A,
+            &s321(),
             &f,
         );
         assert_eq!(
@@ -1376,6 +1605,7 @@ mod tests {
             0,
             &Rotation::default(),
             QuoteSize::A,
+            &s321(),
             &f,
         );
         assert_eq!((s.served, s.visited), (4, 4), "one pass, no more");
@@ -1388,6 +1618,7 @@ mod tests {
             0,
             &Rotation::default(),
             QuoteSize::A,
+            &s321(),
             &f,
         );
         assert_eq!((q.served, q.visited, q.content.quote), (4, 4, None));
@@ -1463,14 +1694,41 @@ mod tests {
         assert!(fits_in(&f, QuoteBox::Plain, &q) && !fits_in(&f, QuoteBox::Implicit, &q));
         let (d, cache) = seed("envelopes", &one_image(vec![q.clone()], None), &[]);
         let rot = Rotation::default();
-        let quote_mode = load_content(AwayMode::Quote, &cache, P, 0, &rot, QuoteSize::A, &f);
+        let quote_mode = load_content(
+            AwayMode::Quote,
+            &cache,
+            P,
+            0,
+            &rot,
+            QuoteSize::A,
+            &s321(),
+            &f,
+        );
         assert_eq!(quote_mode.content.quote.as_ref(), Some(&q));
         assert!(quote_mode.content.image.is_none());
         assert_eq!(quote_mode.content.size, QuoteSize::A);
-        let gq = load_content(AwayMode::GalleryQuote, &cache, P, 0, &rot, QuoteSize::A, &f);
+        let gq = load_content(
+            AwayMode::GalleryQuote,
+            &cache,
+            P,
+            0,
+            &rot,
+            QuoteSize::A,
+            &s321(),
+            &f,
+        );
         assert!(gq.content.quote.is_none(), "not placed over the image at A");
         // Size C's smaller lines make the same quote fit over the image, and the size is carried.
-        let gq = load_content(AwayMode::GalleryQuote, &cache, P, 0, &rot, QuoteSize::C, &f);
+        let gq = load_content(
+            AwayMode::GalleryQuote,
+            &cache,
+            P,
+            0,
+            &rot,
+            QuoteSize::C,
+            &s321(),
+            &f,
+        );
         assert_eq!(gq.content.quote.as_ref(), Some(&q));
         assert!(gq.content.image.is_some());
         assert_eq!(gq.content.size, QuoteSize::C);

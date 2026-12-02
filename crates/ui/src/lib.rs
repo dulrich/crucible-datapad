@@ -35,7 +35,7 @@ pub use reader::{
     ItemLayout, ReaderControls, Source,
 };
 pub use search::{search_match, search_rects, search_row_queue, search_view, SearchHit, SearchRow};
-pub use settings::{away_reserved, settings, SettingsInput, SettingsTab};
+pub use settings::{away_reserved, settings, SettingsInput, SettingsTab, QUOTE_SET_SLOTS};
 pub use strip::TOP_STRIP_H;
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
 
@@ -217,6 +217,9 @@ pub enum Setting {
     AfterNav(AfterNav),
     /// The away quote size.
     QuoteSize(QuoteSize),
+    /// Toggle the quote set at this display index (0..[`QUOTE_SET_SLOTS`]); the session maps it
+    /// back to the set id it showed.
+    QuoteSet(u8),
     /// One front-light level step (`-1` / `+1`) of the selected preset; the device accepts it only
     /// when the whole resulting triple stays strictly ordered and in range.
     LightStep(i8),

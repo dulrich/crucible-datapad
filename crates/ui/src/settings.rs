@@ -7,8 +7,8 @@ use crate::controls::{outline_button, seg_control, step_control};
 use crate::reader::back_rect;
 use crate::text::{Fonts, Weight};
 use crate::{
-    AfterNav, BurnStyle, Density, Frame, Orientation, QuoteSize, ReaderSize, Setting, Target,
-    UsbMode, AFTER_NAV, AUTO_AWAY_CHOICES_MIN, DENSITIES, QUOTE_SIZES, READER_SIZES,
+    frame_rect, AfterNav, BurnStyle, Density, Frame, Orientation, QuoteSize, ReaderSize, Setting,
+    Target, UsbMode, AFTER_NAV, AUTO_AWAY_CHOICES_MIN, DENSITIES, QUOTE_SIZES, READER_SIZES,
     REFRESH_CHOICES_MIN,
 };
 use screen::Rect;
@@ -67,6 +67,13 @@ pub fn away_reserved(orientation: Orientation) -> Rect {
     )
 }
 
+/// Quote-set toggles shown on the Away tab (two rows of [`SET_COLS`]).
+pub const QUOTE_SET_SLOTS: usize = 6;
+const SET_COLS: usize = 3;
+/// Gap between toggles.
+const SET_GAP: i32 = 16;
+const SET_PX: f32 = 26.0;
+
 /// A Settings tab: which group of controls the frame shows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -121,6 +128,9 @@ pub struct SettingsInput {
     pub after_nav: u8,
     /// Index into [`QUOTE_SIZES`] (0 A, 1 B, 2 C).
     pub quote_size: u8,
+    /// The Away tab's quote-set toggles: label and on/off, in display order; at most
+    /// [`QUOTE_SET_SLOTS`] are drawn. Empty draws nothing.
+    pub quote_sets: Vec<(String, bool)>,
     /// The tab shown.
     pub tab: SettingsTab,
     /// The version line, e.g. `datapad 0.9.0 (abc1234)`.
@@ -321,6 +331,37 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             n += 1;
         }
     }
+    if input.tab == SettingsTab::Away && !input.quote_sets.is_empty() {
+        let area = away_reserved(orientation);
+        c.text(Weight::Bold, "Quote sets", 28.0, area.x, area.y + 28, 0);
+        let tw = (area.w as i32 - (SET_COLS as i32 - 1) * SET_GAP) / SET_COLS as i32;
+        for (i, (label, on)) in input.quote_sets.iter().take(QUOTE_SET_SLOTS).enumerate() {
+            let (col, row) = ((i % SET_COLS) as i32, (i / SET_COLS) as i32);
+            let r = Rect::new(
+                area.x + col * (tw + SET_GAP),
+                area.y + CTL_DY + row * (CTL_H + 16),
+                tw as u32,
+                CTL_H as u32,
+            );
+            let (g, w) = if *on {
+                c.s.fill_rect(r, 0);
+                (255, Weight::Bold)
+            } else {
+                (0, Weight::Medium)
+            };
+            frame_rect(&mut c.s, r, 3, 0);
+            c.fit_mid(
+                w,
+                label,
+                SET_PX,
+                2 * r.x + r.w as i32,
+                r.y + CTL_H / 2 + (SET_PX * 0.36) as i32,
+                tw - 24,
+                g,
+            );
+            c.targets.push((r, Target::Set(Setting::QuoteSet(i as u8))));
+        }
+    }
     if input.tab == SettingsTab::System {
         c.text(
             Weight::Regular,
@@ -379,6 +420,7 @@ mod tests {
             burn_style: 0,
             after_nav: 0,
             quote_size: 0,
+            quote_sets: Vec::new(),
             tab: SettingsTab::System,
             version: "datapad 0.9.0 (abc1234)".to_string(),
         }

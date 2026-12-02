@@ -207,6 +207,7 @@ fn tab_expect(tab: ui::SettingsTab) -> Vec<Target> {
         Away => (0..5)
             .map(Target::AwayMode)
             .chain(ui::QuoteSize::ALL.map(|v| Target::Set(Setting::QuoteSize(v))))
+            .chain((0..4).map(|i| Target::Set(Setting::QuoteSet(i))))
             .chain(ui::AUTO_AWAY_CHOICES_MIN.map(|m| Target::Set(Setting::AutoAway(m))))
             .chain([
                 Target::Set(Setting::Suspend(false)),
@@ -270,7 +271,10 @@ fn settings_segments_emit_their_indices_in_both_orientations() {
     for (i, t) in all.iter().enumerate() {
         assert!(!all[i + 1..].contains(t), "{t:?} on two tabs");
     }
-    assert_eq!(all.len(), 5 + 3 + 2 + 2 + 3 + 2 + 2 + 3 + 3 + 4 + 2 + 2 + 3);
+    assert_eq!(
+        all.len(),
+        5 + 3 + 2 + 2 + 3 + 2 + 2 + 3 + 3 + 4 + 4 + 2 + 2 + 3
+    );
     // the selection moves with the input
     let mut other = common::settings_input();
     other.reader_size = 2;
@@ -324,10 +328,66 @@ fn settings_away_reserved_rect_is_free() {
         assert!(r.y + r.h as i32 <= h as i32 - 32, "{o:?} {r:?}");
         // room for six 80 px toggles: two rows of three
         assert!(r.h >= 80 * 2 + 16 && r.w >= 3 * 80 + 2 * 16, "{o:?} {r:?}");
-        let fr = ui::settings(&f, &common::settings_input_tab(ui::SettingsTab::Away), o);
+        let mut input = common::settings_input_tab(ui::SettingsTab::Away);
+        input.quote_sets = Vec::new();
+        let fr = ui::settings(&f, &input, o);
         for (t, tt) in &fr.targets {
             assert!(!r.intersects(t), "{o:?} {tt:?} overlaps the reserved area");
         }
+    }
+}
+
+/// The quote-set toggles lie inside the reserved area, are at least 80 px, overlap nothing and emit
+/// `QuoteSet(i)` in display order; six fit, more than six show six, and the state changes the look.
+#[test]
+fn settings_quote_set_toggles_fit_the_reserved_area() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let area = ui::away_reserved(o);
+        for n in [1usize, 4, 6, 9] {
+            let mut input = common::settings_input_tab(ui::SettingsTab::Away);
+            input.quote_sets = (0..n)
+                .map(|i| (format!("fortune-set-{i}-long-name"), i % 2 == 0))
+                .collect();
+            let fr = ui::settings(&f, &input, o);
+            let sets: Vec<_> = fr
+                .targets
+                .iter()
+                .filter_map(|(r, t)| match t {
+                    Target::Set(Setting::QuoteSet(i)) => Some((*r, *i)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sets.len(), n.min(ui::QUOTE_SET_SLOTS), "{o:?} n={n}");
+            for (k, (r, i)) in sets.iter().enumerate() {
+                assert_eq!(usize::from(*i), k);
+                assert!(r.w >= 80 && r.h >= 80, "{o:?} {r:?}");
+                assert!(
+                    r.x >= area.x
+                        && r.y >= area.y
+                        && r.x + r.w as i32 <= area.x + area.w as i32
+                        && r.y + r.h as i32 <= area.y + area.h as i32,
+                    "{o:?} {r:?} outside {area:?}"
+                );
+                let (x, y) = center(*r);
+                assert_eq!(
+                    hit_test(&fr, x, y),
+                    Some(Target::Set(Setting::QuoteSet(*i)))
+                );
+            }
+            for (i, (a, _)) in fr.targets.iter().enumerate() {
+                for (b, _) in &fr.targets[i + 1..] {
+                    assert!(!a.intersects(b), "{o:?} n={n}: {a:?} overlaps {b:?}");
+                }
+            }
+        }
+        let a = common::settings_input_tab(ui::SettingsTab::Away);
+        let mut b = a.clone();
+        b.quote_sets[1].1 = true;
+        assert_ne!(
+            hash(&ui::settings(&f, &a, o)),
+            hash(&ui::settings(&f, &b, o))
+        );
     }
 }
 

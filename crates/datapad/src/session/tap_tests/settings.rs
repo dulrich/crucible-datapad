@@ -341,6 +341,106 @@ fn quote_size_cycles_a_b_c_persists_and_leaves_the_cursor() {
     assert_eq!(s.rotation, cursor, "the quote rotation cursor is not reset");
 }
 
+fn away_tab(s: &mut Session) {
+    s.view = View::Settings {
+        from: Box::new(View::Dashboard),
+        tab: ui::SettingsTab::Away,
+    };
+}
+
+fn cache_sets(s: &Session, ids: &[&str]) {
+    let sets: Vec<feeds::models::QuoteSet> = ids
+        .iter()
+        .map(|i| feeds::models::QuoteSet {
+            id: i.to_string(),
+            label: format!("label {i}"),
+            count: 3,
+        })
+        .collect();
+    s.cache
+        .write(
+            crate::away::K_AWAY_SETS,
+            &serde_json::to_string(&sets).unwrap(),
+        )
+        .unwrap();
+}
+
+fn tap_set(s: &mut Session, i: u8) -> usize {
+    let now = Instant::now();
+    s.on_tap(Some(&Target::Set(Setting::QuoteSet(i))), now, 0, no_drain)
+        .draws
+        .len()
+}
+
+#[test]
+fn quote_set_toggles_persist_and_leave_the_cursor() {
+    let mut t = session("qsets");
+    let s = &mut t.s;
+    away_tab(s);
+    cache_sets(s, &["321-quotes", "321-ideas", "wisdom"]);
+    let cursor = s.rotation.clone();
+    let shown = s.settings_input().quote_sets;
+    assert_eq!(
+        shown,
+        [
+            ("label 321-quotes".to_string(), true),
+            ("label 321-ideas".to_string(), false),
+            ("label wisdom".to_string(), false)
+        ]
+    );
+    assert_eq!(tap_set(s, 2), 1, "turning on redraws");
+    let (st, err) = State::load(&s.state_path);
+    assert_eq!(err, None);
+    assert_eq!(
+        st.prefs.quote_sets,
+        Some(vec!["321-quotes".into(), "wisdom".into()])
+    );
+    assert_eq!(tap_set(s, 0), 1, "turning off another is allowed");
+    let (st, _) = State::load(&s.state_path);
+    assert_eq!(st.prefs.quote_sets, Some(vec!["wisdom".into()]));
+    assert_eq!(s.rotation, cursor, "the cursor is not reset");
+}
+
+#[test]
+fn turning_off_the_last_effective_set_is_refused() {
+    let mut t = session("qsets-last");
+    let s = &mut t.s;
+    away_tab(s);
+    cache_sets(s, &["321-quotes", "wisdom"]);
+    assert_eq!(tap_set(s, 0), 0, "the only enabled set cannot go off");
+    assert!(!t.dir.join("state.json").exists(), "nothing written");
+    // a saved list of ids that left the index: effective is 321-quotes, still the last
+    let s = &mut t.s;
+    s.prefs.quote_sets = Some(vec!["gone".into()]);
+    assert_eq!(tap_set(s, 0), 0);
+    assert_eq!(
+        s.prefs.quote_sets,
+        Some(vec!["gone".into()]),
+        "not rewritten"
+    );
+    assert!(!t.dir.join("state.json").exists());
+}
+
+#[test]
+fn without_cached_sets_only_321_quotes_shows_and_stays_on() {
+    let mut t = session("qsets-none");
+    let s = &mut t.s;
+    away_tab(s);
+    assert_eq!(
+        s.settings_input().quote_sets,
+        [("3-2-1 quotes".to_string(), true)]
+    );
+    assert_eq!(tap_set(s, 0), 0, "cannot be turned off");
+    assert_eq!(tap_set(s, 1), 0, "no second toggle");
+    assert!(!t.dir.join("state.json").exists());
+    // other tabs do not read the sets
+    s.view = View::Settings {
+        from: Box::new(View::Dashboard),
+        tab: ui::SettingsTab::System,
+    };
+    assert!(s.settings_input().quote_sets.is_empty());
+}
+
 fn tab_of(s: &Session) -> ui::SettingsTab {
     match &s.view {
         View::Settings { tab, .. } => *tab,
@@ -399,6 +499,12 @@ fn settings_tab_tap_writes_nothing_and_back_returns() {
             s.settings_input(),
             ui::SettingsInput {
                 tab,
+                // only the Away tab reads the cached sets
+                quote_sets: if tab == ui::SettingsTab::Away {
+                    vec![("3-2-1 quotes".to_string(), true)]
+                } else {
+                    Vec::new()
+                },
                 ..input.clone()
             },
             "{tab:?}: no setting changed"

@@ -555,9 +555,22 @@ pub fn settings_input() -> SettingsInput {
         burn_style: 1,
         after_nav: 1,
         quote_size: 0,
+        quote_sets: sets4(),
         tab: SettingsTab::System,
         version: "datapad 0.9.0 (abc1234)".to_string(),
     }
+}
+
+/// A realistic four-set Away-tab list: 3-2-1 quotes and questions on, ideas and wisdom off.
+pub fn sets4() -> Vec<(String, bool)> {
+    [
+        ("3-2-1 quotes", true),
+        ("3-2-1 ideas", false),
+        ("3-2-1 questions", true),
+        ("wisdom", false),
+    ]
+    .map(|(l, on)| (l.to_string(), on))
+    .to_vec()
 }
 
 /// [`settings_input`] showing `tab`.

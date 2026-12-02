@@ -97,8 +97,8 @@ search-no-match-landscape strip=35fbf563cc6cb98a body=3e23ffe8141fe785
 search-results strip=8fa3b8ce5714e7c5 body=afbd0a6694d90341
 search-results-landscape strip=829856d24a6d752c body=a6090d2caf4af22a
 search-results-p2 strip=8fa3b8ce5714e7c5 body=d86a5fd698f7b8c0
-settings-away body=e64cb4891e5b70a5
-settings-away-landscape body=94b29a55be8de7c5
+settings-away body=b85864ce7fdf1f85
+settings-away-landscape body=89d72c253632e99b
 settings-reading body=2a175651a5ebb288
 settings-reading-landscape body=0cfc2766fbe504cc
 settings-system body=c4184d1fcc97ddce

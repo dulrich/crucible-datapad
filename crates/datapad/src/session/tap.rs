@@ -1,5 +1,6 @@
 //! Tap dispatch: the view-specific tap handlers and Settings changes.
 
+use crate::away;
 use crate::coalesce;
 use crate::config::AwayMode;
 use crate::event_loop::After;
@@ -321,6 +322,15 @@ impl Session {
             Setting::AfterNav(v) => self.prefs.after_nav = Some(v.index()),
             // Read by the next away frame's selection and draw; the rotation cursor is untouched.
             Setting::QuoteSize(v) => self.prefs.quote_size = Some(v.index()),
+            // Toggle the shown set; refused (nothing drawn or saved) when it would leave none or
+            // exceed the cap. The cursor is untouched; the next away frame reads the selection.
+            Setting::QuoteSet(i) => {
+                let sets = away::cached_sets(&self.cache);
+                let saved = self.prefs.quote_sets();
+                let rows = away::set_rows(&saved, &sets);
+                let (id, _, _) = rows.get(usize::from(i))?;
+                self.prefs.quote_sets = Some(away::toggled_sets(&saved, &sets, id)?);
+            }
             // Persisted only: the running session keeps the mode it launched with.
             Setting::UsbMode(m) => self.prefs.usb_mode = Some(m),
             // One step of the selected preset's level; a refused step draws and saves nothing.

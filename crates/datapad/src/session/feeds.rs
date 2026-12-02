@@ -1,5 +1,6 @@
 //! Feed accessors, queue order and item navigation, and the dashboard, index and Settings inputs.
 
+use crate::away;
 use crate::clock;
 use crate::config::{AwayMode, UsbMode};
 use crate::net;
@@ -460,6 +461,10 @@ impl Session {
             .unwrap_or(AUTO_AWAY_CHOICES_MIN.len()) as u8;
         // The USB mode shown is the one for the next launch (override, else the launch value).
         let usb = self.prefs.usb_mode(&self.cfg);
+        let tab = match &self.view {
+            View::Settings { tab, .. } => *tab,
+            _ => self.settings_tab,
+        };
         SettingsInput {
             away_mode: self.effective_mode().index(),
             light: self.light.selected(),
@@ -476,10 +481,15 @@ impl Session {
             burn_style: self.prefs.burn_style().index(),
             after_nav: self.prefs.after_nav_preset(),
             quote_size: self.prefs.quote_size().index(),
-            tab: match &self.view {
-                View::Settings { tab, .. } => *tab,
-                _ => self.settings_tab,
+            quote_sets: if tab == ui::SettingsTab::Away {
+                away::set_rows(&self.prefs.quote_sets(), &away::cached_sets(&self.cache))
+                    .into_iter()
+                    .map(|(_, label, on)| (label, on))
+                    .collect()
+            } else {
+                Vec::new()
             },
+            tab,
             version: version_label(env!("CARGO_PKG_VERSION"), env!("FLEET_BUILD_ID")),
         }
     }

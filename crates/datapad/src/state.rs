@@ -125,6 +125,9 @@ pub struct Prefs {
     /// Away quote size, an index into `ui::QUOTE_SIZES` (default 0, A); read at each away frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_size: Option<u8>,
+    /// The enabled away quote-set ids (key `quote_sets`); `None` means `["321-quotes"]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote_sets: Option<Vec<String>>,
     /// The Settings light-level override `[moon, contrast, sun]`; beats `config.json`
     /// `light_levels`. Strictly increasing and each at most `FL_MAX`, else dropped at load.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -243,6 +246,8 @@ struct StateFile {
     #[serde(default)]
     quote_size: serde_json::Value,
     #[serde(default)]
+    quote_sets: serde_json::Value,
+    #[serde(default)]
     light_levels: serde_json::Value,
     #[serde(default)]
     books: serde_json::Value,
@@ -317,6 +322,26 @@ fn small_index(v: &serde_json::Value, len: usize) -> Option<u8> {
         .and_then(|n| u8::try_from(n).ok())
 }
 
+/// Most enabled quote sets kept, and the longest id.
+pub const QUOTE_SETS_MAX: usize = 8;
+const QUOTE_SET_ID_MAX: usize = 64;
+
+/// The persisted quote-set ids: strings only, non-empty, at most 64 bytes, first of a duplicate,
+/// at most 8; `None` when nothing valid remains.
+fn quote_sets_override(v: &serde_json::Value) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for id in v.as_array()?.iter().filter_map(|e| e.as_str()) {
+        if !id.is_empty()
+            && id.len() <= QUOTE_SET_ID_MAX
+            && !out.iter().any(|o| o == id)
+            && out.len() < QUOTE_SETS_MAX
+        {
+            out.push(id.to_string());
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// A valid persisted light triple: three numbers, strictly increasing, each at most `FL_MAX`.
 fn light_levels_override(v: &serde_json::Value) -> Option<[u8; 3]> {
     let a = v.as_array()?;
@@ -349,6 +374,7 @@ impl State {
             burn_style: small_index(&f.burn_style, ui::BurnStyle::ALL.len()),
             after_nav: small_index(&f.after_nav, ui::AFTER_NAV.len()),
             quote_size: small_index(&f.quote_size, ui::QUOTE_SIZES.len()),
+            quote_sets: quote_sets_override(&f.quote_sets),
             light_levels: light_levels_override(&f.light_levels),
             book_anchors: parse_keyed(&f.books, BOOK_ANCHORS_MAX, move |a: &BookAnchor| {
                 percent_ok(a.percent)
@@ -462,6 +488,13 @@ impl Prefs {
         self.burn_style
             .and_then(ui::BurnStyle::from_index)
             .unwrap_or_default()
+    }
+
+    /// The enabled quote-set ids in force (default `["321-quotes"]`).
+    pub fn quote_sets(&self) -> Vec<String> {
+        self.quote_sets
+            .clone()
+            .unwrap_or_else(|| vec![feeds::models::SET_321_QUOTES.to_string()])
     }
 
     /// The after-prev/next choice in force (default stay shown).
@@ -894,6 +927,7 @@ mod tests {
                 burn_style: Some(1),
                 after_nav: None,
                 quote_size: None,
+                quote_sets: None,
                 light_levels: None,
                 book_anchors: vec![book("b1", "r1", 4, 0), book("b2", "r9", 0, 100)],
                 note_anchors: vec![note("n1", 0, 0), note("n/2", 9, 63)],
@@ -956,6 +990,55 @@ mod tests {
         assert_eq!(p.light_levels_or(&cfg), cfg.light_levels);
         p.light_levels = Some([1, 2, 3]);
         assert_eq!(p.light_levels_or(&cfg), [1, 2, 3]);
+    }
+
+    #[test]
+    fn quote_sets_round_trip_and_sanitize() {
+        let st = |v: &str| {
+            State::parse(&format!(
+                r#"{{"orientation":"portrait","light":0,"quote_sets":{v}}}"#
+            ))
+            .unwrap()
+            .prefs
+        };
+        let p = st(r#"["321-ideas","wisdom"]"#);
+        assert_eq!(
+            p.quote_sets,
+            Some(vec!["321-ideas".into(), "wisdom".into()])
+        );
+        assert_eq!(p.quote_sets(), vec!["321-ideas", "wisdom"]);
+        let j = State {
+            prefs: p,
+            ..State::default()
+        }
+        .to_json();
+        assert!(j.contains(r#""quote_sets":["321-ideas","wisdom"]"#), "{j}");
+        assert_eq!(
+            State::parse(&j).unwrap().prefs.quote_sets,
+            Some(vec!["321-ideas".into(), "wisdom".into()])
+        );
+        // invalid entries drop; first of a duplicate stays
+        let long = "x".repeat(65);
+        let p = st(&format!(r#"["a",1,"",null,"a","{long}","b",["c"]]"#));
+        assert_eq!(p.quote_sets, Some(vec!["a".into(), "b".into()]));
+        let ok64 = "y".repeat(64);
+        assert_eq!(st(&format!(r#"["{ok64}"]"#)).quote_sets, Some(vec![ok64]));
+        // at most 8 kept
+        let many: Vec<String> = (0..12).map(|i| format!("\"s{i}\"")).collect();
+        let p = st(&format!("[{}]", many.join(",")));
+        assert_eq!(p.quote_sets.as_ref().map(Vec::len), Some(8));
+        assert_eq!(p.quote_sets.unwrap()[7], "s7");
+        // absent, empty, all-invalid or a wrong type: the default
+        for v in ["[]", r#"[1,""]"#, "\"321-ideas\"", "null", "3"] {
+            let p = st(v);
+            assert_eq!(p.quote_sets, None, "{v}");
+            assert_eq!(p.quote_sets(), vec!["321-quotes"], "{v}");
+        }
+        // a 0.18 file (no key) round-trips byte-identically: nothing is written for `None`
+        let old = State::default().to_json();
+        assert!(!old.contains("quote_sets"), "{old}");
+        assert_eq!(State::parse(&old).unwrap().to_json(), old);
+        assert_eq!(State::default().prefs.quote_sets(), vec!["321-quotes"]);
     }
 
     #[test]
