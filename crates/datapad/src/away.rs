@@ -48,17 +48,16 @@ pub fn merge_index(fresh: AwayIndex, cached: Option<AwayIndex>) -> AwayIndex {
     let Some(c) = cached else {
         return fresh;
     };
+    let keep_cached = fresh.quotes.is_empty();
     AwayIndex {
         gallery: if fresh.gallery.is_empty() {
             c.gallery
         } else {
             fresh.gallery
         },
-        quotes: if fresh.quotes.is_empty() {
-            c.quotes
-        } else {
-            fresh.quotes
-        },
+        // `sets` describes `quotes`, so it always travels with whichever side is kept
+        quotes: if keep_cached { c.quotes } else { fresh.quotes },
+        sets: if keep_cached { c.sets } else { fresh.sets },
     }
 }
 
@@ -706,6 +705,7 @@ mod tests {
             text: t.into(),
             who: "w".into(),
             source: None,
+            ..Quote::default()
         }
     }
 
@@ -813,6 +813,7 @@ mod tests {
         let mut bottom = entry("bottom", true, true);
         bottom.quote = Some(QuoteAnchor::Bottom);
         let idx = AwayIndex {
+            sets: Vec::new(),
             gallery: vec![off, bottom, entry("plain", true, true)],
             quotes: vec![quote("q")],
         };
@@ -851,6 +852,7 @@ mod tests {
         let mut ok = entry("ok", true, true);
         ok.portrait_regions = Some(vec![TOP_BAND]);
         let idx = AwayIndex {
+            sets: Vec::new(),
             gallery: vec![none, stale, ok, entry("open", true, true)],
             quotes: vec![quote("q")],
         };
@@ -884,6 +886,7 @@ mod tests {
         let mut hi = entry("hi", true, true);
         hi.portrait_quotiness = Some(Quotiness::High);
         let idx = AwayIndex {
+            sets: Vec::new(),
             gallery: vec![lo, hi],
             quotes: vec![quote("q")],
         };
@@ -912,6 +915,7 @@ mod tests {
         b.portrait_quotiness = Some(Quotiness::Low);
         b.landscape_quotiness = Some(Quotiness::High);
         let idx = AwayIndex {
+            sets: Vec::new(),
             gallery: vec![a, b],
             quotes: vec![quote("q")],
         };
@@ -946,6 +950,7 @@ mod tests {
         a.portrait_regions = Some(vec![TOP_BAND, BOTTOM_BAND]);
         a.landscape_regions = Some(vec![TOP_BAND, BOTTOM_BAND]);
         let idx = AwayIndex {
+            sets: Vec::new(),
             gallery: vec![a],
             quotes: vec![
                 long_quote(),
@@ -968,6 +973,7 @@ mod tests {
         assert_eq!(seen.len(), 2, "both regions get used");
         // Only quotes too long for any region: the image shows bare, never a clipped quote.
         let only_long = AwayIndex {
+            sets: Vec::new(),
             gallery: idx.gallery.clone(),
             quotes: vec![long_quote()],
         };
@@ -982,6 +988,7 @@ mod tests {
     #[test]
     fn mixed_mode_shows_all_three_kinds() {
         let idx = AwayIndex {
+            sets: Vec::new(),
             gallery: vec![entry("a", true, true), entry("b", true, true)],
             quotes: vec![quote("q")],
         };
@@ -1012,6 +1019,7 @@ mod tests {
         let d = tmp("load");
         let cache = Cache::new(&d);
         let idx = AwayIndex {
+            sets: Vec::new(),
             gallery: vec![
                 entry("a", true, true),
                 entry("b", true, false),
@@ -1073,6 +1081,7 @@ mod tests {
         let d = tmp("fit");
         let cache = Cache::new(&d);
         let idx = AwayIndex {
+            sets: Vec::new(),
             gallery: vec![],
             quotes: vec![
                 long_quote(),
@@ -1099,6 +1108,7 @@ mod tests {
         }
         // Only non-fitting quotes: none is shown.
         let only = AwayIndex {
+            sets: Vec::new(),
             gallery: vec![],
             quotes: vec![long_quote()],
         };
@@ -1123,6 +1133,7 @@ mod tests {
         g.portrait_regions = regions.clone();
         g.landscape_regions = regions;
         AwayIndex {
+            sets: Vec::new(),
             gallery: vec![g],
             quotes,
         }
@@ -1336,6 +1347,7 @@ mod tests {
         );
         // Two images, one undecodable: the quote goes over the good one.
         let two = AwayIndex {
+            sets: Vec::new(),
             gallery: vec![entry("a", true, true), entry("b", true, true)],
             quotes: pool(3),
         };
@@ -1526,16 +1538,33 @@ mod tests {
     #[test]
     fn empty_lists_keep_the_cached_ones() {
         let cached = AwayIndex {
+            sets: vec![feeds::models::QuoteSet {
+                id: "321-quotes".into(),
+                label: "3-2-1 quotes".into(),
+                count: 1,
+            }],
             gallery: vec![entry("a", true, true)],
             quotes: vec![quote("q")],
         };
         let only_gallery = AwayIndex {
+            sets: Vec::new(),
             gallery: vec![entry("z", true, false)],
             quotes: vec![],
         };
         let m = merge_index(only_gallery.clone(), Some(cached.clone()));
         assert_eq!(m.gallery, only_gallery.gallery, "fresh gallery wins");
         assert_eq!(m.quotes, cached.quotes, "empty quotes keep the cached");
+        assert_eq!(m.sets, cached.sets, "sets travel with the kept quotes");
+        let fresh = AwayIndex {
+            quotes: vec![quote("f")],
+            ..AwayIndex::default()
+        };
+        let m = merge_index(fresh.clone(), Some(cached.clone()));
+        assert_eq!(
+            (m.quotes, m.sets),
+            (fresh.quotes, fresh.sets),
+            "fresh quotes, fresh sets"
+        );
         let m = merge_index(AwayIndex::default(), Some(cached.clone()));
         assert_eq!(m, cached);
         assert_eq!(
@@ -1557,6 +1586,7 @@ mod tests {
         evict_away(
             &d,
             &AwayIndex {
+                sets: Vec::new(),
                 gallery: vec![],
                 quotes: vec![quote("q")],
             },
@@ -1566,6 +1596,7 @@ mod tests {
             "empty gallery evicts nothing"
         );
         let idx = AwayIndex {
+            sets: Vec::new(),
             gallery: vec![entry("a", true, false)],
             quotes: vec![],
         };

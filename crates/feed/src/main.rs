@@ -25,8 +25,9 @@ fn serve(o: ServeOpts) -> Result<(), String> {
         .map_err(|e| format!("spawn watcher: {e}"))?;
     let away_slot: away::AwaySlot = Arc::new(Mutex::new(None));
     let (away_socket, away_vault, away_out) = (socket.clone(), vault.clone(), away_slot.clone());
-    let (gallery, quote_window) = (o.gallery, o.quote_window);
+    let (gallery, quote_window, fortunes) = (o.gallery, o.quote_window, o.fortunes);
     eprintln!("datapad-feed: away gallery {}", gallery.display());
+    eprintln!("datapad-feed: away fortunes {}", fortunes.display());
     std::thread::Builder::new()
         .name("away-builder".into())
         .spawn(move || {
@@ -38,7 +39,16 @@ fn serve(o: ServeOpts) -> Result<(), String> {
                         .and_then(|c| c.vault_root.map(PathBuf::from))
                 })
             };
-            away::run_builder(gallery, resolve, away_out, away::AWAY_POLL, quote_window)
+            away::run_builder(
+                away::BuilderOpts {
+                    gallery,
+                    fortunes,
+                    quote_window,
+                },
+                resolve,
+                away_out,
+                away::AWAY_POLL,
+            )
         })
         .map_err(|e| format!("spawn away builder: {e}"))?;
     eprintln!("datapad-feed: books dir {}", o.books.display());

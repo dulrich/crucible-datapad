@@ -549,6 +549,7 @@ mod tests {
             text: t.into(),
             who: "w".into(),
             source: None,
+            ..Quote::default()
         }
     }
 
@@ -583,6 +584,7 @@ mod tests {
             text,
             who: "w".into(),
             source: src.then(|| "Source".into()),
+            ..Quote::default()
         }
     }
 

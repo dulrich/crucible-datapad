@@ -126,7 +126,7 @@ impl GalleryEntry {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Quote {
     #[serde(default)]
     pub text: String,
@@ -134,6 +134,39 @@ pub struct Quote {
     pub who: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// The quote set (dataset) id; a 0.18 exporter sends none, which means [`SET_321_QUOTES`].
+    #[serde(default = "default_set")]
+    pub set: String,
+}
+
+/// The 3-2-1 "quotes" set id (the only source before quote sets).
+pub const SET_321_QUOTES: &str = "321-quotes";
+/// The 3-2-1 "ideas" set id.
+pub const SET_321_IDEAS: &str = "321-ideas";
+/// The 3-2-1 "questions" set id.
+pub const SET_321_QUESTIONS: &str = "321-questions";
+
+fn default_set() -> String {
+    SET_321_QUOTES.to_string()
+}
+
+impl Default for Quote {
+    fn default() -> Quote {
+        Quote {
+            text: String::new(),
+            who: String::new(),
+            source: None,
+            set: default_set(),
+        }
+    }
+}
+
+/// One published quote set: its id, a display label and the number of quotes served for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteSet {
+    pub id: String,
+    pub label: String,
+    pub count: u32,
 }
 
 /// `GET /away/index.json`.
@@ -143,6 +176,9 @@ pub struct AwayIndex {
     pub gallery: Vec<GalleryEntry>,
     #[serde(default)]
     pub quotes: Vec<Quote>,
+    /// Every non-empty set, in a stable order; a 0.18 exporter sends none.
+    #[serde(default)]
+    pub sets: Vec<QuoteSet>,
 }
 
 #[cfg(test)]
@@ -179,15 +215,30 @@ mod tests {
                 text: "t".into(),
                 who: "w".into(),
                 source: None,
+                set: SET_321_QUOTES.into(),
+            }],
+            sets: vec![QuoteSet {
+                id: SET_321_QUOTES.into(),
+                label: "3-2-1 quotes".into(),
+                count: 1,
             }],
         };
         let j = serde_json::to_string(&idx).unwrap();
         assert_eq!(
             j,
-            r#"{"gallery":[{"id":"ab12","portrait":"01"}],"quotes":[{"text":"t","who":"w"}]}"#
+            r#"{"gallery":[{"id":"ab12","portrait":"01"}],"quotes":[{"text":"t","who":"w","set":"321-quotes"}],"sets":[{"id":"321-quotes","label":"3-2-1 quotes","count":1}]}"#
         );
         assert_eq!(serde_json::from_str::<AwayIndex>(&j).unwrap(), idx);
         assert_eq!(idx.gallery[0].rev(Orientation::Landscape), None);
+    }
+
+    #[test]
+    fn index_without_sets_parses_as_321_quotes() {
+        let old: AwayIndex =
+            serde_json::from_str(r#"{"gallery":[],"quotes":[{"text":"t","who":"w"}]}"#).unwrap();
+        assert_eq!(old.quotes[0].set, SET_321_QUOTES);
+        assert!(old.sets.is_empty());
+        assert_eq!(Quote::default().set, SET_321_QUOTES);
     }
 
     #[test]

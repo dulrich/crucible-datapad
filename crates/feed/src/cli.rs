@@ -6,7 +6,7 @@ use crate::annotate::{
 use crate::bundle::{default_sources, parse_source, Source};
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL] [--gallery DIR] [--books DIR] [--quote-window N] [--source SPEC]...\n\
+pub const USAGE: &str = "usage: datapad-feed serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL] [--gallery DIR] [--books DIR] [--quote-window N] [--fortunes DIR] [--source SPEC]...\n\
 \x20      datapad-feed probe-books [--books DIR]\n\
 \x20      datapad-feed image-trial SRC... --out DIR\n\
 \x20      datapad-feed annotate [--gallery DIR] [--bind ADDR:PORT] [--llm-url URL] [--llm-model NAME]\n\
@@ -36,7 +36,10 @@ and the EPUB library GET /books/index.json, /books/<id>/<rev>/book.json, /books/
   --fleet-url URL  Command Center fleet endpoint; polled every 30 s only when given (without it /fleet.json is 503)\n\
   --gallery DIR    away gallery images, png/jpg/webp/gif or panel-sized P5 pgm, first 48 by name\n\
                    (default $HOME/Pictures/datapad-gallery; missing = empty gallery)\n\
-  --quote-window N  quotes served per day from the merged pool, rotating daily (default 0 = all)\n\
+  --quote-window N  quotes served per day per quote set, rotating daily (default 0 = all)\n\
+  --fortunes DIR   fortune files, one quote set each ('%'-separated entries, '-- Name' attribution)\n\
+                   (default $XDG_CONFIG_HOME/datapad-feed/fortunes, else $HOME/.config/datapad-feed/fortunes;\n\
+                   missing = no fortune sets)\n\
   --books DIR      EPUB library dir (default $DATAPAD_FEED_BOOKS, else\n\
                    $XDG_DATA_HOME/datapad-feed/books, else $HOME/.local/share/datapad-feed/books;\n\
                    missing or unreadable = empty books index)\n\
@@ -87,6 +90,7 @@ pub struct ServeOpts {
     pub gallery: PathBuf,
     pub books: PathBuf,
     pub quote_window: usize,
+    pub fortunes: PathBuf,
 }
 
 /// Process environment the defaults derive from.
@@ -150,6 +154,16 @@ impl Env {
             .ok_or_else(|| {
                 "no books dir: set DATAPAD_FEED_BOOKS, XDG_DATA_HOME, HOME or --books".into()
             })
+    }
+
+    fn fortunes(&self) -> Result<PathBuf, String> {
+        if let Some(x) = &self.xdg_config_home {
+            return Ok(x.join("datapad-feed/fortunes"));
+        }
+        self.home
+            .as_ref()
+            .map(|h| h.join(".config/datapad-feed/fortunes"))
+            .ok_or_else(|| "no fortunes dir: set XDG_CONFIG_HOME, HOME or --fortunes".into())
     }
 
     fn gallery(&self) -> Result<PathBuf, String> {
@@ -245,6 +259,7 @@ const SERVE_FLAGS: &[&str] = &[
     "--gallery",
     "--books",
     "--quote-window",
+    "--fortunes",
     "--source",
 ];
 const PROBE_VIEWS_FLAGS: &[&str] = &["--socket", "--source"];
@@ -308,7 +323,7 @@ fn parse_probe_views(rest: &[String], env: &Env) -> Result<Action, String> {
 }
 
 /// `serve [--bind ADDR:PORT] [--vault DIR] [--token-file PATH] [--socket PATH] [--fleet-url URL]
-/// [--gallery DIR] [--books DIR] [--quote-window N] [--source SPEC]...`.
+/// [--gallery DIR] [--books DIR] [--quote-window N] [--fortunes DIR] [--source SPEC]...`.
 fn parse_serve(rest: &[String], env: &Env) -> Result<Action, String> {
     let f = parse_flags(rest, SERVE_FLAGS, &|a| format!("unknown argument {a:?}"))?;
     let quote_window = match f.get("--quote-window") {
@@ -339,6 +354,10 @@ fn parse_serve(rest: &[String], env: &Env) -> Result<Action, String> {
             None => env.books()?,
         },
         quote_window,
+        fortunes: match f.get("--fortunes") {
+            Some(d) => PathBuf::from(d),
+            None => env.fortunes()?,
+        },
     }))
 }
 
@@ -434,6 +453,29 @@ mod tests {
         assert_eq!(o.vault, Some("/v".into()));
         assert_eq!(o.token_file, PathBuf::from("/t"));
         assert_eq!(o.socket, PathBuf::from("/s"));
+    }
+
+    #[test]
+    fn fortunes_dir_default_and_override() {
+        let Ok(Action::Serve(o)) = decide(&v(&["serve"]), &env()) else {
+            panic!()
+        };
+        assert_eq!(
+            o.fortunes,
+            PathBuf::from("/h/.config/datapad-feed/fortunes")
+        );
+        let xdg = Env {
+            xdg_config_home: Some("/x".into()),
+            ..env()
+        };
+        let Ok(Action::Serve(o)) = decide(&v(&["serve"]), &xdg) else {
+            panic!()
+        };
+        assert_eq!(o.fortunes, PathBuf::from("/x/datapad-feed/fortunes"));
+        let Ok(Action::Serve(o)) = decide(&v(&["serve", "--fortunes", "/f"]), &xdg) else {
+            panic!()
+        };
+        assert_eq!(o.fortunes, PathBuf::from("/f"));
     }
 
     #[test]

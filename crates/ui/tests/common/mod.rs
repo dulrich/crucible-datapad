@@ -784,6 +784,7 @@ pub fn away_content(o: Orientation, quote: bool) -> AwayContent {
                 "Meditations, book five, as retold in an editorial note that runs on far past one line of the panel"
                     .into(),
             ),
+            ..Quote::default()
         }),
         ..AwayContent::default()
     }
