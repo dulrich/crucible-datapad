@@ -11,8 +11,11 @@ const MAX_DAY_DIRS: usize = 10_000;
 const MAX_FILES_PER_DAY: usize = 500;
 pub(super) const MAX_QUOTE_NOTE_BYTES: u64 = 2 * 1024 * 1024;
 
+/// A roman-numeral entry marker (`II.`); leading invisible characters (zero-width space, word
+/// joiner, BOM) are ignored.
 pub(super) fn roman(line: &str) -> bool {
-    line.strip_suffix('.')
+    line.trim_start_matches(['\u{200B}', '\u{2060}', '\u{FEFF}'])
+        .strip_suffix('.')
         .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b"IVXLC".contains(&b)))
 }
 
@@ -59,15 +62,28 @@ fn parse_quote(lines: &[&str]) -> Option<Quote> {
     let after = who_line.split_once("**")?.1;
     let who = clean_field(after.split_once("**")?.0);
     let who = who.trim_end_matches([',', ':', ';', '.']).trim();
-    let start = lines.iter().position(|l| l.trim_start().starts_with('“'))?;
-    let end = (start..lines.len()).find(|&i| lines[i].trim_end().ends_with('”'))?;
+    // curly quotes, or straight ones in a few notes
+    let start = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with(['“', '"']))?;
+    let close = if lines[start].trim_start().starts_with('“') {
+        '”'
+    } else {
+        '"'
+    };
+    let open_len = lines[start].trim_start().chars().next()?.len_utf8();
+    let end = (start..lines.len()).find(|&i| {
+        let t = lines[i].trim();
+        t.ends_with(close) && (i > start || t.len() > open_len)
+    })?;
     let paras: Vec<&str> = lines[start..=end]
         .iter()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
         .collect();
     let joined = paras.join("\n");
-    let text = clean_field(joined.strip_prefix('“')?.strip_suffix('”')?);
+    let inner = joined[open_len..].strip_suffix(close)?;
+    let text = clean_field(inner);
     if who.is_empty() || text.is_empty() {
         return None;
     }
@@ -85,7 +101,8 @@ fn parse_quote(lines: &[&str]) -> Option<Quote> {
     })
 }
 
-/// Quotes in one 3-2-1 note's `## 2 QUOTES FROM OTHERS` section (heading matched case-insensitively; ends at the next `## `),
+/// Quotes in one 3-2-1 note's `## 2 QUOTES FROM OTHERS` section (heading matched
+/// case-insensitively; ends at the next `## `),
 /// in roman-numeral order, plus the count of malformed entries. `None` without the section.
 pub fn extract_quotes(note: &str) -> Option<(Vec<Quote>, usize)> {
     let mut lines = note
@@ -97,6 +114,14 @@ pub fn extract_quotes(note: &str) -> Option<(Vec<Quote>, usize)> {
     for l in section {
         if roman(l.trim()) {
             entries.push(Vec::new());
+        } else if let Some(rest) = l
+            .trim()
+            .split_once(' ')
+            .filter(|(head, _)| roman(head))
+            .map(|(_, rest)| rest)
+        {
+            // `II. Author **Name** on …` — numeral and text on one line
+            entries.push(vec![rest]);
         } else if let Some(e) = entries.last_mut() {
             e.push(l);
         }
@@ -399,10 +424,21 @@ mod tests {
 
     #[test]
     fn title_case_heading_is_matched() {
-        let note = "## 2 Quotes From Others\n\nI.\n\n**A** on b:\n\n“Text.”\n";
+        // the shape of four 2026-10/11 notes: title case, straight quotes, `* * *`, ZWSP before `II.`
+        let note = "## 2 Quotes From Others\n\nI.\n\nNovelist **A** on b: \n\n\"I'm not afraid of storms.\" \n\n*Source: Little Women*\n\n* * *\n\n\u{200B}II.\n\nWriter **C** on d: \n\n\"Live the life\n\nyou imagined.\"\n\n*Source: Walden*\n\n## 1 Question For You\n";
         let (qs, skipped) = extract_quotes(note).expect("section found");
-        assert_eq!((qs.len(), skipped), (1, 0));
-        assert_eq!(qs[0].text, "Text.");
+        assert_eq!((qs.len(), skipped), (2, 0));
+        assert_eq!(qs[0].text, "I'm not afraid of storms.");
+        assert_eq!(qs[0].source.as_deref(), Some("Little Women"));
+        assert_eq!(qs[1].who, "C");
+        assert_eq!(qs[1].text, "Live the life\nyou imagined.");
+
+        // numeral on the author line
+        let inline = "## 2 Quotes From Others\n\nI.\n\n**A** on b:\n\n“One.”\n\n\u{200B}II. Author **Leo Tolstoy** on walking: \n\n\"... twenty-five miles.\"\n";
+        let (qs, skipped) = extract_quotes(inline).expect("section found");
+        assert_eq!((qs.len(), skipped), (2, 0));
+        assert_eq!(qs[1].who, "Leo Tolstoy");
+        assert_eq!(qs[1].text, "... twenty-five miles.");
     }
 
     #[test]
