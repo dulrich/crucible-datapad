@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+- datapad-feed: 3-2-1 notes whose quotes heading is title-cased (`## 2 Quotes From Others`) are no longer skipped; the heading now matches case-insensitively, like the ideas and questions headings.
+
 ## 0.19.0 — 2026-12-01
 
 Settings splits into Reading, Away and System tabs, and the away quotes draw from selectable sets: 3-2-1 quotes, ideas and questions, plus fortune files served by the exporter.

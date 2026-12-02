@@ -85,12 +85,12 @@ fn parse_quote(lines: &[&str]) -> Option<Quote> {
     })
 }
 
-/// Quotes in one 3-2-1 note's `## 2 QUOTES FROM OTHERS` section (ends at the next `## `),
+/// Quotes in one 3-2-1 note's `## 2 QUOTES FROM OTHERS` section (heading matched case-insensitively; ends at the next `## `),
 /// in roman-numeral order, plus the count of malformed entries. `None` without the section.
 pub fn extract_quotes(note: &str) -> Option<(Vec<Quote>, usize)> {
     let mut lines = note
         .lines()
-        .skip_while(|l| l.trim_end() != "## 2 QUOTES FROM OTHERS");
+        .skip_while(|l| !l.trim_end().eq_ignore_ascii_case("## 2 QUOTES FROM OTHERS"));
     lines.next()?;
     let section: Vec<&str> = lines.take_while(|l| !l.starts_with("## ")).collect();
     let mut entries: Vec<Vec<&str>> = Vec::new();
@@ -395,6 +395,14 @@ mod tests {
         assert_eq!(qs[2].who, "Roger Ebert");
         assert_eq!(qs[2].source, None);
         assert_eq!(extract_quotes("# x\n\n## 3 IDEAS FROM ME\n\nI.\n"), None);
+    }
+
+    #[test]
+    fn title_case_heading_is_matched() {
+        let note = "## 2 Quotes From Others\n\nI.\n\n**A** on b:\n\n“Text.”\n";
+        let (qs, skipped) = extract_quotes(note).expect("section found");
+        assert_eq!((qs.len(), skipped), (1, 0));
+        assert_eq!(qs[0].text, "Text.");
     }
 
     #[test]
