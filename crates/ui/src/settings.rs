@@ -17,35 +17,38 @@ use screen::Rect;
 const ORIENTATIONS: [Orientation; 2] = [Orientation::Portrait, Orientation::Landscape];
 
 const M: i32 = 40;
-const TOP: i32 = 140;
+const TOP: i32 = 250;
+/// Tab strip: top and height (under the title, clear of Back).
+const TAB_Y: i32 = 140;
+const TAB_H: i32 = 80;
 /// Vertical pitch of one setting (label line + 80 px control, 6 px apart).
 const PITCH: i32 = 126;
 /// Control height: a fingertip target (at least 80 px).
 const CTL_H: i32 = 80;
 /// Offset of a control's top from its label baseline row.
 const CTL_DY: i32 = 40;
-/// Controls in the first column (the rest go in the second): two columns in both orientations,
-/// since twelve 80 px controls do not stack in either frame (landscape is 1072 px tall).
-const PER_COL: usize = 6;
+/// Controls per column on each tab (two columns in both orientations).
+const fn per_col(tab: SettingsTab) -> usize {
+    match tab {
+        SettingsTab::Reading => 3,
+        SettingsTab::Away | SettingsTab::System => 2,
+    }
+}
 /// Exit button size and the gap below the footer note.
 const EXIT_W: i32 = 360;
 const EXIT_H: i32 = 80;
 const EXIT_GAP: i32 = 24;
 /// Gap from the last control row's pitch cell to the footer baseline.
-const FOOT_GAP: i32 = 24;
+const FOOT_GAP: i32 = 40;
 
 /// Preset names, in `Light` segment order.
 const LIGHT_NAMES: [&str; 3] = ["Moon", "Contrast", "Sun"];
-/// The stepper's row (directly after `Light`) and its centre label size.
-const LEVEL_ROW: usize = 2;
+/// The stepper's centre label size.
 const LEVEL_PX: f32 = 24.0;
 
-/// Number of controls Settings lays out.
-const CONTROLS: usize = 12;
-
-/// Baseline of the footer note.
+/// Baseline of the System tab's footer note.
 fn foot_y() -> i32 {
-    TOP + PER_COL as i32 * PITCH + FOOT_GAP
+    TOP + per_col(SettingsTab::System) as i32 * PITCH + FOOT_GAP
 }
 
 /// The `Exit Datapad` button's top.
@@ -53,14 +56,37 @@ fn exit_y() -> i32 {
     foot_y() + EXIT_GAP
 }
 
-/// Where the Quote size row sits: the grid is full, so it takes a dedicated slot that moves no
-/// other control. Portrait: its own row below the Exit row (the frame is tall). Landscape: the
-/// seventh row of the second column, beside the Exit row (the frame has no room below it), clear
-/// of the footer note and the version line, which end left of that column.
-fn quote_row(orientation: Orientation, col_w: i32) -> (i32, i32) {
-    match orientation {
-        Orientation::Portrait => (M, exit_y() + EXIT_H + EXIT_GAP),
-        Orientation::Landscape => (M + col_w + M, TOP + PER_COL as i32 * PITCH),
+/// The Away tab's reserved area for the dataset toggles (WP-3 draws into it): a label line, then two rows of three 80 px toggles, below the Away tab's controls. Full width between the margins.
+pub fn away_reserved(orientation: Orientation) -> Rect {
+    let w = crate::size(orientation).0 as i32 - 2 * M;
+    Rect::new(
+        M,
+        TOP + 2 * PITCH,
+        w as u32,
+        (CTL_DY + CTL_H + 16 + CTL_H) as u32,
+    )
+}
+
+/// A Settings tab: which group of controls the frame shows.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    Reading,
+    Away,
+    System,
+}
+
+impl SettingsTab {
+    /// The tabs, in strip order.
+    pub const ALL: [SettingsTab; 3] =
+        [SettingsTab::Reading, SettingsTab::Away, SettingsTab::System];
+
+    /// The tab's strip label.
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Reading => "Reading",
+            SettingsTab::Away => "Away",
+            SettingsTab::System => "System",
+        }
     }
 }
 
@@ -95,16 +121,31 @@ pub struct SettingsInput {
     pub after_nav: u8,
     /// Index into [`QUOTE_SIZES`] (0 A, 1 B, 2 C).
     pub quote_size: u8,
+    /// The tab shown.
+    pub tab: SettingsTab,
     /// The version line, e.g. `datapad 0.9.0 (abc1234)`.
     pub version: String,
 }
 
-/// Draw Settings for `orientation`: both orientations lay twelve controls out in two columns (six each), plus the Quote size row in its own slot ([`quote_row`]). A value outside a control's range leaves every segment of it unselected.
+/// Draw Settings for `orientation`: the title, a tab strip ([`SettingsTab`]) and the selected tab's controls in two columns ([`per_col`] each); the System tab also carries the footer note, `Exit Datapad` and the version line. A value outside a control's range leaves every segment of it unselected.
 pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) -> Frame {
     let mut c = Canvas::new(fonts, orientation);
     let wi = c.s.width() as i32;
     c.button(back_rect(), "‹ Back", 32.0, Target::Back);
     c.text(Weight::Bold, "Settings", 46.0, M + 240, 98, 0);
+    let labels = SettingsTab::ALL.map(SettingsTab::label);
+    c.targets.extend(seg_control(
+        &mut c.s,
+        fonts,
+        Rect::new(M, TAB_Y, (wi - 2 * M) as u32, TAB_H as u32),
+        &labels,
+        &[30.0; 3],
+        SettingsTab::ALL
+            .iter()
+            .position(|&t| t == input.tab)
+            .unwrap_or(0),
+        |i| Target::SettingsTab(SettingsTab::ALL[usize::from(i)]),
+    ));
 
     let refresh: Vec<String> = REFRESH_CHOICES_MIN
         .iter()
@@ -125,35 +166,13 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
     let sel = |v: u8| usize::from(v);
     let suspend = usize::from(input.suspend);
 
-    // (label, note, labels, label px, selected, target)
+    // (tab, label, note, labels, label px, selected, target), in display order within each tab.
     type Mk = Box<dyn Fn(u8) -> Target>;
+    use SettingsTab::{Away, Reading, System};
     #[allow(clippy::type_complexity)]
-    let rows: Vec<(&str, &str, Vec<&str>, Vec<f32>, usize, Mk)> = vec![
+    let rows: Vec<(SettingsTab, &str, &str, Vec<&str>, Vec<f32>, usize, Mk)> = vec![
         (
-            "Away mode",
-            "",
-            vec!["None", "Gallery", "Quote", "Both", "Mixed"],
-            vec![22.0; 5],
-            sel(input.away_mode),
-            Box::new(Target::AwayMode),
-        ),
-        (
-            "Light",
-            "",
-            vec!["Moon", "Contrast", "Sun"],
-            vec![28.0; 3],
-            sel(input.light),
-            Box::new(Target::Light),
-        ),
-        (
-            "Orientation",
-            "",
-            vec!["Portrait", "Landscape"],
-            vec![28.0; 2],
-            sel(input.orientation),
-            Box::new(|i| Target::Set(Setting::Orientation(ORIENTATIONS[usize::from(i)]))),
-        ),
-        (
+            Reading,
             "Reader text size",
             "",
             READER_SIZES.to_vec(),
@@ -162,6 +181,25 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             Box::new(|i| Target::Set(Setting::ReaderSize(ReaderSize::ALL[usize::from(i)]))),
         ),
         (
+            Reading,
+            "Light",
+            "",
+            vec!["Moon", "Contrast", "Sun"],
+            vec![28.0; 3],
+            sel(input.light),
+            Box::new(Target::Light),
+        ),
+        (
+            Reading,
+            "Orientation",
+            "",
+            vec!["Portrait", "Landscape"],
+            vec![28.0; 2],
+            sel(input.orientation),
+            Box::new(|i| Target::Set(Setting::Orientation(ORIENTATIONS[usize::from(i)]))),
+        ),
+        (
+            Reading,
             "After prev / next",
             "reader controls",
             AFTER_NAV.to_vec(),
@@ -170,6 +208,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             Box::new(|i| Target::Set(Setting::AfterNav(AfterNav::ALL[usize::from(i)]))),
         ),
         (
+            Reading,
             "Dashboard list density",
             "",
             DENSITIES.to_vec(),
@@ -178,22 +217,25 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             Box::new(|i| Target::Set(Setting::Density(Density::ALL[usize::from(i)]))),
         ),
         (
-            "Token burn style",
+            Away,
+            "Away mode",
             "",
-            BurnStyle::LABELS.to_vec(),
-            vec![28.0; 3],
-            sel(input.burn_style),
-            Box::new(|i| Target::Set(Setting::BurnStyle(BurnStyle::ALL[usize::from(i)]))),
+            vec!["None", "Gallery", "Quote", "Both", "Mixed"],
+            vec![22.0; 5],
+            sel(input.away_mode),
+            Box::new(Target::AwayMode),
         ),
         (
-            "Refresh interval",
-            "",
-            refresh,
+            Away,
+            "Quote size",
+            "next away frame",
+            QUOTE_SIZES.to_vec(),
             vec![28.0; 3],
-            sel(input.refresh),
-            Box::new(|i| Target::Set(Setting::Refresh(REFRESH_CHOICES_MIN[usize::from(i)]))),
+            sel(input.quote_size),
+            Box::new(|i| Target::Set(Setting::QuoteSize(QuoteSize::ALL[usize::from(i)]))),
         ),
         (
+            Away,
             "Auto away (on battery)",
             "",
             auto_away,
@@ -202,6 +244,7 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             Box::new(|i| Target::Set(Setting::AutoAway(AUTO_AWAY_CHOICES_MIN[usize::from(i)]))),
         ),
         (
+            Away,
             "Suspend while away",
             "",
             vec!["Off", "On"],
@@ -210,6 +253,25 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             Box::new(|i| Target::Set(Setting::Suspend(i == 1))),
         ),
         (
+            System,
+            "Refresh interval",
+            "",
+            refresh,
+            vec![28.0; 3],
+            sel(input.refresh),
+            Box::new(|i| Target::Set(Setting::Refresh(REFRESH_CHOICES_MIN[usize::from(i)]))),
+        ),
+        (
+            System,
+            "Token burn style",
+            "",
+            BurnStyle::LABELS.to_vec(),
+            vec![28.0; 3],
+            sel(input.burn_style),
+            Box::new(|i| Target::Set(Setting::BurnStyle(BurnStyle::ALL[usize::from(i)]))),
+        ),
+        (
+            System,
             "USB mode",
             "applies at next launch",
             vec!["Button", "Handback"],
@@ -219,34 +281,16 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
         ),
     ];
 
-    // The Light level stepper sits directly after `Light` (row 1), so it is row 2.
     let level_label = format!(
         "{} {}",
         LIGHT_NAMES[usize::from(input.light.min(2))],
         input.light_level
     );
-    debug_assert_eq!(rows.len() + 1, CONTROLS);
-    let per_col = PER_COL;
+    let per_col = per_col(input.tab);
     let col_w = (wi - 3 * M) / 2;
-    for n in 0..CONTROLS {
-        let (col, row) = (n / per_col, n % per_col);
-        if n == LEVEL_ROW {
-            let (x, y) = (M + col as i32 * (col_w + M), TOP + row as i32 * PITCH);
-            c.text(Weight::Bold, "Light level", 28.0, x, y + 28, 0);
-            c.targets.extend(step_control(
-                &mut c.s,
-                fonts,
-                Rect::new(x, y + CTL_DY, col_w as u32, CTL_H as u32),
-                &level_label,
-                LEVEL_PX,
-                [input.light_down, input.light_up],
-                |d| Target::Set(Setting::LightStep(d)),
-            ));
-            continue;
-        }
-        let (label, note, labels, px, selected, mk) = &rows[if n > LEVEL_ROW { n - 1 } else { n }];
-        let x = M + col as i32 * (col_w + M);
-        let y = TOP + row as i32 * PITCH;
+    let mut n = 0;
+    for (_, label, note, labels, px, selected, mk) in rows.iter().filter(|r| r.0 == input.tab) {
+        let (x, y) = slot(n, per_col, col_w);
         c.text(Weight::Bold, label, 28.0, x, y + 28, 0);
         if !note.is_empty() {
             c.right(Weight::Regular, note, 24.0, x + col_w, y + 28, 0x70);
@@ -260,53 +304,58 @@ pub fn settings(fonts: &Fonts, input: &SettingsInput, orientation: Orientation) 
             *selected,
             mk,
         ));
+        n += 1;
+        // The Light level stepper sits directly after `Light`.
+        if *label == "Light" {
+            let (x, y) = slot(n, per_col, col_w);
+            c.text(Weight::Bold, "Light level", 28.0, x, y + 28, 0);
+            c.targets.extend(step_control(
+                &mut c.s,
+                fonts,
+                Rect::new(x, y + CTL_DY, col_w as u32, CTL_H as u32),
+                &level_label,
+                LEVEL_PX,
+                [input.light_down, input.light_up],
+                |d| Target::Set(Setting::LightStep(d)),
+            ));
+            n += 1;
+        }
     }
-    let (qx, qy) = quote_row(orientation, col_w);
-    c.text(Weight::Bold, "Quote size", 28.0, qx, qy + 28, 0);
-    c.right(
-        Weight::Regular,
-        "next away frame",
-        24.0,
-        qx + col_w,
-        qy + 28,
-        0x70,
-    );
-    c.targets.extend(seg_control(
-        &mut c.s,
-        fonts,
-        Rect::new(qx, qy + CTL_DY, col_w as u32, CTL_H as u32),
-        &QUOTE_SIZES,
-        &[28.0; 3],
-        sel(input.quote_size),
-        |i| Target::Set(Setting::QuoteSize(QuoteSize::ALL[usize::from(i)])),
-    ));
-    c.text(
-        Weight::Regular,
-        "Changes save at once; USB mode applies at the next launch.",
-        22.0,
-        M,
-        foot_y(),
-        0x70,
-    );
-    let exit = Rect::new(M, exit_y(), EXIT_W as u32, EXIT_H as u32);
-    c.targets.extend(outline_button(
-        &mut c.s,
-        fonts,
-        exit,
-        "Exit Datapad",
-        30.0,
-        Some(Target::Exit),
-    ));
-    c.fit(
-        Weight::Regular,
-        &input.version,
-        24.0,
-        M + EXIT_W + 32,
-        exit_y() + EXIT_H / 2 + 8,
-        wi - 2 * M - EXIT_W - 32,
-        0x50,
-    );
+    if input.tab == SettingsTab::System {
+        c.text(
+            Weight::Regular,
+            "Changes save at once; USB mode applies at the next launch.",
+            22.0,
+            M,
+            foot_y(),
+            0x70,
+        );
+        let exit = Rect::new(M, exit_y(), EXIT_W as u32, EXIT_H as u32);
+        c.targets.extend(outline_button(
+            &mut c.s,
+            fonts,
+            exit,
+            "Exit Datapad",
+            30.0,
+            Some(Target::Exit),
+        ));
+        c.fit(
+            Weight::Regular,
+            &input.version,
+            24.0,
+            M + EXIT_W + 32,
+            exit_y() + EXIT_H / 2 + 8,
+            wi - 2 * M - EXIT_W - 32,
+            0x50,
+        );
+    }
     c.finish(Vec::new(), 1)
+}
+
+/// The top-left of control slot `n` on a tab: filled down the first column, then the second.
+fn slot(n: usize, per_col: usize, col_w: i32) -> (i32, i32) {
+    let (col, row) = (n / per_col, n % per_col);
+    (M + col as i32 * (col_w + M), TOP + row as i32 * PITCH)
 }
 
 #[cfg(test)]
@@ -330,123 +379,94 @@ mod tests {
             burn_style: 0,
             after_nav: 0,
             quote_size: 0,
+            tab: SettingsTab::System,
             version: "datapad 0.9.0 (abc1234)".to_string(),
         }
     }
 
-    /// All thirteen controls (twelve in the grid plus the Quote size row), the Exit button and the footer sit inside the frame with a 32 px margin,
-    /// in both orientations; every target is at least 80 px both ways, none overlap, and every
-    /// segment hit-tests to its own target.
+    fn with_tab(tab: SettingsTab) -> SettingsInput {
+        SettingsInput { tab, ..input() }
+    }
+
+    /// Per tab and orientation: every control, the tab strip, Back and (System) the Exit button sit
+    /// inside the frame with a 32 px margin; every target is at least 80 px both ways, none overlap,
+    /// and every segment hit-tests to its own target. Each control sits on exactly its tab.
     #[test]
-    fn thirteen_controls_exit_and_footer_fit_both_orientations() {
+    fn every_tab_fits_both_orientations() {
         let f = Fonts::embedded();
-        for o in [Orientation::Portrait, Orientation::Landscape] {
-            let fr = settings(&f, &input(), o);
-            let (w, h) = fr.size();
-            let (w, h) = (w as i32, h as i32);
-            let (mut burn, mut after, mut exit, mut auto, mut qsize) = (0, 0, 0, 0, 0);
-            for (i, (r, t)) in fr.targets.iter().enumerate() {
-                assert!(r.x >= 32 && r.y >= 32, "{o:?} {t:?} {r:?}");
-                assert!(r.x + r.w as i32 <= w - 32, "{o:?} {t:?} {r:?}");
-                assert!(r.y + r.h as i32 <= h - 32, "{o:?} {t:?} {r:?}");
-                assert!(r.w >= 80 && r.h >= 80, "{o:?} {t:?} {r:?} below 80 px");
-                for (r2, t2) in &fr.targets[i + 1..] {
-                    assert!(!r.intersects(r2), "{o:?} {t:?} overlaps {t2:?}");
+        // (segments, Exit) per tab, with Back and the three tab buttons added below.
+        let segs = |t| match t {
+            SettingsTab::Reading => 3 + 3 + 2 + 2 + 2 + 2,
+            SettingsTab::Away => 5 + 3 + 4 + 2,
+            SettingsTab::System => 3 + 3 + 2,
+        };
+        for tab in SettingsTab::ALL {
+            for o in [Orientation::Portrait, Orientation::Landscape] {
+                let fr = settings(&f, &with_tab(tab), o);
+                let (w, h) = fr.size();
+                let (w, h) = (w as i32, h as i32);
+                let mut exit = 0;
+                for (i, (r, t)) in fr.targets.iter().enumerate() {
+                    assert!(r.x >= 32 && r.y >= 32, "{tab:?} {o:?} {t:?} {r:?}");
+                    assert!(r.x + r.w as i32 <= w - 32, "{tab:?} {o:?} {t:?} {r:?}");
+                    assert!(r.y + r.h as i32 <= h - 32, "{tab:?} {o:?} {t:?} {r:?}");
+                    assert!(r.w >= 80 && r.h >= 80, "{tab:?} {o:?} {t:?} {r:?}");
+                    for (r2, t2) in &fr.targets[i + 1..] {
+                        assert!(!r.intersects(r2), "{tab:?} {o:?} {t:?} overlaps {t2:?}");
+                    }
+                    if *t == Target::Exit {
+                        exit += 1;
+                    }
+                    let (cx, cy) = (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+                    assert_eq!(
+                        crate::hit_test(&fr, cx, cy).as_ref(),
+                        Some(t),
+                        "{tab:?} {o:?} {t:?}"
+                    );
                 }
-                match t {
-                    Target::Set(Setting::BurnStyle(_)) => burn += 1,
-                    Target::Set(Setting::AfterNav(_)) => after += 1,
-                    Target::Set(Setting::AutoAway(_)) => auto += 1,
-                    Target::Set(Setting::QuoteSize(_)) => qsize += 1,
-                    Target::Exit => exit += 1,
-                    _ => {}
-                }
-                let (cx, cy) = (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
-                assert_eq!(
-                    crate::hit_test(&fr, cx, cy).as_ref(),
-                    Some(t),
-                    "{o:?} {t:?}"
-                );
+                let exits = usize::from(tab == SettingsTab::System);
+                assert_eq!(exit, exits, "{tab:?} {o:?}");
+                assert_eq!(fr.targets.len(), segs(tab) + exits + 1 + 3, "{tab:?} {o:?}");
             }
-            assert_eq!((burn, after, exit, qsize), (3, 2, 1, 3), "{o:?}");
-            let last_bottom = fr
-                .targets
-                .iter()
-                .map(|(r, _)| r.y + r.h as i32)
-                .max()
-                .unwrap();
-            let q_bottom = fr
-                .targets
-                .iter()
-                .filter(|(_, t)| matches!(t, Target::Set(Setting::QuoteSize(_))))
-                .map(|(r, _)| r.y + r.h as i32)
-                .max()
-                .unwrap();
-            let lowest = match o {
-                Orientation::Portrait => q_bottom,
-                Orientation::Landscape => exit_y() + EXIT_H,
-            };
-            assert_eq!(last_bottom, lowest, "{o:?} lowest control");
-            assert_eq!(auto, 4, "{o:?}");
-            assert!(last_bottom <= h - 32, "{o:?} exit in frame");
-            // 13 controls: 5+3+2(stepper)+2+3+2+2+3+3+4+2+2+3 segments, plus Back and Exit
-            assert_eq!(
-                fr.targets.len(),
-                5 + 3 + 2 + 2 + 3 + 2 + 2 + 3 + 3 + 4 + 2 + 2 + 3 + 1 + 1,
-                "{o:?}"
-            );
         }
     }
 
-    /// The Quote size row clears the footer note and the version line (text ink) in both
-    /// orientations: no text sits within 16 px of its label or control.
+    /// The System tab's footer note and version line (text ink) clear every control in both
+    /// orientations: no text sits within 16 px of a target, and the version line stays in frame.
     #[test]
-    fn quote_size_row_clears_footer_and_version_text() {
+    fn system_footer_clears_controls() {
         let f = Fonts::embedded();
         let i = input();
         for o in [Orientation::Portrait, Orientation::Landscape] {
-            let col_w = (crate::size(o).0 as i32 - 3 * M) / 2;
-            let (qx, qy) = quote_row(o, col_w);
-            // The row's rect: its label line through the control.
-            let (rx0, ry0, rx1, ry1) = (qx, qy + 4, qx + col_w, qy + CTL_DY + CTL_H);
-            // Footer note: baseline foot_y(), 22 px, from x = M.
             let note = "Changes save at once; USB mode applies at the next launch.";
             let nw = f.measure(Weight::Regular, note, 22.0);
             let note_box = (M, foot_y() - 22, M + nw, foot_y() + 8);
-            // Version: 24 px, baseline exit_y() + EXIT_H / 2 + 8, from x = M + EXIT_W + 32.
             let vw = f
                 .measure(Weight::Regular, &i.version, 24.0)
                 .min(crate::size(o).0 as i32 - 2 * M - EXIT_W - 32);
             let vb = exit_y() + EXIT_H / 2 + 8;
             let ver_box = (M + EXIT_W + 32, vb - 24, M + EXIT_W + 32 + vw, vb + 8);
-            for (name, (x0, y0, x1, y1)) in [("note", note_box), ("version", ver_box)] {
-                let apart = x1 + 16 <= rx0 || rx1 + 16 <= x0 || y1 + 16 <= ry0 || ry1 + 16 <= y0;
-                assert!(
-                    apart,
-                    "{o:?}: {name} {x0},{y0},{x1},{y1} vs row {rx0},{ry0},{rx1},{ry1}"
-                );
-            }
-            // The row also clears the Exit button and every other target.
             let fr = settings(&f, &i, o);
-            let exit = fr
-                .targets
-                .iter()
-                .find(|(_, t)| *t == Target::Exit)
-                .unwrap()
-                .0;
-            let row = Rect::new(rx0, ry0, (rx1 - rx0) as u32, (ry1 - ry0) as u32);
-            assert!(!row.intersects(&exit), "{o:?}");
+            for (name, (x0, y0, x1, y1)) in [("note", note_box), ("version", ver_box)] {
+                for (r, t) in &fr.targets {
+                    let (rx0, ry0, rx1, ry1) = (r.x, r.y, r.x + r.w as i32, r.y + r.h as i32);
+                    let apart =
+                        x1 + 16 <= rx0 || rx1 + 16 <= x0 || y1 + 16 <= ry0 || ry1 + 16 <= y0;
+                    assert!(apart || *t == Target::Exit, "{o:?}: {name} vs {t:?}");
+                }
+            }
+            assert!(ver_box.2 <= crate::size(o).0 as i32 - M, "{o:?}");
         }
     }
 
-    /// The Light level stepper: both sides are targets mid-range, a refused side has none, the
-    /// middle label never does, and the label fits its cell, in both orientations.
+    /// The Light level stepper (Reading tab): both sides are targets mid-range, a refused side has
+    /// none, the middle label never does, and the label fits its cell, in both orientations.
     #[test]
     fn light_level_stepper_targets_follow_availability() {
         let f = Fonts::embedded();
         for o in [Orientation::Portrait, Orientation::Landscape] {
             for (down, up) in [(true, true), (false, true), (true, false), (false, false)] {
-                let mut i = input();
+                let mut i = with_tab(SettingsTab::Reading);
                 (i.light_down, i.light_up) = (down, up);
                 let fr = settings(&f, &i, o);
                 let steps: Vec<_> = fr
@@ -501,6 +521,14 @@ mod tests {
         }
         for l in AFTER_NAV {
             assert!(f.measure(Weight::Bold, l, 28.0) <= col_w / 2 - 12, "{l}");
+        }
+        // The tab labels fit a third of the strip.
+        let tab_w = (crate::WIDTH as i32 - 2 * M) / 3;
+        for t in SettingsTab::ALL {
+            assert!(
+                f.measure(Weight::Bold, t.label(), 30.0) <= tab_w - 12,
+                "{t:?}"
+            );
         }
     }
 }

@@ -97,8 +97,12 @@ search-no-match-landscape strip=35fbf563cc6cb98a body=3e23ffe8141fe785
 search-results strip=8fa3b8ce5714e7c5 body=afbd0a6694d90341
 search-results-landscape strip=829856d24a6d752c body=a6090d2caf4af22a
 search-results-p2 strip=8fa3b8ce5714e7c5 body=d86a5fd698f7b8c0
-settings body=e1a6a80fb35089b9
-settings-landscape body=a5b88fe81e54342d
+settings-away body=e64cb4891e5b70a5
+settings-away-landscape body=94b29a55be8de7c5
+settings-reading body=2a175651a5ebb288
+settings-reading-landscape body=0cfc2766fbe504cc
+settings-system body=c4184d1fcc97ddce
+settings-system-landscape body=f4bced8879b28090
 toc-index body=7b933e076747bd7d
 toc-index-empty body=0f75e30c4f9e0a7a
 toc-index-page2 body=d00498542a17c14a

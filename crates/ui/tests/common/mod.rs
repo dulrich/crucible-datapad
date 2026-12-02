@@ -8,7 +8,7 @@ use ui::{
     away, away_with, bookshelf_index, dashboard, note_page, reading_index, settings, toc_index,
     AwayContent, BarNav, BookEntry, BurnStyle, DashboardInput, DeviceStatus, Feed, Fonts, Frame,
     Gray, IndexMarks, ItemLayout, Orientation, QueueId, QuoteBox, ReadingEntry, ReadingIndex,
-    SearchHit, SearchRow, SettingsInput, Target, UsbControl, TOP_STRIP_H,
+    SearchHit, SearchRow, SettingsInput, SettingsTab, Target, UsbControl, TOP_STRIP_H,
 };
 
 mod fixtures;
@@ -555,7 +555,16 @@ pub fn settings_input() -> SettingsInput {
         burn_style: 1,
         after_nav: 1,
         quote_size: 0,
+        tab: SettingsTab::System,
         version: "datapad 0.9.0 (abc1234)".to_string(),
+    }
+}
+
+/// [`settings_input`] showing `tab`.
+pub fn settings_input_tab(tab: SettingsTab) -> SettingsInput {
+    SettingsInput {
+        tab,
+        ..settings_input()
     }
 }
 

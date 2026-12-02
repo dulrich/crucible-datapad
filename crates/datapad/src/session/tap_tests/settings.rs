@@ -21,7 +21,7 @@ fn settings_round_trip_from_dashboard_and_item() {
     let s = &mut t.s;
     let now = Instant::now();
     s.on_tap(Some(&Target::Settings), now, 0, no_drain);
-    assert!(matches!(&s.view, View::Settings { from } if **from == View::Dashboard));
+    assert!(matches!(&s.view, View::Settings { from, .. } if **from == View::Dashboard));
     s.render(0);
     assert!(s.frame.is_some());
     s.on_tap(Some(&Target::Back), now, 0, no_drain);
@@ -45,6 +45,7 @@ fn auto_away_tap_sets_and_persists_the_pref() {
     let now = Instant::now();
     s.view = View::Settings {
         from: Box::new(View::Dashboard),
+        tab: ui::SettingsTab::System,
     };
     for m in ui::AUTO_AWAY_CHOICES_MIN.iter() {
         let r = s.on_tap(Some(&Target::Set(Setting::AutoAway(*m))), now, 0, no_drain);
@@ -80,6 +81,7 @@ fn settings_taps_persist_overrides_and_apply() {
     let now = Instant::now();
     s.view = View::Settings {
         from: Box::new(View::Dashboard),
+        tab: ui::SettingsTab::System,
     };
     assert_eq!(s.refresh_secs(), 1800);
     let stale = s.stale_after();
@@ -165,7 +167,7 @@ fn settings_from_a_list_returns_to_that_list_page() {
         s.view = list.clone();
         let r = s.on_tap(Some(&Target::Settings), now, 0, no_drain);
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
-        assert!(matches!(&s.view, View::Settings { from } if **from == list));
+        assert!(matches!(&s.view, View::Settings { from, .. } if **from == list));
         let r = s.on_tap(Some(&Target::Back), now, 0, no_drain);
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
         assert_eq!(s.view, list, "{queue:?}: the exact list page");
@@ -183,6 +185,7 @@ fn exit_button_yields_the_exit_intent_and_nothing_else_does() {
     let now = Instant::now();
     s.view = View::Settings {
         from: Box::new(View::Dashboard),
+        tab: ui::SettingsTab::System,
     };
     for other in [
         Target::Back,
@@ -192,6 +195,7 @@ fn exit_button_yields_the_exit_intent_and_nothing_else_does() {
         assert_eq!(s.after, crate::event_loop::After::None, "{other:?}");
         s.view = View::Settings {
             from: Box::new(View::Dashboard),
+            tab: ui::SettingsTab::System,
         };
     }
     let r = s.on_tap(Some(&Target::Exit), now, 0, no_drain);
@@ -206,6 +210,7 @@ fn after_nav_setting_is_stored_shown_persisted_and_range_checked() {
     let now = Instant::now();
     s.view = View::Settings {
         from: Box::new(View::Dashboard),
+        tab: ui::SettingsTab::System,
     };
     assert_eq!(s.settings_input().after_nav, 0, "default: stay shown");
     let r = s.on_tap(
@@ -233,6 +238,7 @@ fn every_settings_override_saves_the_pinned_state_bytes() {
     let now = Instant::now();
     s.view = View::Settings {
         from: Box::new(View::Dashboard),
+        tab: ui::SettingsTab::System,
     };
     for set in [
         Setting::Orientation(Orientation::Landscape),
@@ -267,6 +273,7 @@ fn light_step_applies_persists_and_refusal_saves_nothing() {
     let now = Instant::now();
     s.view = View::Settings {
         from: Box::new(View::Dashboard),
+        tab: ui::SettingsTab::System,
     };
     // Contrast 4 (neighbours 0 and 8): up to 7, then refused at 7 (Sun is 8).
     for want in [5, 6, 7] {
@@ -315,6 +322,7 @@ fn quote_size_cycles_a_b_c_persists_and_leaves_the_cursor() {
     let now = Instant::now();
     s.view = View::Settings {
         from: Box::new(View::Dashboard),
+        tab: ui::SettingsTab::System,
     };
     assert_eq!(s.settings_input().quote_size, 0, "default A");
     let cursor = s.rotation.clone();
@@ -331,4 +339,91 @@ fn quote_size_cycles_a_b_c_persists_and_leaves_the_cursor() {
         assert_eq!(st.prefs.quote_size, Some(idx), "persisted");
     }
     assert_eq!(s.rotation, cursor, "the quote rotation cursor is not reset");
+}
+
+fn tab_of(s: &Session) -> ui::SettingsTab {
+    match &s.view {
+        View::Settings { tab, .. } => *tab,
+        v => panic!("not Settings: {v:?}"),
+    }
+}
+
+/// A dashboard or list opens Settings on the session's last tab (System first); a note page opens
+/// it on Reading; a tab tap moves the memo, so the next dashboard open follows it across Back.
+#[test]
+fn settings_tab_landing_and_session_memo() {
+    use ui::SettingsTab::{Away, Reading, System};
+    let mut t = session("settab-memo");
+    let s = &mut t.s;
+    let now = Instant::now();
+    s.on_tap(Some(&Target::Settings), now, 0, no_drain);
+    assert_eq!(tab_of(s), System, "first open from the dashboard");
+    s.on_tap(Some(&Target::SettingsTab(Away)), now, 0, no_drain);
+    assert_eq!(tab_of(s), Away);
+    s.on_tap(Some(&Target::Back), now, 0, no_drain);
+    assert_eq!(s.view, View::Dashboard);
+    s.on_tap(Some(&Target::Settings), now, 0, no_drain);
+    assert_eq!(tab_of(s), Away, "the memo follows the tab tap across Back");
+    s.on_tap(Some(&Target::Back), now, 0, no_drain);
+    // From a note page: Reading, and the memo follows.
+    cache_index(s, 3, |_| None);
+    open(s, "e01");
+    s.on_tap(Some(&Target::Settings), now, 0, no_drain);
+    assert_eq!(tab_of(s), Reading);
+    s.on_tap(Some(&Target::Back), now, 0, no_drain);
+    assert!(matches!(s.view, View::Item { .. }));
+    s.on_tap(Some(&Target::Home), now, 0, no_drain);
+    s.on_tap(Some(&Target::Settings), now, 0, no_drain);
+    assert_eq!(
+        tab_of(s),
+        Reading,
+        "reopened from the dashboard: the last tab"
+    );
+}
+
+/// A tab tap redraws the whole frame, writes no state and changes no setting; Back from any tab
+/// returns to `from`; rotating inside Settings keeps the tab.
+#[test]
+fn settings_tab_tap_writes_nothing_and_back_returns() {
+    let mut t = session("settab-tap");
+    let s = &mut t.s;
+    let now = Instant::now();
+    s.on_tap(Some(&Target::Settings), now, 0, no_drain);
+    let state_before = std::fs::read(&s.state_path).ok();
+    let input = s.settings_input();
+    for tab in ui::SettingsTab::ALL {
+        let r = s.on_tap(Some(&Target::SettingsTab(tab)), now, 0, no_drain);
+        assert_eq!(r.draws, [whole(Wave::Nav, false)], "{tab:?}");
+        assert_eq!(tab_of(s), tab);
+        assert_eq!(
+            s.settings_input(),
+            ui::SettingsInput {
+                tab,
+                ..input.clone()
+            },
+            "{tab:?}: no setting changed"
+        );
+        assert_eq!(std::fs::read(&s.state_path).ok(), state_before, "{tab:?}");
+        s.render(0);
+        assert!(s.frame.is_some());
+    }
+    s.on_tap(
+        Some(&Target::SettingsTab(ui::SettingsTab::Away)),
+        now,
+        0,
+        no_drain,
+    );
+    s.on_tap(Some(&Target::Rotate), now, 0, no_drain);
+    assert_eq!(tab_of(s), ui::SettingsTab::Away, "rotation keeps the tab");
+    s.on_tap(Some(&Target::Back), now, 0, no_drain);
+    assert_eq!(s.view, View::Dashboard);
+    // A tab target outside Settings does nothing.
+    let r = s.on_tap(
+        Some(&Target::SettingsTab(ui::SettingsTab::Reading)),
+        now,
+        0,
+        no_drain,
+    );
+    assert!(r.draws.is_empty());
+    assert_eq!(s.view, View::Dashboard);
 }

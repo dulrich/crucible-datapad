@@ -225,6 +225,8 @@ pub struct Session {
     /// Per reading queue (Today, Works, Backlog), the id of the top row of
     /// the last list page shown; the dashboard reopens that list on its page. In memory only.
     pub list_top: Vec<(QueueId, String)>,
+    /// The Settings tab last shown this session (memory only): where a dashboard or list opens it.
+    pub settings_tab: ui::SettingsTab,
     /// The Bookshelf list's last-viewed page (rows have no stable key and the order changes when
     /// a book is read, so a page number is the memo); the dashboard reopens it, clamped to the
     /// page count. In memory only.
@@ -318,6 +320,7 @@ impl Session {
             state_path,
             queue_tab: QueueId::Today,
             list_top: Vec::new(),
+            settings_tab: ui::SettingsTab::System,
             shelf_page: 0,
             prefs: state.prefs.clone(),
             powered: false,

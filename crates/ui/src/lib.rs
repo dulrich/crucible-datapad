@@ -35,7 +35,7 @@ pub use reader::{
     ItemLayout, ReaderControls, Source,
 };
 pub use search::{search_match, search_rects, search_row_queue, search_view, SearchHit, SearchRow};
-pub use settings::{settings, SettingsInput};
+pub use settings::{away_reserved, settings, SettingsInput, SettingsTab};
 pub use strip::TOP_STRIP_H;
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
 
@@ -181,6 +181,8 @@ pub enum Target {
     PrevItem,
     /// Reader bar: the next item of the open item's queue.
     NextItem,
+    /// A Settings tab button: show that tab (view state only; nothing is saved).
+    SettingsTab(SettingsTab),
     /// A Settings control segment.
     Set(Setting),
     /// Hidden reader page: the top margin band or the info line; show the controls.

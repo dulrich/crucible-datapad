@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+- datapad: Settings is split into Reading, Away and System tabs under the title; opening it from a note or book page lands on Reading, otherwise on the tab last shown this session (System at first), kept in memory only. The Away tab reserves room for the coming quote-dataset toggles, and Quote size is now an ordinary Away row.
+
 - datapad-feed: `/away/index.json` serves named quote sets. Each quote carries `set` and the index lists `sets` (id, label, served count): the 3-2-1 quotes (unchanged), the 3-2-1 ideas and the 3-2-1 questions (headings matched case-insensitively), plus one `fortune-<name>` set per file in `--fortunes DIR` (default `~/.config/datapad-feed/fortunes`; `%`-separated entries, `-- Name` attribution, column-art and verse entries skipped). `--quote-window` applies per set; a vault outage keeps the previous 3-2-1 sets while fortunes still rebuild; fortune sets are dropped last-first if the index would exceed 4 MiB. Older devices and exporters interoperate (`set` defaults to `321-quotes`).
 
 ## 0.18.0 — 2026-12-01

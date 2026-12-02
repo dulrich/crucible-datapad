@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use ui::{Frame, QueueId, ReadingItem, Target};
+use ui::{Frame, QueueId, ReadingItem, SettingsTab, Target};
 
 use crate::coalesce;
 use crate::input::{Dir, Gesture};
@@ -38,6 +38,8 @@ pub enum View {
     /// Settings, opened from the dashboard, an item or a book; Back returns to `from` exactly.
     Settings {
         from: Box<View>,
+        /// The shown tab (memory only; never saved).
+        tab: SettingsTab,
     },
     /// An open book at `section`, `page` of that section's layout; `origin` is where it was
     /// opened from (the Bookshelf index page, or the dashboard tab). `rev` is the revision read.
@@ -87,7 +89,7 @@ impl View {
     /// otherwise): where the reading position lives.
     pub fn base(&self) -> &View {
         match self {
-            View::Settings { from } | View::Toc { from, .. } | View::Note { from, .. } => {
+            View::Settings { from, .. } | View::Toc { from, .. } | View::Note { from, .. } => {
                 from.base()
             }
             v => v,
@@ -117,7 +119,8 @@ impl View {
     /// Reset to page 0 (pagination changes with orientation); sub-views reset the view they
     /// return to.
     pub fn first_page(&mut self) {
-        if let View::Settings { from } | View::Toc { from, .. } | View::Note { from, .. } = self {
+        if let View::Settings { from, .. } | View::Toc { from, .. } | View::Note { from, .. } = self
+        {
             from.first_page();
         }
         self.set_page(0);
@@ -158,9 +161,15 @@ impl View {
                 Target::Settings,
             ) => Some(View::Settings {
                 from: Box::new(self.clone()),
+                // A note or book page opens on Reading; elsewhere the session swaps in its memo.
+                tab: if matches!(self, View::Item { .. } | View::Book { .. }) {
+                    SettingsTab::Reading
+                } else {
+                    SettingsTab::System
+                },
             }),
             (
-                View::Settings { from } | View::Toc { from, .. } | View::Note { from, .. },
+                View::Settings { from, .. } | View::Toc { from, .. } | View::Note { from, .. },
                 Target::Back,
             ) => Some((**from).clone()),
             // The search view's Back returns to where it was opened; Home goes to the dashboard.
@@ -553,12 +562,12 @@ pub(crate) mod tests {
             assert_eq!(i.navigate(&Target::Home, 3), Some(View::Dashboard));
             // The strip's gear opens Settings with that exact list page; Back returns to it.
             let st = i.navigate(&Target::Settings, 3).unwrap();
-            assert!(matches!(&st, View::Settings { from } if **from == i));
+            assert!(matches!(&st, View::Settings { from, .. } if **from == i));
             assert_eq!(st.navigate(&Target::Back, 3), Some(i.clone()));
         }
         // From the dashboard.
         let s = View::Dashboard.navigate(&Target::Settings, 1).unwrap();
-        assert!(matches!(&s, View::Settings { from } if **from == View::Dashboard));
+        assert!(matches!(&s, View::Settings { from, .. } if **from == View::Dashboard));
         assert_eq!(s.navigate(&Target::Back, 1), Some(View::Dashboard));
         assert_eq!((s.page(), s.navigate(&Target::NextPage, 3)), (0, None));
         // From an item: Back returns to it exactly (page kept).
@@ -584,6 +593,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn settings_lands_on_reading_from_a_note_or_book_else_system() {
+        let it = View::Item {
+            item: item(),
+            page: 0,
+            origin: Origin::Dashboard,
+            queue: QueueId::Works,
+        };
+        let book = View::Book {
+            id: "b".into(),
+            rev: "r".into(),
+            section: 0,
+            page: 0,
+            origin: Origin::Dashboard,
+        };
+        let tab = |v: &View| match v.navigate(&Target::Settings, 1) {
+            Some(View::Settings { tab, .. }) => tab,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(tab(&it), SettingsTab::Reading);
+        assert_eq!(tab(&book), SettingsTab::Reading);
+        assert_eq!(tab(&View::Dashboard), SettingsTab::System);
+        let idx = View::Index {
+            queue: QueueId::Today,
+            page: 0,
+        };
+        assert_eq!(tab(&idx), SettingsTab::System);
+    }
+
+    #[test]
     fn setters_move_in_place() {
         let mut v = View::Index {
             queue: QueueId::Today,
@@ -594,7 +632,10 @@ pub(crate) mod tests {
         let mut d = View::Dashboard;
         d.set_page(4);
         assert_eq!(d, View::Dashboard);
-        let mut s = View::Settings { from: Box::new(v) };
+        let mut s = View::Settings {
+            from: Box::new(v),
+            tab: SettingsTab::System,
+        };
         s.first_page();
         assert_eq!(s.base().page(), 0);
         s.clamp_page(1);

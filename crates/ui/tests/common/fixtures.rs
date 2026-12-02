@@ -429,7 +429,15 @@ pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
         strip_row("dashboard-burn-bars", Os::Both, |o| {
             dashboard(f, &burn_input(BurnStyle::Bars), o)
         }),
-        row("settings", Os::Both, |o| settings(f, &settings_input(), o)),
+        row("settings-reading", Os::Both, |o| {
+            settings(f, &settings_input_tab(SettingsTab::Reading), o)
+        }),
+        row("settings-away", Os::Both, |o| {
+            settings(f, &settings_input_tab(SettingsTab::Away), o)
+        }),
+        row("settings-system", Os::Both, |o| {
+            settings(f, &settings_input_tab(SettingsTab::System), o)
+        }),
         strip_row("dashboard-compact", Os::Both, |o| {
             dashboard(f, &compact_input(), o)
         }),

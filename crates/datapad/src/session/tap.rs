@@ -250,6 +250,15 @@ impl Session {
                 Redraw::NAV
             }
             Target::Light(_) | Target::AwayMode(_) => Redraw::None,
+            // A Settings tab button: view state only (no setting changes, nothing saved).
+            Target::SettingsTab(tab) if matches!(self.view, View::Settings { .. }) => {
+                if let View::Settings { tab: shown, .. } = &mut self.view {
+                    *shown = *tab;
+                }
+                self.settings_tab = *tab;
+                Redraw::NAV
+            }
+            Target::SettingsTab(_) => Redraw::None,
             Target::Rotate => Redraw::nav(Some(self.rotate())),
             // The strip's magnifier (dashboard) or a list's page label opens search.
             Target::Search if matches!(self.view, View::Dashboard | View::Index { .. }) => {
@@ -667,12 +676,17 @@ impl Session {
     /// The view's own navigation for `t` (Settings, Back from a list or a sub-view); entering
     /// Settings leaves the reading position held.
     fn tap_navigate(&mut self, t: &Target) -> Redraw {
-        let Some(v) = self.view.navigate(t, self.pages()) else {
+        let Some(mut v) = self.view.navigate(t, self.pages()) else {
             return Redraw::None;
         };
         // Settings, the contents and footnotes return to a hidden page.
         self.controls = false;
-        if matches!(v, View::Settings { .. }) {
+        if let View::Settings { tab, .. } = &mut v {
+            // From a note or book page `navigate` picked Reading; elsewhere the last tab this session.
+            if !matches!(self.view, View::Item { .. } | View::Book { .. }) {
+                *tab = self.settings_tab;
+            }
+            self.settings_tab = *tab;
             self.leave_reading();
             self.hold();
         }

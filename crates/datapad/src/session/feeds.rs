@@ -476,6 +476,10 @@ impl Session {
             burn_style: self.prefs.burn_style().index(),
             after_nav: self.prefs.after_nav_preset(),
             quote_size: self.prefs.quote_size().index(),
+            tab: match &self.view {
+                View::Settings { tab, .. } => *tab,
+                _ => self.settings_tab,
+            },
             version: version_label(env!("CARGO_PKG_VERSION"), env!("FLEET_BUILD_ID")),
         }
     }

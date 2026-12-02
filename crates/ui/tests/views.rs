@@ -191,65 +191,144 @@ fn reader_presets_scale_text_and_report_themselves() {
     assert_eq!(big.page_count(), l);
 }
 
+/// The segment targets each Settings tab must carry (the controls' own values; no Back, no tab strip, no Exit).
+fn tab_expect(tab: ui::SettingsTab) -> Vec<Target> {
+    use ui::SettingsTab::*;
+    match tab {
+        Reading => ui::ReaderSize::ALL
+            .map(|v| Target::Set(Setting::ReaderSize(v)))
+            .into_iter()
+            .chain((0..3).map(Target::Light))
+            .chain([-1, 1].map(|d| Target::Set(Setting::LightStep(d))))
+            .chain([P, L].map(|o| Target::Set(Setting::Orientation(o))))
+            .chain(ui::AfterNav::ALL.map(|v| Target::Set(Setting::AfterNav(v))))
+            .chain(ui::Density::ALL.map(|v| Target::Set(Setting::Density(v))))
+            .collect(),
+        Away => (0..5)
+            .map(Target::AwayMode)
+            .chain(ui::QuoteSize::ALL.map(|v| Target::Set(Setting::QuoteSize(v))))
+            .chain(ui::AUTO_AWAY_CHOICES_MIN.map(|m| Target::Set(Setting::AutoAway(m))))
+            .chain([
+                Target::Set(Setting::Suspend(false)),
+                Target::Set(Setting::Suspend(true)),
+            ])
+            .collect(),
+        System => ui::BurnStyle::ALL
+            .map(|v| Target::Set(Setting::BurnStyle(v)))
+            .into_iter()
+            .chain(ui::REFRESH_CHOICES_MIN.map(|m| Target::Set(Setting::Refresh(m))))
+            .chain(ui::UsbMode::ALL.map(|v| Target::Set(Setting::UsbMode(v))))
+            .collect(),
+    }
+}
+
 #[test]
 fn settings_segments_emit_their_indices_in_both_orientations() {
     let f = Fonts::embedded();
-    let expect: Vec<Target> = (0..5)
-        .map(Target::AwayMode)
-        .chain((0..3).map(Target::Light))
-        .chain([-1, 1].map(|d| Target::Set(Setting::LightStep(d))))
-        .chain([P, L].map(|o| Target::Set(Setting::Orientation(o))))
-        .chain(ui::ReaderSize::ALL.map(|v| Target::Set(Setting::ReaderSize(v))))
-        .chain(ui::Density::ALL.map(|v| Target::Set(Setting::Density(v))))
-        .chain(ui::BurnStyle::ALL.map(|v| Target::Set(Setting::BurnStyle(v))))
-        .chain(ui::REFRESH_CHOICES_MIN.map(|m| Target::Set(Setting::Refresh(m))))
-        .chain(ui::AUTO_AWAY_CHOICES_MIN.map(|m| Target::Set(Setting::AutoAway(m))))
-        .chain([
-            Target::Set(Setting::Suspend(false)),
-            Target::Set(Setting::Suspend(true)),
-        ])
-        .chain(ui::UsbMode::ALL.map(|v| Target::Set(Setting::UsbMode(v))))
-        .chain(ui::AfterNav::ALL.map(|v| Target::Set(Setting::AfterNav(v))))
-        .chain(ui::QuoteSize::ALL.map(|v| Target::Set(Setting::QuoteSize(v))))
-        .collect();
-    for o in [P, L] {
-        let fr = ui::settings(&f, &common::settings_input(), o);
-        let (w, h) = fr.size();
-        for t in &expect {
-            let (r, _) = fr
-                .targets
-                .iter()
-                .find(|(_, x)| x == t)
-                .unwrap_or_else(|| panic!("{o:?}: no target {t:?}"));
-            let (x, y) = center(*r);
-            assert_eq!(hit_test(&fr, x, y), Some(t.clone()), "{o:?} {t:?}");
-            // laid out inside the frame
-            assert!(r.x >= 0 && r.y >= 0);
-            assert!(r.x + r.w as i32 <= w as i32 && r.y + r.h as i32 <= h as i32);
-        }
-        assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
-        // one target per segment plus Back and Exit, and no two overlap
-        assert_eq!(fr.targets.len(), expect.len() + 2);
-        assert!(fr.targets.iter().any(|(_, t)| *t == Target::Exit));
-        for (i, (a, _)) in fr.targets.iter().enumerate() {
-            for (b, _) in &fr.targets[i + 1..] {
-                let apart = a.x + a.w as i32 <= b.x
-                    || b.x + b.w as i32 <= a.x
-                    || a.y + a.h as i32 <= b.y
-                    || b.y + b.h as i32 <= a.y;
-                assert!(apart, "{o:?}: {a:?} overlaps {b:?}");
+    for tab in ui::SettingsTab::ALL {
+        let expect = tab_expect(tab);
+        for o in [P, L] {
+            let fr = ui::settings(&f, &common::settings_input_tab(tab), o);
+            let (w, h) = fr.size();
+            for t in &expect {
+                let (r, _) = fr
+                    .targets
+                    .iter()
+                    .find(|(_, x)| x == t)
+                    .unwrap_or_else(|| panic!("{tab:?} {o:?}: no target {t:?}"));
+                let (x, y) = center(*r);
+                assert_eq!(hit_test(&fr, x, y), Some(t.clone()), "{tab:?} {o:?} {t:?}");
+                // laid out inside the frame
+                assert!(r.x >= 0 && r.y >= 0);
+                assert!(r.x + r.w as i32 <= w as i32 && r.y + r.h as i32 <= h as i32);
+            }
+            assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
+            // one target per segment, Back, the three tab buttons (and Exit on System), none overlapping
+            let exit = usize::from(tab == ui::SettingsTab::System);
+            assert_eq!(
+                fr.targets.len(),
+                expect.len() + 1 + 3 + exit,
+                "{tab:?} {o:?}"
+            );
+            assert_eq!(
+                fr.targets.iter().any(|(_, t)| *t == Target::Exit),
+                exit == 1,
+                "{tab:?} {o:?}"
+            );
+            for (i, (a, _)) in fr.targets.iter().enumerate() {
+                for (b, _) in &fr.targets[i + 1..] {
+                    assert!(!a.intersects(b), "{tab:?} {o:?}: {a:?} overlaps {b:?}");
+                }
             }
         }
     }
+    // every control appears on exactly one tab
+    let all: Vec<Target> = ui::SettingsTab::ALL
+        .into_iter()
+        .flat_map(tab_expect)
+        .collect();
+    for (i, t) in all.iter().enumerate() {
+        assert!(!all[i + 1..].contains(t), "{t:?} on two tabs");
+    }
+    assert_eq!(all.len(), 5 + 3 + 2 + 2 + 3 + 2 + 2 + 3 + 3 + 4 + 2 + 2 + 3);
     // the selection moves with the input
     let mut other = common::settings_input();
     other.reader_size = 2;
     other.suspend = false;
     other.usb_mode = 1;
-    assert_ne!(
-        hash(&ui::settings(&f, &common::settings_input(), P)),
-        hash(&ui::settings(&f, &other, P))
-    );
+    for tab in ui::SettingsTab::ALL {
+        other.tab = tab;
+        assert_ne!(
+            hash(&ui::settings(&f, &common::settings_input_tab(tab), P)),
+            hash(&ui::settings(&f, &other, P))
+        );
+    }
+}
+
+/// The tab strip emits one `SettingsTab` target per tab, in strip order, and only the shown tab differs in look.
+#[test]
+fn settings_tab_strip_emits_tab_targets() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let mut shots = Vec::new();
+        for tab in ui::SettingsTab::ALL {
+            let fr = ui::settings(&f, &common::settings_input_tab(tab), o);
+            let tabs: Vec<_> = fr
+                .targets
+                .iter()
+                .filter(|(_, t)| matches!(t, Target::SettingsTab(_)))
+                .collect();
+            assert_eq!(tabs.len(), 3, "{o:?}");
+            for (t, (r, got)) in ui::SettingsTab::ALL.iter().zip(&tabs) {
+                assert_eq!(*got, Target::SettingsTab(*t));
+                assert!(r.w >= 80 && r.h >= 80, "{o:?} {r:?}");
+                let (x, y) = center(*r);
+                assert_eq!(hit_test(&fr, x, y), Some(Target::SettingsTab(*t)));
+            }
+            shots.push(hash(&fr));
+        }
+        assert_ne!(shots[0], shots[1]);
+        assert_ne!(shots[1], shots[2]);
+    }
+}
+
+/// The Away tab's reserved area is inside the margins and overlaps no target, in both orientations.
+#[test]
+fn settings_away_reserved_rect_is_free() {
+    let f = Fonts::embedded();
+    for o in [P, L] {
+        let r = ui::away_reserved(o);
+        let (w, h) = ui::size(o);
+        assert!(r.x >= 32 && r.y >= 32, "{o:?} {r:?}");
+        assert!(r.x + r.w as i32 <= w as i32 - 32, "{o:?} {r:?}");
+        assert!(r.y + r.h as i32 <= h as i32 - 32, "{o:?} {r:?}");
+        // room for six 80 px toggles: two rows of three
+        assert!(r.h >= 80 * 2 + 16 && r.w >= 3 * 80 + 2 * 16, "{o:?} {r:?}");
+        let fr = ui::settings(&f, &common::settings_input_tab(ui::SettingsTab::Away), o);
+        for (t, tt) in &fr.targets {
+            assert!(!r.intersects(t), "{o:?} {tt:?} overlaps the reserved area");
+        }
+    }
 }
 
 #[test]
