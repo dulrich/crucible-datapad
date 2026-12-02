@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.19.1 — 2026-12-01
+
 - datapad-feed: four 3-2-1 notes (2026-10-22 to 11-12) no longer lose their quotes: the `## 2 QUOTES FROM OTHERS` heading matches case-insensitively (like the ideas and questions headings), straight `"…"` quotes are read as well as curly ones, and an entry numeral (`II.`) after an invisible character or on the author line still starts a new entry (+2 quotes served).
 
 ## 0.19.0 — 2026-12-01
