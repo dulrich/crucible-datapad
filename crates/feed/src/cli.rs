@@ -52,7 +52,7 @@ and the EPUB library GET /books/index.json, /books/<id>/<rev>/book.json, /books/
   annotate         serve the away-gallery annotation page (regions, quotiness, landscape crop; saves\n\
                    gallery.json atomically) on loopback only and pre-label with a local vision model\n\
                    (--bind default 127.0.0.1:4792, loopback IPs only; --gallery as for serve;\n\
-                   --llm-url default http://127.0.0.1:4811, http only; --llm-model default gemma-4-26b-a4b)\n\
+                   --llm-url default http://127.0.0.1:4811, http only; --llm-model default gemma-4-12b-qat)\n\
   --help           print this usage and exit\n\
   --build          print the tool-scoped build id and exit\n\
   --version        print the name, semver and build id and exit\n";
@@ -615,7 +615,7 @@ mod tests {
         assert_eq!(o.gallery, PathBuf::from("/h/Pictures/datapad-gallery"));
         assert_eq!(o.bind, "127.0.0.1:4792");
         assert_eq!(o.llm_url, "http://127.0.0.1:4811");
-        assert_eq!(o.llm_model, "gemma-4-26b-a4b");
+        assert_eq!(o.llm_model, "gemma-4-12b-qat");
         let Ok(Action::Annotate(o)) = decide(
             &v(&[
                 "annotate",

@@ -44,7 +44,7 @@ const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:4792";
 pub const DEFAULT_LLM_URL: &str = "http://127.0.0.1:4811";
-pub const DEFAULT_LLM_MODEL: &str = "gemma-4-26b-a4b";
+pub const DEFAULT_LLM_MODEL: &str = "gemma-4-12b-qat";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct AnnotateOpts {
