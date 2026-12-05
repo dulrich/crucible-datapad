@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.19.2 — 2026-12-04
+
 - datapad-feed: the `annotate` default model is now `gemma-4-12b-qat`, because inference-engine retired `gemma-4-26b-a4b` (plan `model-store-cleanup`).
 
 ## 0.19.1 — 2026-12-01
