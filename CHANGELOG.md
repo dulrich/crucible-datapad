@@ -2,7 +2,7 @@
 
 All notable changes to crucible-datapad. One version covers the whole workspace. Versions are semantic and tagged `vX.Y.Z` on the release commit; `## Unreleased` collects the next release's notes.
 
-## Unreleased
+## 0.19.4 — 2026-12-11
 
 - Dependencies: serde_json 1.0.154 → 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659); no behaviour change.
 
