@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+- Dependencies: serde_json 1.0.154 → 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659); no behaviour change.
+
 ## 0.19.3 — 2026-12-06
 
 - datapad-feed: the `annotate` default model is now `qwen4-35b-a3b-iq2xxs-kvq8`, because inference-engine is retiring `gemma-4-12b-qat` (plan `qwen4-serve-retire-gemma`); the request still turns thinking off.
