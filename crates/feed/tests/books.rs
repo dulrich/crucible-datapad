@@ -352,15 +352,22 @@ fn routes_serve_rev_pinned_books() {
 }
 
 #[test]
-fn missing_or_unreadable_dir_serves_an_empty_index() {
-    let (mut s, _) = server(Path::new("/nonexistent/datapad-books"));
-    assert_eq!(
-        get(&mut s, "/books/index.json"),
-        (200, b"{\"books\":[]}".to_vec())
-    );
+fn missing_or_unreadable_dir_answers_404_and_an_empty_one_an_empty_index() {
+    let empty = (200, b"{\"books\":[]}".to_vec());
+    let d = tmpdir("absent");
+    let books = d.join("books");
+    let (mut s, lib) = server(&books);
+    assert_eq!(get(&mut s, "/books/index.json").0, 404);
+    // the dir appears empty, then goes away again: the listing is the same, the answer is not
+    std::fs::create_dir(&books).unwrap();
+    lib.refresh();
+    assert_eq!(get(&mut s, "/books/index.json"), empty);
+    std::fs::remove_dir(&books).unwrap();
+    lib.refresh();
+    assert_eq!(get(&mut s, "/books/index.json").0, 404);
     let slot: Slot = Arc::new(Mutex::new(None));
     let mut bare = Server::new(TOKEN.into(), slot);
-    assert_eq!(get(&mut bare, "/books/index.json").0, 200);
+    assert_eq!(get(&mut bare, "/books/index.json").0, 404);
     assert_eq!(
         get(&mut bare, "/reading/index.json").0,
         503,
@@ -374,10 +381,7 @@ fn missing_or_unreadable_dir_serves_an_empty_index() {
         eprintln!("running as root: mode-000 case skipped");
     } else {
         let (mut s, _) = server(&d);
-        assert_eq!(
-            get(&mut s, "/books/index.json"),
-            (200, b"{\"books\":[]}".to_vec())
-        );
+        assert_eq!(get(&mut s, "/books/index.json").0, 404);
     }
     std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

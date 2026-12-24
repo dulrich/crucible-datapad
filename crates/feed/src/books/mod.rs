@@ -452,8 +452,8 @@ impl Library {
     }
 
     /// Rescans the dir if any file's `(len, mtime)` changed; metadata only (container + OPF).
-    /// An unreadable or missing dir serves an empty index and logs once. Returns whether the
-    /// index changed.
+    /// An unreadable or missing dir serves no index ([`Library::index_json`]) and logs once.
+    /// Returns whether the index changed.
     pub fn refresh(&self) -> bool {
         let list = self.list();
         let Ok(mut st) = self.state.lock() else {
@@ -467,7 +467,7 @@ impl Library {
             Err(e) => {
                 if !st.dir_error {
                     eprintln!(
-                        "datapad-feed: books dir {}: {e} (empty index)",
+                        "datapad-feed: books dir {}: {e} (no index)",
                         self.dir.display()
                     );
                 }
@@ -520,10 +520,11 @@ impl Library {
         true
     }
 
-    pub fn index_json(&self) -> String {
-        self.state
-            .lock()
-            .map_or_else(|_| EMPTY_INDEX.into(), |s| s.index_json.clone())
+    /// The serialized index; `None` while the dir is missing or unreadable. The device keeps
+    /// its cached index on a 404, but takes an empty index as "no books".
+    pub fn index_json(&self) -> Option<String> {
+        let st = self.state.lock().ok()?;
+        (!st.dir_error).then(|| st.index_json.clone())
     }
 
     /// `(path, stamp)` of book `id` at `rev`; `None` for an unknown id or a stale rev.

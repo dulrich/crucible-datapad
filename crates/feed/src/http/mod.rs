@@ -200,7 +200,7 @@ impl Server {
         }
     }
 
-    /// Serves `/books/*` from `lib` (without one the index is empty and every book 404s).
+    /// Serves `/books/*` from `lib` (without one, every books route 404s).
     pub fn with_books(mut self, lib: Arc<Library>) -> Server {
         self.books = Some(lib);
         self
@@ -208,15 +208,10 @@ impl Server {
 
     fn respond_books(&self, route: &BookRoute<'_>) -> Response {
         let Some(lib) = self.books.as_ref() else {
-            return match route {
-                BookRoute::Index => resp(200, "{\"books\":[]}"),
-                BookRoute::Manifest(..) | BookRoute::Section(..) | BookRoute::Image(..) => {
-                    error(404, "not found")
-                }
-            };
+            return error(404, "not found");
         };
         let found = match *route {
-            BookRoute::Index => return resp(200, &lib.index_json()),
+            BookRoute::Index => lib.index_json().map(|b| resp(200, &b)),
             BookRoute::Manifest(id, rev) => lib.served(id, rev).map(|s| resp(200, &s.book_json)),
             BookRoute::Section(id, rev, n) => lib
                 .served(id, rev)
