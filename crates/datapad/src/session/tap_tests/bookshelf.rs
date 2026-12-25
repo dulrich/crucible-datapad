@@ -54,6 +54,7 @@ fn bookshelf_open_starts_one_query_off_the_main_loop_and_a_result_lists_books() 
     assert_eq!(s.books.len(), 1);
     assert_eq!(s.books_note, None);
     assert_eq!(req.draws.len(), 1, "{req:?}");
+    s.on_tap(Some(&Target::LocalBooks), Instant::now(), 0, no_drain);
     s.render(0);
     assert!(s
         .frame

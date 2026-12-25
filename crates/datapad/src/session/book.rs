@@ -51,6 +51,10 @@ impl Session {
         let origin = match &self.view {
             View::Index { page, .. } => Origin::Index(*page),
             View::Search { .. } => Origin::Search,
+            View::Browse { .. } => {
+                self.browse.last = Some(self.view.clone());
+                Origin::Browse
+            }
             _ => Origin::Dashboard,
         };
         self.store.touch(&id);

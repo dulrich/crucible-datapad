@@ -4,12 +4,15 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use feeds::cache::{now_secs, Cache};
 use feeds::http::HttpError;
 pub use feeds::models::item_key;
-use feeds::models::{parse_image_src, valid_item_id, AwayIndex, BlockKind};
+use feeds::models::{
+    parse_image_src, valid_item_id, AwayIndex, BlockKind, BookIndexEntry, BookList, BookListQuery,
+};
 use ui::{ReadingIndex, ReadingItem};
 
 use crate::away::{self, K_AWAY};
@@ -18,7 +21,7 @@ use crate::clock;
 use crate::config::{AwayMode, Config};
 use crate::lifecycle::beat;
 use crate::logf;
-use crate::net::{self, Fetched, Net, Transport};
+use crate::net::{self, BrowseErr, Fetched, Net, Transport};
 use crate::state::{State, STATE_PATH};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -138,18 +141,34 @@ fn record_rev(cache: &Cache, id: &str) {
     }
 }
 
+/// The book ids of the `cc.db` rows, shared by the session (writer) and the network worker.
+pub type ShelfIds = Arc<Mutex<Option<Vec<String>>>>;
+
 /// The device side of [`Net`]: HTTP into the file cache (runs on the worker thread). Every request
 /// goes through `http`, the only way off the device.
 pub struct DeviceNet {
     cfg: Config,
     cache: Cache,
     http: Transport,
+    /// The ids of the `cc.db` rows, set by the session (`None` = never read).
+    shelf_ids: ShelfIds,
 }
 
 impl DeviceNet {
     pub fn new(cfg: Config, cache: Cache) -> DeviceNet {
         let http = Transport::new(cfg.tunnel.clone());
-        DeviceNet { cfg, cache, http }
+        DeviceNet {
+            cfg,
+            cache,
+            http,
+            shelf_ids: ShelfIds::default(),
+        }
+    }
+
+    /// Share the session's snapshot of the `cc.db` rows' ids.
+    pub fn with_shelf_ids(mut self, ids: ShelfIds) -> DeviceNet {
+        self.shelf_ids = ids;
+        self
     }
 
     /// Shorten the timeout of every tunnelled call.
@@ -213,6 +232,7 @@ impl DeviceNet {
             match r {
                 Ok(resp) => Ok(resp.body),
                 Err(HttpError::Status(404)) => Err(GetErr::NotFound),
+                Err(HttpError::Status(503)) => Err(GetErr::Unavailable),
                 Err(e) => Err(GetErr::Other(e.to_string())),
             }
         })
@@ -249,10 +269,33 @@ impl Net for DeviceNet {
     }
 
     fn refresh_books(&mut self, stop: &AtomicBool) -> bool {
+        let shelf_ids = Arc::clone(&self.shelf_ids);
         let Some(mut get) = self.book_get(stop) else {
             return false;
         };
-        BookStore::new(books::BOOKS_DIR).refresh_index(&mut get, stop)
+        let rows = net::lock(&shelf_ids).clone();
+        BookStore::new(books::BOOKS_DIR).refresh_index(rows.as_deref(), &mut get, stop)
+    }
+
+    fn upsert_book(&mut self, entry: &BookIndexEntry, _stop: &AtomicBool) {
+        BookStore::new(books::BOOKS_DIR).upsert_entry(entry);
+    }
+
+    fn browse(&mut self, query: &BookListQuery, stop: &AtomicBool) -> Result<BookList, BrowseErr> {
+        let Some(mut get) = self.book_get(stop) else {
+            return Err(BrowseErr::NotServed);
+        };
+        let body = get(&query.path()).map_err(|e| {
+            logf!("books: list: {e:?}");
+            match e {
+                GetErr::NotFound | GetErr::Unavailable => BrowseErr::NotServed,
+                GetErr::Other(_) => BrowseErr::NoConnection,
+            }
+        })?;
+        serde_json::from_slice(&body).map_err(|_| {
+            logf!("books: list: malformed");
+            BrowseErr::NoConnection
+        })
     }
 
     fn open_book(&mut self, id: &str, stop: &AtomicBool) -> bool {

@@ -5,7 +5,7 @@
 //!   ([`needs_fetch`]) and prefetch selection ([`prefetch_ids`]).
 //! - The worker thread ([`NetHandle::spawn`]) blocks until a job is queued, opens one Wi-Fi window
 //!   ([`Wifi`]), flushes the outbox first, drains the queue in priority order, lingers for more
-//!   jobs, then closes the window. I/O is behind [`Net`] so the loop runs on host with fakes.
+//!   jobs (longer while an online view is shown, [`NetHandle::set_browsing`]), then closes the window. I/O is behind [`Net`] so the loop runs on host with fakes.
 //! - Shutdown: [`NetHandle`] is owned by `event_loop::session()`; dropping it (every return path) sets the
 //!   stop flag, wakes the worker and **joins** it, so `with_wifi`'s guard has restored the prior
 //!   `wirelessEnable` before `lifecycle::finish()` runs. Stop is checked between requests and in the
@@ -33,7 +33,7 @@ mod worker;
 pub use outbox::{flush, Outbox};
 pub use queue::{needs_fetch, prefetch_ids, Job, Queue};
 pub use radio::{
-    bounded_exit, is_wedge, radio_on_by_window, Fetched, Net, NetDone, RealWifi, Wifi,
+    bounded_exit, is_wedge, radio_on_by_window, BrowseErr, Fetched, Net, NetDone, RealWifi, Wifi,
 };
 pub use transport::Transport;
 pub use worker::NetHandle;

@@ -6,6 +6,7 @@ mod book;
 mod feeds;
 mod net_done;
 mod reading;
+mod shelf;
 mod tap;
 #[cfg(test)]
 mod tap_tests;
@@ -15,6 +16,7 @@ mod tick;
 
 use crate::books;
 use crate::books::BookStore;
+use crate::bookshelf::join::stem;
 use crate::bookshelf::{ShelfResult, ShelfStart};
 use crate::config::{AwayMode, Config};
 use crate::effects::{self, Effects, FxDone};
@@ -26,9 +28,11 @@ pub use crate::sched::Wave;
 use crate::sched::{RedrawPolicy, Scheduler};
 use crate::state;
 use crate::state::{Prefs, State};
+use crate::store::ShelfIds;
 use crate::sysops::SystemOps;
 use crate::view::{is_stale, View};
 use ::feeds::cache::Cache;
+use ::feeds::models::{book_id, BookIndexEntry, BookListQuery};
 use reading::Reading;
 use screen::{Orientation, Rect};
 use std::collections::HashMap;
@@ -57,6 +61,10 @@ pub enum NetCmd {
     DropPrefetch,
     /// A user open of an exporter book (stage + swap of its current rev, or the first fetch).
     BookOpen(String),
+    /// A user open of a browsed book: index entry first, then the `BookOpen` work.
+    BookAdd(BookIndexEntry),
+    /// One page of the exporter's book list.
+    Browse(BookListQuery),
     /// Fetch the images of `section` (and one ahead) of the complete rev `rev`.
     BookImages {
         id: String,
@@ -154,6 +162,10 @@ pub struct Session {
     pub books: Vec<ui::BookEntry>,
     /// The raw `cc.db` list, read at session start and refreshed by the off-loop read.
     cc_books: Vec<ui::BookEntry>,
+    /// The ids of the last successful `cc.db` read, shared with the network worker.
+    pub shelf_ids: ShelfIds,
+    /// The online book lists' data (memory only).
+    browse: shelf::Browsing,
     /// Starts the off-loop `cc.db` read (the event loop's thread starter; a recorder in tests).
     pub shelf: Box<dyn ShelfStart>,
     /// An off-loop `cc.db` read is running: its result has not arrived yet.
@@ -292,6 +304,8 @@ impl Session {
             after: After::None,
             books: Vec::new(),
             cc_books: Vec::new(),
+            shelf_ids: ShelfIds::default(),
+            browse: shelf::Browsing::default(),
             shelf,
             shelf_pending: false,
             store: BookStore::new(books::BOOKS_DIR),
@@ -355,6 +369,12 @@ impl Session {
             Ok(b) => {
                 logf!("bookshelf: {} books", b.len());
                 self.cc_books = b;
+                *crate::net::lock(&self.shelf_ids) = Some(
+                    self.cc_books
+                        .iter()
+                        .map(|b| book_id(stem(&b.path)))
+                        .collect(),
+                );
                 self.rejoin();
                 self.books_note = None;
             }
@@ -391,6 +411,7 @@ impl Session {
         let mut req = Req::default();
         let showing = match &self.view {
             View::Index { queue, .. } => *queue == QueueId::Bookshelf,
+            View::Shelf { .. } => true,
             View::Dashboard => self.queue_tab == QueueId::Bookshelf,
             _ => false,
         };
@@ -469,6 +490,8 @@ impl Session {
                 ui::dashboard(&self.fonts, &self.dashboard_input(now), self.orientation)
             }
             View::Index { queue, page } => self.index_frame(*queue, *page, now),
+            View::Shelf { page } => self.shelf_frame(*page),
+            View::Browse { .. } => self.browse_frame(),
             View::Settings { .. } => {
                 ui::settings(&self.fonts, &self.settings_input(), self.orientation)
             }

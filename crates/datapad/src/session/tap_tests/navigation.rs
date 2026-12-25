@@ -191,10 +191,10 @@ fn dashboard_tab_select_vs_open_and_back() {
     assert_eq!(s.queue_tab, QueueId::Works, "the tab stays selected");
     for q in QueueId::ALL {
         s.queue_tab = q;
-        s.on_tap(Some(&Target::Queue(q)), now, 0, no_drain);
+        open_list(s, q, now, 0);
         assert_eq!(s.view, View::Index { queue: q, page: 0 });
         s.render(0);
-        s.on_tap(Some(&Target::Back), now, 0, no_drain);
+        s.on_tap(Some(&Target::Home), now, 0, no_drain);
     }
     // Bookshelf: the fake's list read fails → an empty list with its note; tapping a book
     // records the open request and draws nothing.
@@ -490,7 +490,11 @@ fn stale_second_tap_in_the_just_selected_tab_cell_opens_the_list() {
         let stale = t0 + std::time::Duration::from_millis(2);
         tap_cell(s, q, true, Target::Queue(q), stale);
         assert!(
-            matches!(&s.view, View::Index { queue, .. } if *queue == q),
+            match &s.view {
+                View::Shelf { .. } => q == QueueId::Bookshelf,
+                View::Index { queue, .. } => *queue == q,
+                _ => false,
+            },
             "{q:?}: {:?}",
             s.view
         );

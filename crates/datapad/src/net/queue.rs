@@ -2,6 +2,8 @@
 
 use std::collections::{HashSet, VecDeque};
 
+use feeds::models::{BookIndexEntry, BookListQuery};
+
 // ---- jobs ----
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +19,10 @@ pub enum Job {
     /// A user open of an exporter book (staging + swap of its current rev); jumps the queue like
     /// `Fetch`.
     BookOpen(String),
+    /// A user open of a browsed book: its entry goes into the local index, then `BookOpen`.
+    BookAdd(BookIndexEntry),
+    /// One page of the exporter's book list; at most one is queued (the latest).
+    Browse(BookListQuery),
     /// Fetch the images of `section` and the next one of the book's complete rev `rev`
     /// (prefetch class: FIFO, dropped with the prefetch).
     BookImages {
@@ -26,12 +32,13 @@ pub enum Job {
     },
 }
 
-/// Pending jobs. Pop order: user opens (`Fetch`/`BookOpen`, latest first), Flush, Refresh, book
-/// image jobs (FIFO), Prefetch batches (FIFO).
+/// Pending jobs. Pop order: user opens (`Fetch`/`BookOpen`/`BookAdd`, latest first), Browse,
+/// Flush, Refresh, book image jobs (FIFO), Prefetch batches (FIFO).
 #[derive(Debug, Default)]
 pub struct Queue {
-    /// `Job::Fetch` / `Job::BookOpen`, newest at the front.
+    /// `Job::Fetch` / `Job::BookOpen` / `Job::BookAdd`, newest at the front.
     user: VecDeque<Job>,
+    browse: Option<BookListQuery>,
     flush: bool,
     refresh: bool,
     refresh_running: bool,
@@ -52,7 +59,14 @@ impl Queue {
                 true
             }
             Job::Flush => !std::mem::replace(&mut self.flush, true),
-            j @ (Job::Fetch(_) | Job::BookOpen(_)) => {
+            Job::Browse(q) => {
+                if self.browse.as_ref() == Some(&q) {
+                    return false;
+                }
+                self.browse = Some(q);
+                true
+            }
+            j @ (Job::Fetch(_) | Job::BookOpen(_) | Job::BookAdd(_)) => {
                 if self.user.contains(&j) {
                     return false;
                 }
@@ -90,6 +104,9 @@ impl Queue {
         if let Some(j) = self.user.pop_front() {
             return Some(j);
         }
+        if let Some(q) = self.browse.take() {
+            return Some(Job::Browse(q));
+        }
         if std::mem::take(&mut self.flush) {
             return Some(Job::Flush);
         }
@@ -110,10 +127,16 @@ impl Queue {
 
     pub fn is_empty(&self) -> bool {
         self.user.is_empty()
+            && self.browse.is_none()
             && !self.flush
             && !self.refresh
             && self.prefetch.is_empty()
             && self.book_images.is_empty()
+    }
+
+    /// The online views were left: no request for them any more.
+    pub fn drop_browse(&mut self) {
+        self.browse = None;
     }
 
     pub fn drop_prefetch(&mut self) {

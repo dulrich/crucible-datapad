@@ -46,6 +46,7 @@ fn bed(tag: &str, slow: bool) -> Bed {
         // the public feeds carry no token
         assert!(head.contains("Authorization: Bearer s3cret") || line.contains("/api/"));
         let (status, len) = match () {
+            _ if slow && line.contains("/books/list") => ("200 OK", 100_000),
             _ if line.contains("/books/") || line.contains("/gone/") => ("404 Not Found", 2),
             _ if slow => ("200 OK", 100_000),
             _ => ("200 OK", 2),
@@ -222,13 +223,15 @@ fn without_the_block_calls_are_plain_tcp() {
 fn each_window_handshakes_once_and_starts_with_a_write_or_a_read() {
     let b = bed("windows", false);
     let outbox = b.outbox(&["gone", "m"]);
-    let (h, _rx) = worker(b.inside(), &outbox);
+    // One `cc.db` row, so the refresh has an id to look up.
+    let rows = Arc::new(Mutex::new(Some(vec!["x".to_string()])));
+    let (h, _rx) = worker(b.inside().with_shelf_ids(rows), &outbox);
     run_window(&h, vec![Job::Refresh]);
     let hits = std::mem::take(&mut *lock(&b.hits));
     assert_eq!(hits[0], "POST /reading/gone/read HTTP/1.1");
     assert_eq!(hits[1], "POST /reading/m/read HTTP/1.1");
     assert_eq!(hits[2], "GET /api/w HTTP/1.1");
-    assert_eq!(hits.len(), 8, "2 writes, 5 feeds, the books index");
+    assert_eq!(hits.len(), 8, "2 writes, 5 feeds, the books lookup");
     assert!(!lock(&outbox).pending(), "sent, or gone by the 404");
     assert_eq!(b.handshakes(), 1);
     run_window(&h, vec![Job::Fetch("a".into())]);
@@ -306,4 +309,19 @@ fn a_stop_ends_a_slow_body() {
         stops_within_a_second(&b, writes, || !lock(&b.hits).is_empty());
         assert_eq!(lock(&b.hits).len(), 1, "nothing was sent after the stop");
     }
+}
+
+#[test]
+fn a_stop_ends_a_list_request() {
+    let b = bed("stoplist", true);
+    let outbox = b.outbox(&[]);
+    let (mut h, _rx) = worker(b.inside(), &outbox);
+    h.enqueue(Job::Browse(feeds::models::BookListQuery::default()));
+    wait_for("the call", || !lock(&b.hits).is_empty());
+    std::thread::sleep(ms(100));
+    let t0 = Instant::now();
+    h.shutdown();
+    assert!(t0.elapsed() < ms(1000), "{:?}", t0.elapsed());
+    let hits = lock(&b.hits);
+    assert!(hits[0].contains("/books/list"), "{hits:?}");
 }

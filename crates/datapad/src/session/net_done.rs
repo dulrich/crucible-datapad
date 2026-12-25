@@ -104,8 +104,15 @@ impl Session {
                     logf!("item {id}: fetch failed");
                 }
             }
+            NetDone::BookList { query, result } => {
+                if self.take_list(query, result) && !away {
+                    req.draws.push(whole);
+                }
+            }
             NetDone::BookOpened { id, ok } => {
                 logf!("book {id}: open job done ok={ok}");
+                // A browsed book's open writes its entry into the index.
+                self.rejoin();
                 if self.pending_book.as_deref() == Some(id.as_str()) {
                     self.pending_book = None;
                     let loaded = if ok { self.store.load_book(&id) } else { None };
@@ -113,7 +120,11 @@ impl Session {
                         Some((book, rev))
                             if matches!(
                                 self.view,
-                                View::Dashboard | View::Index { .. } | View::Search { .. }
+                                View::Dashboard
+                                    | View::Index { .. }
+                                    | View::Search { .. }
+                                    | View::Shelf { .. }
+                                    | View::Browse { .. }
                             ) =>
                         {
                             if self.start_book(book, rev) {
@@ -124,7 +135,13 @@ impl Session {
                             }
                         }
                         Some(_) => {}
-                        None => logf!("book {id}: open failed; staying on the Bookshelf"),
+                        None => {
+                            logf!("book {id}: open failed; staying on the Bookshelf");
+                            // Clear the row's busy state.
+                            if !away && matches!(self.view, View::Browse { .. }) {
+                                req.draws.push(whole);
+                            }
+                        }
                     }
                 } else if !away && self.refresh_images() {
                     req.draws.push(whole);
@@ -135,6 +152,7 @@ impl Session {
                 let shelf = matches!(
                     self.view,
                     View::Dashboard
+                        | View::Shelf { .. }
                         | View::Index {
                             queue: QueueId::Bookshelf,
                             ..
@@ -145,6 +163,7 @@ impl Session {
                 }
             }
         }
+        self.sync_browse(&mut req);
         req
     }
 }

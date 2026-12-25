@@ -62,7 +62,7 @@ FROM Entries WHERE p_mimeType IN ('application/x-kfx-ebook','application/x-mobip
 AND coalesce(p_type,'') <> 'Entry:Item:Dictionary' ORDER BY p_lastAccess DESC;";
 
 mod ccdb;
-mod join;
+pub(crate) mod join;
 mod open;
 #[cfg(test)]
 mod test_support;

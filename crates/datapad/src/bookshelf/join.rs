@@ -1,6 +1,6 @@
 //! The Bookshelf join: `cc.db` rows to the exporter index by file stem.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use feeds::models::{BookIndex, BookIndexEntry};
 
@@ -18,7 +18,7 @@ pub struct ShelfRow {
 }
 
 /// File stem: basename without its last extension (a leading dot is not an extension).
-fn stem(path: &str) -> &str {
+pub(crate) fn stem(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     match name.rfind('.') {
         Some(i) if i > 0 => &name[..i],
@@ -27,27 +27,29 @@ fn stem(path: &str) -> &str {
 }
 
 /// Join the `cc.db` rows to the exporter index by exact (byte) file stem. A matched row carries the
-/// book id (the first row per book claims it); unmatched rows keep `book: None`; index entries
-/// with no row are listed with `path: None`. Order: datapad last-read desc (books with an entry
-/// first, `last_read` is book id -> epoch secs), then `p_lastAccess` desc, then title.
+/// book id (the first row per book claims it); unmatched rows keep `book: None`. A `biblioteca`
+/// entry never matches (its id is not a stem id: a stock document of the same name is another
+/// book). Index entries with no row are listed with `path: None`. Order: datapad last-read desc
+/// (books with an entry first, `last_read` is book id -> epoch secs), then `p_lastAccess` desc,
+/// then title.
 pub fn join(
     cc: &[ui::BookEntry],
     index: &BookIndex,
     last_read: &HashMap<String, u64>,
 ) -> Vec<ShelfRow> {
     let mut by_stem: HashMap<&str, &BookIndexEntry> = HashMap::new();
-    for e in &index.books {
+    for e in index.books.iter().filter(|e| e.collection != "biblioteca") {
         by_stem.entry(e.stem.as_str()).or_insert(e);
     }
-    let mut claimed: Vec<&str> = Vec::new();
+    let mut claimed: HashSet<&str> = HashSet::new();
     let mut rows: Vec<ShelfRow> = Vec::new();
     for b in cc {
         let m = by_stem
             .get(stem(&b.path))
             .copied()
-            .filter(|e| !claimed.contains(&e.id.as_str()));
+            .filter(|e| !claimed.contains(e.id.as_str()));
         if let Some(e) = m {
-            claimed.push(e.id.as_str());
+            claimed.insert(e.id.as_str());
         }
         rows.push(ShelfRow {
             title: b.title.clone(),
@@ -59,8 +61,7 @@ pub fn join(
         });
     }
     for e in &index.books {
-        if !claimed.contains(&e.id.as_str()) {
-            claimed.push(e.id.as_str());
+        if claimed.insert(e.id.as_str()) {
             rows.push(ShelfRow {
                 title: e.title.clone(),
                 author: e.author.clone(),
@@ -137,6 +138,22 @@ mod tests {
         assert_eq!(stem("/a/b/c.d.kfx"), "c.d");
         assert_eq!(stem("/a/.hid"), ".hid");
         assert_eq!(stem("/a/noext"), "noext");
+    }
+
+    #[test]
+    fn a_biblioteca_entry_is_not_the_stock_document_of_its_stem() {
+        let c = cc(&[("/mnt/us/documents/Same_B1.kfx", "Stock", 1, 0)]);
+        let mut index = idx(&[("lib", "Library", "Same_B1", "r")]);
+        index.books[0].collection = "biblioteca".into();
+        let out = join(&c, &index, &HashMap::new());
+        let got: Vec<(&str, Option<&str>, bool)> = out
+            .iter()
+            .map(|r| (r.title.as_str(), r.book.as_deref(), r.path.is_some()))
+            .collect();
+        assert_eq!(
+            got,
+            [("Stock", None, true), ("Library", Some("lib"), false)]
+        );
     }
 
     #[test]

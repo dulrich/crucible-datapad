@@ -14,10 +14,18 @@ book-page-landscape body=adf0153c7d24027a
 book-page-noteref body=863b9f003515798f
 book-page-shown strip=e1edf34dfc30f8b7 body=66b24a6e2d125802
 book-page-shown-landscape strip=c461751e3c4c5dba body=ef4c360ec2870ab2
-bookshelf-index strip=2193ed6c8bb71307 body=4dd8363a15c25c58
-bookshelf-index-converted strip=2193ed6c8bb71307 body=4dd8363a15c25c58
-bookshelf-index-empty strip=d9d5bb33375f8788 body=719190c6b12cc7bc
-bookshelf-index-landscape strip=77963608135020c6 body=f028992bb4b53de8
+bookshelf-index strip=f371c11f286455fa body=4dd8363a15c25c58
+bookshelf-index-converted strip=f371c11f286455fa body=4dd8363a15c25c58
+bookshelf-index-empty strip=2b2cd49228812773 body=719190c6b12cc7bc
+bookshelf-index-landscape strip=d9474fa4e364861b body=f028992bb4b53de8
+browse-connecting strip=ac99225ffdd8840e body=743f22d156f77151
+browse-connecting-landscape strip=4eba963e02e6b40b body=69e15727e3210c09
+browse-error strip=ac99225ffdd8840e body=05da5febe531a743
+browse-error-landscape strip=4eba963e02e6b40b body=ae658dd88aa099ca
+browse-letters strip=ac99225ffdd8840e body=f5f9d38344495c37
+browse-letters-landscape strip=4eba963e02e6b40b body=e3e63c376ac6f77f
+browse-rows strip=5da22507639280b1 body=9ebc02f9a31f1589
+browse-rows-landscape strip=091236cd129ac084 body=23263b979a9bff9a
 dashboard-astro-missing strip=0e4b09e97b0e9074 body=0a9760b7133d42e2
 dashboard-astro-missing-landscape strip=0e55de242b1e026a body=797296373233c8bb
 dashboard-astro-partial strip=0e4b09e97b0e9074 body=d057a445561dad0f
@@ -90,19 +98,21 @@ reading-item-shown-short-title strip=b388e56cce6087af body=30d642435c25bb95
 reading-item-shown-short-title-landscape strip=fb09620be470fa1a body=58d96c44fc564623
 reading-item-small body=447d15965e3dcdc8
 reading-item-small-landscape body=ffa4ed36d81e9174
-search-empty strip=70a0d97f099efbb3 body=25e9ec4b1f68d636
-search-empty-landscape strip=35fbf563cc6cb98a body=965340e4f1394c72
-search-no-match strip=70a0d97f099efbb3 body=bc3ddf4f2d4fa53d
-search-no-match-landscape strip=35fbf563cc6cb98a body=3e23ffe8141fe785
-search-results strip=8fa3b8ce5714e7c5 body=afbd0a6694d90341
-search-results-landscape strip=829856d24a6d752c body=a6090d2caf4af22a
-search-results-p2 strip=8fa3b8ce5714e7c5 body=d86a5fd698f7b8c0
+search-empty strip=70a0d97f099efbb3 body=f08eafa23be52ea7
+search-empty-landscape strip=35fbf563cc6cb98a body=6a6bd43b93cb8397
+search-no-match strip=70a0d97f099efbb3 body=400b4b33f5785e88
+search-no-match-landscape strip=35fbf563cc6cb98a body=bf2ff3de42b5f844
+search-results strip=8fa3b8ce5714e7c5 body=84cd97bb2b4ff3c4
+search-results-landscape strip=829856d24a6d752c body=841715dd55f6ae1f
+search-results-p2 strip=8fa3b8ce5714e7c5 body=8350c4ad446f7481
 settings-away body=b85864ce7fdf1f85
 settings-away-landscape body=89d72c253632e99b
 settings-reading body=2a175651a5ebb288
 settings-reading-landscape body=0cfc2766fbe504cc
 settings-system body=c4184d1fcc97ddce
 settings-system-landscape body=f4bced8879b28090
+shelf strip=e5c7fca448652bd1 body=babc735b2b51d928
+shelf-landscape strip=8a06a1a73440825e body=7c3e197a69d14b7d
 toc-index body=7b933e076747bd7d
 toc-index-empty body=0f75e30c4f9e0a7a
 toc-index-page2 body=d00498542a17c14a

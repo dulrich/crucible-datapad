@@ -11,7 +11,7 @@ use ui::{QueueId, Target};
 fn list_forward(s: &mut Session, queue: QueueId, n: usize, now: Instant, wall: u64) {
     s.queue_tab = queue;
     s.view = View::Dashboard;
-    s.on_tap(Some(&Target::Queue(queue)), now, wall, no_drain);
+    open_list(s, queue, now, wall);
     s.render(wall);
     for _ in 0..n {
         s.on_tap(Some(&Target::NextPage), now, wall, no_drain);
@@ -92,12 +92,7 @@ fn list_memo_of_an_unlisted_item_opens_page_one_and_a_stale_row_id_never_moves_t
     s.list_top.push((QueueId::Bookshelf, "x".into()));
     s.view = View::Dashboard;
     s.queue_tab = QueueId::Bookshelf;
-    s.on_tap(
-        Some(&Target::Queue(QueueId::Bookshelf)),
-        now,
-        wall,
-        no_drain,
-    );
+    open_list(s, QueueId::Bookshelf, now, wall);
     assert_eq!(
         s.view,
         View::Index {
@@ -120,12 +115,7 @@ fn bookshelf_reopens_on_its_last_viewed_page_clamped_to_the_page_count() {
     assert_eq!(s.view.page(), 2);
     s.on_tap(Some(&Target::Home), now, wall, no_drain);
     assert_eq!(s.view, View::Dashboard);
-    s.on_tap(
-        Some(&Target::Queue(QueueId::Bookshelf)),
-        now,
-        wall,
-        no_drain,
-    );
+    open_list(s, QueueId::Bookshelf, now, wall);
     assert_eq!(
         s.view,
         View::Index {
@@ -136,12 +126,7 @@ fn bookshelf_reopens_on_its_last_viewed_page_clamped_to_the_page_count() {
     // The memo is the page, so a shorter shelf clamps it on the render.
     s.shelf_page = 900;
     s.view = View::Dashboard;
-    s.on_tap(
-        Some(&Target::Queue(QueueId::Bookshelf)),
-        now,
-        wall,
-        no_drain,
-    );
+    open_list(s, QueueId::Bookshelf, now, wall);
     s.render(wall);
     assert_eq!(s.view.page(), pages - 1);
     assert_eq!(s.shelf_page, pages - 1);

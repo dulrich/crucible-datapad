@@ -534,14 +534,15 @@ fn magnifier_opens_search_on_the_dashboard_and_every_list() {
             }
         }
         // a list's page label opens search too
-        for fr in [&list, &shelf] {
+        // The Bookshelf list's strip also has the `list` button, so its label starts further in.
+        for (fr, x) in [(&list, 170), (&shelf, 230)] {
             let hits = fr
                 .targets
                 .iter()
                 .filter(|(_, t)| *t == Target::Search)
                 .count();
             assert_eq!(hits, 2, "magnifier plus page label");
-            assert_eq!(hit_test(fr, 130 + 40, 76), Some(Target::Search));
+            assert_eq!(hit_test(fr, x, 76), Some(Target::Search));
         }
     }
 }

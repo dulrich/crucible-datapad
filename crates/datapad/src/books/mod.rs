@@ -2,7 +2,8 @@
 //!
 //! Layout (`root` = [`BOOKS_DIR`]; tests use temp dirs):
 //! ```text
-//! books/index.json              cached BookIndex (OPF metadata of every exporter book)
+//! books/index.json              local BookIndex (lookup answers for the rows and stored books)
+//! books/collections.json        cached BookCollections
 //! books/index.stale             marker: a pinned rev answered 404, the index must be re-read
 //! books/lru.json                { "<book id>": last-use epoch secs } (the eviction order)
 //! books/<id>/current            small file naming the complete rev (written last)
@@ -36,12 +37,15 @@
 //! just opened and never the pinned book. A book's superseded revs are deleted once its new rev is
 //! current (the pinned rev stays until a later swap).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use feeds::cache::{now_secs, write_atomic};
-use feeds::models::{valid_item_id, BlockKind, Book, BookIndex, BookSection};
+use feeds::models::{
+    book_lookup_path, valid_item_id, BlockKind, Book, BookCollections, BookIndex, BookIndexEntry,
+    BookSection, BOOK_COLLECTIONS_PATH, BOOK_LOOKUP_MAX,
+};
 
 use crate::logf;
 
@@ -65,6 +69,8 @@ use gate::{in_use, lru_lock, step};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GetErr {
     NotFound,
+    /// 503: the exporter's first scan is still running.
+    Unavailable,
     Other(String),
 }
 
@@ -115,6 +121,52 @@ enum Txn {
     /// A member answered 404: the index's rev is no longer served.
     Stale,
     Failed(String),
+}
+
+// ---- the index lookup ----
+
+/// The ids a refresh asks for, each once, sorted: the rows (`None` = the present index's ids)
+/// and the stored books.
+fn wanted_ids(rows: Option<&[String]>, old: &BookIndex, stored: &[String]) -> Vec<String> {
+    let mut ids: BTreeSet<String> = match rows {
+        Some(r) => r.iter().cloned().collect(),
+        None => old.books.iter().map(|b| b.id.clone()).collect(),
+    };
+    ids.extend(stored.iter().cloned());
+    ids.into_iter().collect()
+}
+
+/// The new index: the answers, plus the old entry of every stored book they leave out.
+fn merge_index(answers: Vec<BookIndexEntry>, old: BookIndex, stored: &[String]) -> BookIndex {
+    let mut books = answers;
+    let seen: HashSet<String> = books.iter().map(|b| b.id.clone()).collect();
+    books.extend(
+        old.books
+            .into_iter()
+            .filter(|b| stored.contains(&b.id) && !seen.contains(&b.id)),
+    );
+    BookIndex { books }
+}
+
+/// One lookup request (1 to [`BOOK_LOOKUP_MAX`] ids); `None` on a stop, error or malformed body.
+fn lookup(ids: &[String], get: Get, stop: &AtomicBool) -> Option<Vec<BookIndexEntry>> {
+    if stop.load(Ordering::SeqCst) {
+        return None;
+    }
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    match get(&book_lookup_path(&refs)) {
+        Ok(b) => match serde_json::from_slice::<BookIndex>(&b) {
+            Ok(idx) => Some(idx.books),
+            Err(_) => {
+                logf!("books: lookup: malformed; keeping the previous index");
+                None
+            }
+        },
+        Err(e) => {
+            logf!("books: lookup: {e:?}; keeping the previous index");
+            None
+        }
+    }
 }
 
 // ---- the store ----
@@ -238,42 +290,124 @@ impl BookStore {
 
     // ---- the index ----
 
-    /// Fetch `books/index.json` into the store. A 404 or error (an old exporter, no network)
-    /// keeps the previous index; an empty index is valid. `true` = a new index was stored.
-    pub fn refresh_index(&self, get: Get, stop: &AtomicBool) -> bool {
+    /// The cached `collections.json` (`None` = never fetched or unreadable).
+    pub fn load_collections(&self) -> Option<BookCollections> {
+        let s = std::fs::read_to_string(self.root.join("collections.json")).ok()?;
+        serde_json::from_str(&s).ok()
+    }
+
+    /// Ids of the books with a complete rev on disk.
+    fn stored_ids(&self) -> Vec<String> {
+        let Ok(rd) = std::fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        rd.flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|id| {
+                valid_item_id(id)
+                    && self
+                        .current_rev(id)
+                        .is_some_and(|rev| self.is_complete(id, &rev))
+            })
+            .collect()
+    }
+
+    /// Re-read the local index by lookup: the ids of the `cc.db` rows (`rows`; `None` = never
+    /// read, then those of the present index) and of the complete stored books. Every batch must
+    /// succeed: any error, 404, 503, malformed body or stop keeps the previous index. A complete
+    /// stored book the answers leave out keeps its old entry. `true` = a new index was stored; the
+    /// collections are then fetched too (their failure keeps the old file).
+    pub fn refresh_index(&self, rows: Option<&[String]>, get: Get, stop: &AtomicBool) -> bool {
+        let old = self.load_index().unwrap_or_default();
+        let stored = self.stored_ids();
+        let ids = wanted_ids(rows, &old, &stored);
+        let mut answers = Vec::new();
+        for batch in ids.chunks(BOOK_LOOKUP_MAX) {
+            match lookup(batch, get, stop) {
+                Some(mut b) => answers.append(&mut b),
+                None => return false,
+            }
+        }
         if stop.load(Ordering::SeqCst) {
             return false;
         }
-        let body = match get("books/index.json") {
-            Ok(b) => b,
-            Err(e) => {
-                logf!("books: index: {e:?}; keeping the previous one");
-                return false;
-            }
-        };
-        let Ok(idx) = serde_json::from_slice::<BookIndex>(&body) else {
-            logf!("books: index: malformed; keeping the previous one");
+        let idx = merge_index(answers, old, &stored);
+        if let Err(e) = self.write_index(&idx) {
+            logf!("books: index write: {e}");
             return false;
-        };
-        let out = serde_json::to_vec(&idx).unwrap_or_default();
-        let r = step(|| {
+        }
+        logf!("books: index: {} books", idx.books.len());
+        self.refresh_collections(get, stop);
+        true
+    }
+
+    /// Store `idx` and clear the stale mark.
+    fn write_index(&self, idx: &BookIndex) -> Result<(), String> {
+        let out = serde_json::to_vec(idx).unwrap_or_default();
+        step(|| {
             std::fs::create_dir_all(&self.root)?;
             write_atomic(&self.root.join("index.json"), &out)?;
             match std::fs::remove_file(self.root.join("index.stale")) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             }
-        });
-        match r {
-            Ok(()) => {
-                logf!("books: index: {} books", idx.books.len());
-                true
-            }
-            Err(e) => {
-                logf!("books: index write: {e}");
-                false
-            }
+        })
+    }
+
+    fn refresh_collections(&self, get: Get, stop: &AtomicBool) {
+        if stop.load(Ordering::SeqCst) {
+            return;
         }
+        let parsed = get(BOOK_COLLECTIONS_PATH)
+            .map_err(|e| format!("{e:?}"))
+            .and_then(|b| {
+                serde_json::from_slice::<BookCollections>(&b).map_err(|_| "malformed".to_string())
+            });
+        let r = parsed.and_then(|c| {
+            let out = serde_json::to_vec(&c).unwrap_or_default();
+            step(|| {
+                std::fs::create_dir_all(&self.root)?;
+                write_atomic(&self.root.join("collections.json"), &out)
+            })
+        });
+        if let Err(e) = r {
+            logf!("books: collections: {e}; keeping the previous ones");
+        }
+    }
+
+    /// Put `entry` into the local index, replacing the one with its id.
+    pub fn upsert_entry(&self, entry: &BookIndexEntry) -> bool {
+        let mut idx = self.load_index().unwrap_or_default();
+        match idx.books.iter_mut().find(|b| b.id == entry.id) {
+            Some(b) => *b = entry.clone(),
+            None => idx.books.push(entry.clone()),
+        }
+        let out = serde_json::to_vec(&idx).unwrap_or_default();
+        let r = step(|| {
+            std::fs::create_dir_all(&self.root)?;
+            write_atomic(&self.root.join("index.json"), &out)
+        });
+        if let Err(e) = &r {
+            logf!("books: index write: {e}");
+        }
+        r.is_ok()
+    }
+
+    /// A pinned `rev` of `id` answered 404: look up that one book. A new rev replaces its entry
+    /// (and clears the stale mark) and is returned; a left-out id changes nothing.
+    fn lookup_newer(&self, id: &str, rev: &str, get: Get, stop: &AtomicBool) -> Option<String> {
+        let entry = lookup(&[id.to_string()], get, stop)?
+            .into_iter()
+            .find(|b| b.id == id && b.rev != rev)?;
+        if !self.upsert_entry(&entry) {
+            return None;
+        }
+        let stale = self.root.join("index.stale");
+        let _ = step(|| match std::fs::remove_file(&stale) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        });
+        Some(entry.rev)
     }
 
     fn index_rev(&self, id: &str) -> Option<String> {
@@ -295,7 +429,7 @@ impl BookStore {
 
     /// User open of book `id`: make the index's rev complete on disk (staging, then swap). Returns
     /// whether a complete rev is readable afterwards (possibly the old one). Runs inside one
-    /// Wi-Fi window. A 404 on a member re-reads the index once and retries if the rev moved.
+    /// Wi-Fi window. A 404 on a member looks the book up once and retries if the rev moved.
     pub fn open(&self, id: &str, get: Get, stop: &AtomicBool) -> bool {
         self.open_capped(id, get, stop, BOOKS_CAP)
     }
@@ -325,8 +459,8 @@ impl BookStore {
                 }
                 Txn::Stale => {
                     self.mark_stale();
-                    if attempt == 0 && self.refresh_index(get, stop) {
-                        if let Some(r) = self.index_rev(id).filter(|r| *r != rev) {
+                    if attempt == 0 {
+                        if let Some(r) = self.lookup_newer(id, &rev, get, stop) {
                             rev = r;
                             continue;
                         }
@@ -403,6 +537,7 @@ impl BookStore {
             }
             get(&path).map_err(|e| match e {
                 GetErr::NotFound => Txn::Stale,
+                GetErr::Unavailable => Txn::Failed(format!("{path}: unavailable")),
                 GetErr::Other(s) => Txn::Failed(format!("{path}: {s}")),
             })
         };
@@ -594,6 +729,8 @@ mod tests {
         log: RefCell<Vec<String>>,
         /// Answer `Other` for this path.
         fail: Option<String>,
+        /// What the lookup knows (`None` = books are not served: 404).
+        listed: Option<BookIndex>,
     }
 
     impl Fake {
@@ -602,6 +739,7 @@ mod tests {
                 files: HashMap::new(),
                 log: RefCell::new(Vec::new()),
                 fail: None,
+                listed: None,
             }
         }
 
@@ -637,7 +775,7 @@ mod tests {
         }
 
         fn index(&mut self, v: &[(&str, &str, &str, &str)]) {
-            self.put("books/index.json", serde_json::to_string(&idx(v)).unwrap());
+            self.listed = Some(idx(v));
         }
 
         fn get(&self, p: &str) -> Result<Vec<u8>, GetErr> {
@@ -645,14 +783,32 @@ mod tests {
             if self.fail.as_deref() == Some(p) {
                 return Err(GetErr::Other("boom".into()));
             }
+            if let Some(ids) = p.strip_prefix("books/lookup.json?ids=") {
+                let all = self.listed.as_ref().ok_or(GetErr::NotFound)?;
+                let books = ids
+                    .split(',')
+                    .filter_map(|id| all.books.iter().find(|b| b.id == id).cloned())
+                    .collect();
+                return Ok(serde_json::to_vec(&BookIndex { books }).unwrap());
+            }
             self.files.get(p).cloned().ok_or(GetErr::NotFound)
         }
+    }
+
+    /// A refresh with every listed book as a `cc.db` row.
+    fn refresh(s: &BookStore, f: &Fake) -> bool {
+        let rows: Vec<String> = f
+            .listed
+            .iter()
+            .flat_map(|i| i.books.iter().map(|b| b.id.clone()))
+            .collect();
+        s.refresh_index(Some(&rows), &mut |p| f.get(p), &AtomicBool::new(false))
     }
 
     fn setup(tag: &str, f: &Fake) -> (BookStore, PathBuf) {
         let d = tmp(tag);
         let s = BookStore::new(&d);
-        assert!(s.refresh_index(&mut |p| f.get(p), &AtomicBool::new(false)));
+        assert!(refresh(&s, f));
         (s, d)
     }
 
@@ -689,7 +845,7 @@ mod tests {
         assert!(open(&s, &f, "b1"));
         f.book("b1", "r2", &[&[], &[], &[]]);
         f.index(&[("b1", "T", "S", "r2")]);
-        assert!(s.refresh_index(&mut |p| f.get(p), &AtomicBool::new(false)));
+        assert!(refresh(&s, &f));
         f.fail = Some("books/b1/r2/1.json".into());
         assert!(open(&s, &f, "b1"), "the old rev is still readable");
         let (_, rev) = s.load_book("b1").unwrap();
@@ -715,7 +871,7 @@ mod tests {
         set_in_use(Some(("pin".into(), "r1".into())));
         f.book("pin", "r2", &[&[]]);
         f.index(&[("pin", "T", "S", "r2")]);
-        s.refresh_index(&mut |p| f.get(p), &AtomicBool::new(false));
+        refresh(&s, &f);
         assert!(open(&s, &f, "pin"));
         set_in_use(None);
         assert!(d.join("pin/r1").exists() && d.join("pin/r2").exists());
@@ -730,17 +886,26 @@ mod tests {
         let (s, d) = setup("stale", &f);
         // The exporter moved on: sections of r1 vanish after book.json.
         f.files.remove("books/b1/r1/1.json");
-        // The re-read inside the open fails too (index route gone): the mark stays.
-        f.files.remove("books/index.json");
+        // The lookup inside the open fails too (books not served): the mark stays.
+        f.listed = None;
         assert!(!open(&s, &f, "b1"), "nothing readable");
         assert!(!d.join("b1/.staging-r1").exists());
         assert!(s.index_stale());
-        // A fresh index with the new rev clears the mark; the retry inside open uses it.
+        // The lookup of this one book names the new rev; the retry inside open uses it.
         f.book("b1", "r2", &[&[]]);
         f.index(&[("b1", "T", "S", "r2")]);
+        f.log.borrow_mut().clear();
         assert!(open(&s, &f, "b1"));
         assert_eq!(s.load_book("b1").unwrap().1, "r2");
         assert!(!s.index_stale());
+        let lookups: Vec<String> = f
+            .log
+            .borrow()
+            .iter()
+            .filter(|p| p.contains("lookup"))
+            .cloned()
+            .collect();
+        assert_eq!(lookups, ["books/lookup.json?ids=b1"], "one id");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -750,11 +915,105 @@ mod tests {
         f.index(&[("b1", "T", "S", "r1")]);
         let (s, d) = setup("idx", &f);
         let stop = AtomicBool::new(false);
-        assert!(!s.refresh_index(&mut |_| Err(GetErr::NotFound), &stop));
-        assert!(!s.refresh_index(&mut |_| Ok(b"nope".to_vec()), &stop));
-        assert_eq!(s.load_index().unwrap().books.len(), 1);
-        assert!(s.refresh_index(&mut |_| Ok(b"{\"books\":[]}".to_vec()), &stop));
+        let rows = ["b1".to_string()];
+        for bad in [
+            Err(GetErr::NotFound),
+            Err(GetErr::Unavailable),
+            Ok(b"nope".to_vec()),
+        ] {
+            let r = s.refresh_index(Some(&rows), &mut |_| bad.clone(), &stop);
+            assert!(!r, "{bad:?}");
+            assert_eq!(s.load_index().unwrap().books.len(), 1);
+        }
+        // No ids at all: an empty index, without a lookup.
+        let asked = RefCell::new(Vec::new());
+        assert!(s.refresh_index(
+            Some(&[]),
+            &mut |p| {
+                asked.borrow_mut().push(p.to_string());
+                Err(GetErr::NotFound)
+            },
+            &stop
+        ));
         assert!(s.load_index().unwrap().books.is_empty());
+        assert_eq!(*asked.borrow(), [BOOK_COLLECTIONS_PATH]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lookup_batches_by_64_and_one_failed_batch_keeps_the_old_index() {
+        let d = tmp("batches");
+        let s = BookStore::new(&d);
+        let rows: Vec<String> = (0..130).map(|i| format!("id{i:03}")).collect();
+        let doubled: Vec<String> = rows.iter().chain(&rows).cloned().collect();
+        let sizes = RefCell::new(Vec::new());
+        let stop = AtomicBool::new(false);
+        let answer = |p: &str, fail_at: usize| {
+            let Some(ids) = p.strip_prefix("books/lookup.json?ids=") else {
+                return Err(GetErr::NotFound);
+            };
+            sizes.borrow_mut().push(ids.split(',').count());
+            if sizes.borrow().len() == fail_at {
+                return Err(GetErr::Other("boom".into()));
+            }
+            let books: Vec<(&str, &str, &str, &str)> =
+                ids.split(',').map(|i| (i, "T", i, "r")).collect();
+            Ok(serde_json::to_vec(&idx(&books)).unwrap())
+        };
+        assert!(s.refresh_index(Some(&doubled), &mut |p| answer(p, 0), &stop));
+        assert_eq!(*sizes.borrow(), [64, 64, 2]);
+        assert_eq!(s.load_index().unwrap().books.len(), 130);
+        sizes.borrow_mut().clear();
+        assert!(!s.refresh_index(Some(&rows[..70]), &mut |p| answer(p, 2), &stop));
+        assert_eq!(s.load_index().unwrap().books.len(), 130, "kept");
+        // A `cc.db` never read asks for the ids of the present index.
+        sizes.borrow_mut().clear();
+        assert!(s.refresh_index(None, &mut |p| answer(p, 0), &stop));
+        assert_eq!(*sizes.borrow(), [64, 64, 2]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_stored_book_the_lookup_leaves_out_keeps_its_entry_and_opens() {
+        let mut f = Fake::new();
+        f.book("b1", "r1", &[&[]]);
+        f.index(&[("b1", "T", "S", "r1"), ("gone", "G", "g", "r")]);
+        let (s, d) = setup("kept", &f);
+        assert!(open(&s, &f, "b1"));
+        // The server lost both; only the stored one stays.
+        f.index(&[]);
+        let rows = ["b1".to_string(), "gone".to_string()];
+        let stop = AtomicBool::new(false);
+        assert!(s.refresh_index(Some(&rows), &mut |p| f.get(p), &stop));
+        let ids: Vec<String> = s
+            .load_index()
+            .unwrap()
+            .books
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(ids, ["b1"]);
+        assert!(open(&s, &f, "b1"));
+        // With no row at all the stored book is still asked for.
+        f.log.borrow_mut().clear();
+        assert!(s.refresh_index(Some(&[]), &mut |p| f.get(p), &stop));
+        assert_eq!(f.log.borrow()[0], "books/lookup.json?ids=b1");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn refresh_stores_the_collections_and_keeps_them_on_failure() {
+        let mut f = Fake::new();
+        f.index(&[("b1", "T", "S", "r1")]);
+        f.put(
+            BOOK_COLLECTIONS_PATH,
+            r#"{"collections":[{"name":"series","books":3}]}"#.to_string(),
+        );
+        let (s, d) = setup("collections", &f);
+        assert_eq!(s.load_collections().unwrap().collections[0].books, 3);
+        f.files.remove(BOOK_COLLECTIONS_PATH);
+        assert!(refresh(&s, &f), "the job does not fail");
+        assert_eq!(s.load_collections().unwrap().collections.len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 

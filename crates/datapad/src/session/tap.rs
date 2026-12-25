@@ -7,8 +7,10 @@ use crate::event_loop::After;
 use crate::logf;
 use crate::net;
 use crate::sched::Wave;
+use crate::session::shelf::browse_view;
 use crate::session::{Draw, NetCmd, Req, Resume, Session};
 use crate::view::{is_stale, Origin, View};
+use feeds::models::{BookSort, BOOK_QUERY_CHARS};
 use std::time::Instant;
 use ui::{QueueId, Setting, Target};
 
@@ -168,7 +170,7 @@ impl Session {
         // Any tap abandons a pending uncached open (a row tap below may set a new one).
         let abandoned = self.pending.take();
         self.pending_nav = None;
-        self.pending_book = None;
+        let abandoned_book = self.pending_book.take();
         // While the reader controls are shown a page turn is unreachable: it only hides them.
         let hide = Target::HideControls;
         let target = match target {
@@ -195,12 +197,18 @@ impl Session {
                         View::Toc { .. } => self.tap_toc(k),
                         View::Note { .. } => self.tap_note(k),
                         View::Index { .. } | View::Settings { .. } => self.tap_paged(k),
+                        View::Shelf { .. } => self.tap_shelf(k),
+                        View::Browse { .. } => self.tap_browse(k),
                     }
                 }
             },
             None => Redraw::None,
         };
-        if redraw == Redraw::None && abandoned.is_some() && self.pending.is_none() {
+        let abandoned_row = abandoned.is_some() && self.pending.is_none()
+            || abandoned_book.is_some()
+                && self.pending_book.is_none()
+                && matches!(self.view, View::Browse { .. });
+        if redraw == Redraw::None && abandoned_row {
             redraw = Redraw::NAV; // clear the abandoned row's busy state
         }
         if matches!(self.view, View::Book { .. }) {
@@ -218,6 +226,7 @@ impl Session {
         }
         // Home onto the dashboard (a list, an item or a book: every path lands here): on power, refresh
         // when stale. The dashboard is redrawn whole anyway, so no Busy partial is requested.
+        self.sync_browse(&mut req);
         if home && matches!(self.view, View::Dashboard) {
             let whole = req.draws.iter().any(|d| matches!(d, Draw::Whole { .. }));
             self.home_landed(now, &mut req, whole);
@@ -261,14 +270,27 @@ impl Session {
             }
             Target::SettingsTab(_) => Redraw::None,
             Target::Rotate => Redraw::nav(Some(self.rotate())),
-            // The strip's magnifier (dashboard) or a list's page label opens search.
-            Target::Search if matches!(self.view, View::Dashboard | View::Index { .. }) => {
-                self.open_search(self.view.clone());
+            // The strip's magnifier (dashboard) or a list's page label opens search. From an
+            // online list the search returns to the Shelf, so views never nest without bound.
+            Target::Search
+                if matches!(
+                    self.view,
+                    View::Dashboard | View::Index { .. } | View::Shelf { .. } | View::Browse { .. }
+                ) =>
+            {
+                let from = match &self.view {
+                    View::Browse { .. } => View::Shelf { page: 0 },
+                    v => v.clone(),
+                };
+                self.open_search(from);
                 Redraw::NAV
             }
             Target::Set(s) => Redraw::nav(self.apply(*s)),
             Target::ReadingRow(id) => Redraw::nav(self.open_row(id, req)),
-            Target::OpenBook(id) => Redraw::nav(self.open_book(id, req)),
+            // A browsed row opens through its list entry ([`Session::tap_browse`]).
+            Target::OpenBook(id) if !matches!(self.view, View::Browse { .. }) => {
+                Redraw::nav(self.open_book(id, req))
+            }
             Target::Book(path) => {
                 // The event loop ends the session; `run` opens the book after the restore.
                 logf!("bookshelf: open requested {path}");
@@ -355,20 +377,17 @@ impl Session {
             // The selected tab (or its "open list" affordance) opens the list.
             if *q == QueueId::Bookshelf {
                 self.request_shelf();
+                self.go(View::Shelf { page: 0 });
+                return Redraw::NAV;
             }
             // A reading queue reopens on the page of its last-viewed top row (layout only);
-            // an unlisted or absent memo lands on page 1. The Bookshelf reopens on its
-            // last-viewed page number (the render clamps it to the page count).
+            // an unlisted or absent memo lands on page 1.
             let memo = self
                 .list_top
                 .iter()
                 .find(|(m, _)| m == q)
                 .map(|(_, id)| id.clone());
-            let page = match memo {
-                Some(id) if *q != QueueId::Bookshelf => self.index_page_of(*q, &id, 0, now),
-                _ if *q == QueueId::Bookshelf => self.shelf_page,
-                _ => 0,
-            };
+            let page = memo.map_or(0, |id| self.index_page_of(*q, &id, 0, now));
             self.go(View::Index { queue: *q, page });
         } else {
             self.queue_tab = *q;
@@ -399,7 +418,104 @@ impl Session {
             self.view.set_page(p);
             return Redraw::Search;
         }
+        if *t == Target::SearchLibrary {
+            return self.search_library();
+        }
         self.tap_navigate(t)
+    }
+
+    /// The Library key: the typed query on the exporter (nothing is sent for a blank one).
+    fn search_library(&mut self) -> Redraw {
+        let View::Search { query, .. } = &self.view else {
+            return Redraw::None;
+        };
+        if query.trim().is_empty() {
+            return Redraw::None;
+        }
+        let q: String = query.chars().take(BOOK_QUERY_CHARS).collect();
+        self.go(browse_view(None, q, self.view.clone()));
+        Redraw::NAV
+    }
+
+    /// The Shelf: the local list, or an online list.
+    fn tap_shelf<D: Drain>(&mut self, k: Tap<'_, D>) -> Redraw {
+        match k.t {
+            Target::LocalBooks => self.go(View::Index {
+                queue: QueueId::Bookshelf,
+                page: self.shelf_page,
+            }),
+            Target::Collection(c) => {
+                self.go(browse_view(c.clone(), String::new(), self.view.clone()))
+            }
+            _ => return self.tap_paged(k),
+        }
+        Redraw::NAV
+    }
+
+    /// An online list: sort, letters, pages by offset, rows, the error notice.
+    fn tap_browse<D: Drain>(&mut self, k: Tap<'_, D>) -> Redraw {
+        match k.t {
+            Target::OpenBook(id) => Redraw::nav(self.open_browsed(id, k.req)),
+            Target::Sort(i) => {
+                let to = if *i == 0 {
+                    BookSort::Author
+                } else {
+                    BookSort::Title
+                };
+                match &mut self.view {
+                    View::Browse {
+                        sort,
+                        offset,
+                        letters,
+                        ..
+                    } if *sort != to => {
+                        (*sort, *offset, *letters) = (to, 0, false);
+                        Redraw::NAV
+                    }
+                    _ => Redraw::None,
+                }
+            }
+            Target::Letters => match &mut self.view {
+                View::Browse { letters, .. } => {
+                    *letters = !*letters;
+                    Redraw::NAV
+                }
+                _ => Redraw::None,
+            },
+            Target::Letter(c) => {
+                let to = self.letter_offset(*c);
+                match (to, &mut self.view) {
+                    (
+                        Some(to),
+                        View::Browse {
+                            offset, letters, ..
+                        },
+                    ) => {
+                        (*offset, *letters) = (to, false);
+                        Redraw::NAV
+                    }
+                    _ => Redraw::None,
+                }
+            }
+            Target::Retry => {
+                self.browse.retry();
+                Redraw::NAV
+            }
+            Target::PrevPage | Target::NextPage => {
+                if is_stale(self.turn_quiet, k.t_down) {
+                    logf!("page turn: dropped (touched during redraw)");
+                    return Redraw::None;
+                }
+                if !self.turn_browse(*k.t == Target::NextPage) {
+                    return Redraw::None;
+                }
+                Redraw::Whole {
+                    wave: self.policy.page_turn(),
+                    turned: true,
+                }
+            }
+            _ => self.tap_navigate(k.t),
+        }
     }
 
     /// Leave the open item or book for `to`: store its anchor (a book is also closed and the
@@ -435,8 +551,13 @@ impl Session {
             self.back_to_search();
             return Redraw::NAV;
         }
+        if origin == Origin::Browse {
+            let to = self.browse.last.clone();
+            self.go(to.unwrap_or(View::Shelf { page: 0 }));
+            return Redraw::NAV;
+        }
         let page = match (to, origin, is_book) {
-            (Leave::Back, Origin::Dashboard | Origin::Search, _) => {
+            (Leave::Back, Origin::Dashboard | Origin::Search | Origin::Browse, _) => {
                 self.go(View::Dashboard);
                 return Redraw::NAV;
             }
@@ -447,7 +568,7 @@ impl Session {
             (_, _, true) => {
                 ui::bookshelf_index_page_of(&self.fonts, &self.books, self.orientation, &id)
                     .unwrap_or_else(|| match origin {
-                        Origin::Dashboard | Origin::Search => 0,
+                        Origin::Dashboard | Origin::Search | Origin::Browse => 0,
                         Origin::Index(p) => {
                             p.min(self.index_frame(QueueId::Bookshelf, 0, 0).pages.max(1) - 1)
                         }
@@ -455,7 +576,7 @@ impl Session {
             }
             (_, _, false) => {
                 let from = match origin {
-                    Origin::Dashboard | Origin::Search => 0,
+                    Origin::Dashboard | Origin::Search | Origin::Browse => 0,
                     Origin::Index(p) => p,
                 };
                 self.list_page_of(queue, &id, from, now)

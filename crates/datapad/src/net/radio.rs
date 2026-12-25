@@ -4,12 +4,22 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use feeds::models::{BookIndexEntry, BookList, BookListQuery};
 use feeds::wifi::{with_wifi, Lipc, RealLipc, WifiError, WifiOpts};
 
 use crate::net::NetHandle;
 use crate::sysops::SystemOps;
 
 // ---- I/O seams ----
+
+/// Why a book list request gave no page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowseErr {
+    /// Everything but the two below, a refused window included.
+    NoConnection,
+    /// The exporter serves no books (404) or its first scan is running (503).
+    NotServed,
+}
 
 /// What one item fetch achieved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +45,7 @@ pub trait Net {
     /// `POST /reading/<id>/read`; `Ok(status)` for any HTTP answer, `Err` for transport failures
     /// and a stop.
     fn post_read(&mut self, id: &str, read: bool, stop: &AtomicBool) -> Result<u16, String>;
-    /// Fetch `/books/index.json` into the book store (an error or 404 keeps the previous index);
+    /// Re-read the local books index by lookup (an error, 404 or 503 keeps the previous one);
     /// `true` = a new index was stored.
     fn refresh_books(&mut self, _stop: &AtomicBool) -> bool {
         false
@@ -43,6 +53,16 @@ pub trait Net {
     /// Open transaction of one book (`books::BookStore::open`); `true` = a complete rev is readable.
     fn open_book(&mut self, _id: &str, _stop: &AtomicBool) -> bool {
         false
+    }
+    /// Put a browsed book's entry into the local index (before its open).
+    fn upsert_book(&mut self, _entry: &BookIndexEntry, _stop: &AtomicBool) {}
+    /// One page of the exporter's book list.
+    fn browse(
+        &mut self,
+        _query: &BookListQuery,
+        _stop: &AtomicBool,
+    ) -> Result<BookList, BrowseErr> {
+        Err(BrowseErr::NoConnection)
     }
     /// Images of `section` and the next one into the complete rev `rev`.
     fn book_images(&mut self, _id: &str, _rev: &str, _section: u32, _stop: &AtomicBool) {}
@@ -187,6 +207,11 @@ pub enum NetDone {
     Fetched { id: String, ok: bool },
     /// A `Job::BookOpen` finished; `ok` = a complete rev is readable (possibly the old one).
     BookOpened { id: String, ok: bool },
+    /// A `Job::Browse` finished (or its window was refused).
+    BookList {
+        query: BookListQuery,
+        result: Result<BookList, BrowseErr>,
+    },
     /// A Refresh stored a new books index.
     BookIndex,
 }

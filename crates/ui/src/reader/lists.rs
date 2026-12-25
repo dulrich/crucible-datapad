@@ -26,7 +26,11 @@ pub(super) enum Blank<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum ListHead {
     Back,
-    Strip { light: u8 },
+    /// `list`: the strip's left side is `home | list` (the local Bookshelf list).
+    Strip {
+        light: u8,
+        list: bool,
+    },
 }
 
 /// Draw rows `range` of `heights` from `y0`, one per `row(canvas, k, y)` call, each row's hit rect
@@ -74,9 +78,13 @@ pub(super) fn paged_list(
     let (mut front, mut back) = (Vec::new(), Vec::new());
     match head {
         ListHead::Back => back.push(back_header(&mut c, header)),
-        ListHead::Strip { light } => {
+        ListHead::Strip { light, list } => {
             let strip = Strip {
-                left: StripLeft::Home,
+                left: if list {
+                    StripLeft::HomeList
+                } else {
+                    StripLeft::Home
+                },
                 slots: &[Slot::Search],
             };
             let d = top_strip(&mut c.s, fonts, orientation, light, strip);
@@ -231,7 +239,7 @@ pub(super) fn index_frame(
     header: &str,
     rows_in: &[IdxRow],
     page: usize,
-    light: u8,
+    head: ListHead,
     blank: Blank,
 ) -> Frame {
     let g = Geo::new(orientation);
@@ -247,7 +255,7 @@ pub(super) fn index_frame(
         header,
         &heights,
         page,
-        ListHead::Strip { light },
+        head,
         blank,
         |c, g, k, y| {
             let (e, lines, row_h) = (&rows_in[k], &titles[k], heights[k]);
@@ -382,7 +390,8 @@ pub fn reading_index(
         Feed::Missing(_) => Blank::Unavailable(feed.reason()),
         _ => Blank::Left("queue empty"),
     };
-    index_frame(fonts, orientation, &header, &rows, page, light, blank)
+    let head = ListHead::Strip { light, list: false };
+    index_frame(fonts, orientation, &header, &rows, page, head, blank)
 }
 
 /// The [`bookshelf_index`] page that lists the book with converted-book id `id`, from layout
@@ -438,7 +447,7 @@ pub fn bookshelf_index(
         &header,
         &rows,
         page,
-        light,
+        ListHead::Strip { light, list: true },
         Blank::Centre(note.unwrap_or("No books found")),
     )
 }

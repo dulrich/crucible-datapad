@@ -317,6 +317,15 @@ pub(super) fn book_session(tag: &str) -> (T, PathBuf) {
     (t, root)
 }
 
+/// A dashboard tap on `q`'s selected tab, and on through the Shelf to the local list when `q` is
+/// the Bookshelf.
+pub(super) fn open_list(s: &mut Session, q: QueueId, now: Instant, wall: u64) {
+    s.on_tap(Some(&Target::Queue(q)), now, wall, no_drain);
+    if matches!(s.view, View::Shelf { .. }) {
+        s.on_tap(Some(&Target::LocalBooks), now, wall, no_drain);
+    }
+}
+
 pub(super) fn shelf(s: &mut Session) {
     s.view = View::Index {
         queue: QueueId::Bookshelf,

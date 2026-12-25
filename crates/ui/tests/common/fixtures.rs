@@ -1,6 +1,8 @@
 //! The fixture table: every golden frame by name, with the `-landscape` twins generated.
 
 use super::*;
+use feeds::models::BookCollection;
+use ui::{BrowseBody, BrowseInput, BrowseRow};
 
 /// The orientations a fixture row renders. `Both` renders the builder in portrait under `name` and
 /// in landscape under `name-landscape`; `Portrait` and `Landscape` render one frame under `name`
@@ -453,8 +455,86 @@ pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
         strip_row("search-no-match", Os::Both, |o| {
             ui::search_view(f, "zzqx", &[], 0, o, 0)
         }),
+        strip_row("shelf", Os::Both, |o| {
+            ui::shelf_index(f, 213, &shelf_collections(), 0, o, 0)
+        }),
+        strip_row("browse-rows", Os::Both, |o| {
+            let rows = browse_rows_fixture(o);
+            browse_frame(f, BrowseBody::Rows(&rows), Some((12_000, 88_323)), o)
+        }),
+        strip_row("browse-connecting", Os::Both, |o| {
+            let body = BrowseBody::Notice {
+                text: "Connecting to the library\u{2026}",
+                retry: false,
+            };
+            browse_frame(f, body, None, o)
+        }),
+        strip_row("browse-error", Os::Both, |o| {
+            let body = BrowseBody::Notice {
+                text: "No connection to the library",
+                retry: true,
+            };
+            browse_frame(f, body, Some((12_000, 88_323)), o)
+        }),
+        strip_row("browse-letters", Os::Both, |o| {
+            let letters: Vec<char> = std::iter::once('#').chain('A'..='Z').collect();
+            browse_frame(f, BrowseBody::Letters(&letters), Some((0, 88_323)), o)
+        }),
     ];
     rows.into_iter()
         .flat_map(|(name, os, strip, build)| expand(name, os, strip, build))
         .collect()
+}
+
+/// Every collection, with counts of one to six digits.
+fn shelf_collections() -> Vec<BookCollection> {
+    [
+        ("standard-ebooks", 1_204),
+        ("kindle", 312),
+        ("classics", 1),
+        ("series", 5_877),
+        ("biblioteca", 79_420),
+        ("unsorted", 46),
+    ]
+    .into_iter()
+    .map(|(name, books)| BookCollection {
+        name: name.into(),
+        books,
+    })
+    .collect()
+}
+
+/// A full page of online rows: a long title, a long author line and a busy row.
+fn browse_rows_fixture(o: Orientation) -> Vec<BrowseRow> {
+    (0..ui::browse_rows(o))
+        .map(|i| BrowseRow {
+            id: format!("on{i}"),
+            title: match i {
+                0 => "An extraordinarily long title that must wrap across two lines and then be cut off with an ellipsis because it goes on and on".into(),
+                _ => format!("Online book number {i}"),
+            },
+            meta: match i {
+                1 => "An Author With A Very Long Name, Another Author With A Longer Name Still \u{b7} Standard Ebooks".into(),
+                _ => "Ursula K. Le Guin \u{b7} Classics".into(),
+            },
+            busy: i == 2,
+        })
+        .collect()
+}
+
+fn browse_frame(
+    f: &Fonts,
+    body: BrowseBody,
+    range: Option<(u32, u32)>,
+    orientation: Orientation,
+) -> Frame {
+    let input = BrowseInput {
+        title: "All books",
+        sort: 0,
+        letters: range.is_some(),
+        range,
+        body,
+        light: 0,
+    };
+    ui::browse(f, &input, orientation)
 }

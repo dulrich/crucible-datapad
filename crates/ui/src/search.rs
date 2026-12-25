@@ -1,7 +1,8 @@
 //! The search view: the shared top strip (`home` and the title), a query line with a cursor and a
 //! pager, a paged results list drawn with the list rows, and the on-screen keyboard (a-z, 0-9,
-//! space, backspace, clear). Pure: the device filters its rows with [`search_match`], builds
-//! [`SearchRow`]s and draws [`search_view`]; a keystroke redraws only [`search_rects`].
+//! space, backspace, clear, and `Library` to search the exporter). Pure: the device filters its
+//! rows with [`search_match`], builds [`SearchRow`]s and draws [`search_view`]; a keystroke
+//! redraws only [`search_rects`].
 
 use crate::canvas::Canvas;
 use crate::controls::outline_button;
@@ -193,7 +194,7 @@ pub fn search_rects(orientation: Orientation) -> [Rect; 2] {
 }
 
 /// The keys of an orientation with their rects and targets, in drawing order: the digit and
-/// letter rows, then `Clear`, the space bar and backspace.
+/// letter rows, then `Clear`, the space bar, `Library` and backspace.
 fn keys(g: &Geo) -> Vec<(Rect, Target, String)> {
     let mut out = Vec::new();
     let mut y = g.kb_top;
@@ -212,7 +213,8 @@ fn keys(g: &Geo) -> Vec<(Rect, Target, String)> {
     }
     let cell = |c0: i32, n: i32| Rect::new(g.col_x(2 * c0), y, g.span(n) as u32, g.key_h as u32);
     out.push((cell(0, 2), Target::KeyClear, "clear".to_string()));
-    out.push((cell(2, 6), Target::Key(' '), "space".to_string()));
+    out.push((cell(2, 4), Target::Key(' '), "space".to_string()));
+    out.push((cell(6, 2), Target::SearchLibrary, "Library".to_string()));
     out.push((cell(8, 2), Target::KeyBackspace, "del".to_string()));
     out
 }
@@ -233,9 +235,9 @@ fn visible_query(fonts: &Fonts, q: &str, max_w: i32) -> String {
 /// selected light segment), the query line with a cursor and a pager, the page `page` of `rows`,
 /// and the keyboard. An empty (or all-space) query draws a hint and no rows, whatever `rows` holds;
 /// a query with no rows says `no matches`. Targets: the strip's, every key (`Key(char)` for a-z,
-/// 0-9 and space; `KeyBackspace`, `KeyClear`), `PrevPage` / `NextPage` where a page exists, and
-/// one row target per shown result (`SearchRow::target`). `Frame::pages` is the page count and
-/// `Frame::dynamic` is [`search_rects`].
+/// 0-9 and space; `KeyBackspace`, `KeyClear`, `SearchLibrary`), `PrevPage` / `NextPage` where a
+/// page exists, and one row target per shown result (`SearchRow::target`). `Frame::pages` is the
+/// page count and `Frame::dynamic` is [`search_rects`].
 pub fn search_view(
     fonts: &Fonts,
     query: &str,

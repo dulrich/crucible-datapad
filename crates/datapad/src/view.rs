@@ -3,6 +3,7 @@
 
 use std::time::Instant;
 
+use feeds::models::BookSort;
 use ui::{Frame, QueueId, ReadingItem, SettingsTab, Target};
 
 use crate::coalesce;
@@ -18,6 +19,8 @@ pub enum Origin {
     /// The search view: Back and `list` return to it at the query and page the session keeps
     /// (`Session::search`), so it carries nothing itself.
     Search,
+    /// An online book list: Back and `list` return to the Browse view the session keeps.
+    Browse,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +72,21 @@ pub enum View {
         page: usize,
         from: Box<View>,
     },
+    /// The Bookshelf's first page: the local books, all books and the collections (offline).
+    Shelf {
+        page: usize,
+    },
+    /// A list of the exporter's books (online): `collection` (`None` = all) and `q` filter it,
+    /// `offset` is the list offset of the top row, `letters` shows the letter page instead of the
+    /// rows, and `from` is where `list` returns (the Shelf, or the search it came from).
+    Browse {
+        collection: Option<String>,
+        sort: BookSort,
+        q: String,
+        offset: u32,
+        letters: bool,
+        from: Box<View>,
+    },
 }
 
 impl View {
@@ -80,8 +98,9 @@ impl View {
             | View::Book { page, .. }
             | View::Toc { page, .. }
             | View::Search { page, .. }
+            | View::Shelf { page }
             | View::Note { page, .. } => *page,
-            View::Dashboard | View::Settings { .. } => 0,
+            View::Dashboard | View::Settings { .. } | View::Browse { .. } => 0,
         }
     }
 
@@ -104,8 +123,9 @@ impl View {
             | View::Book { page, .. }
             | View::Toc { page, .. }
             | View::Search { page, .. }
+            | View::Shelf { page }
             | View::Note { page, .. } => *page = to,
-            View::Dashboard | View::Settings { .. } => {}
+            View::Dashboard | View::Settings { .. } | View::Browse { .. } => {}
         }
     }
 
@@ -119,7 +139,10 @@ impl View {
     /// Reset to page 0 (pagination changes with orientation); sub-views reset the view they
     /// return to.
     pub fn first_page(&mut self) {
-        if let View::Settings { from, .. } | View::Toc { from, .. } | View::Note { from, .. } = self
+        if let View::Settings { from, .. }
+        | View::Toc { from, .. }
+        | View::Note { from, .. }
+        | View::Browse { from, .. } = self
         {
             from.first_page();
         }
@@ -157,7 +180,9 @@ impl View {
                 | View::Index { .. }
                 | View::Item { .. }
                 | View::Book { .. }
-                | View::Search { .. },
+                | View::Search { .. }
+                | View::Shelf { .. }
+                | View::Browse { .. },
                 Target::Settings,
             ) => Some(View::Settings {
                 from: Box::new(self.clone()),
@@ -175,10 +200,20 @@ impl View {
             // The search view's Back returns to where it was opened; Home goes to the dashboard.
             (View::Search { from, .. }, Target::Back) => Some((**from).clone()),
             (View::Search { .. }, Target::Home) => Some(View::Dashboard),
+            (View::Shelf { .. }, Target::Back | Target::Home) => Some(View::Dashboard),
+            (View::Browse { .. }, Target::Home) => Some(View::Dashboard),
+            (View::Browse { from, .. }, Target::List | Target::Back) => Some((**from).clone()),
+            (
+                View::Index {
+                    queue: QueueId::Bookshelf,
+                    ..
+                },
+                Target::List,
+            ) => Some(View::Shelf { page: 0 }),
             // A search origin is resolved by the session (it keeps the query and page).
             (
                 View::Book {
-                    origin: Origin::Search,
+                    origin: Origin::Search | Origin::Browse,
                     ..
                 }
                 | View::Item {
@@ -188,7 +223,7 @@ impl View {
                 Target::Back,
             ) => None,
             (View::Book { origin, .. }, Target::Back) => Some(match origin {
-                Origin::Dashboard | Origin::Search => View::Dashboard,
+                Origin::Dashboard | Origin::Search | Origin::Browse => View::Dashboard,
                 Origin::Index(page) => View::Index {
                     queue: QueueId::Bookshelf,
                     page: *page,
@@ -197,7 +232,7 @@ impl View {
             // `Home` on a list (the strip's home icon) goes to the dashboard like Back.
             (View::Index { .. }, Target::Back | Target::Home) => Some(View::Dashboard),
             (View::Item { origin, queue, .. }, Target::Back) => Some(match origin {
-                Origin::Dashboard | Origin::Search => View::Dashboard,
+                Origin::Dashboard | Origin::Search | Origin::Browse => View::Dashboard,
                 Origin::Index(page) => View::Index {
                     queue: *queue,
                     page: *page,
@@ -209,6 +244,7 @@ impl View {
                 | View::Book { .. }
                 | View::Toc { .. }
                 | View::Search { .. }
+                | View::Shelf { .. }
                 | View::Note { .. },
                 Target::PrevPage | Target::NextPage,
             ) => self.turned_page(target, pages).map(|p| {
@@ -228,6 +264,8 @@ impl View {
                 | View::Book { .. }
                 | View::Toc { .. }
                 | View::Search { .. }
+                | View::Shelf { .. }
+                | View::Browse { .. }
                 | View::Note { .. }
         )
     }

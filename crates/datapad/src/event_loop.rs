@@ -150,6 +150,9 @@ struct Shown {
 
 /// The one place requests take effect: network commands first, then the draws in order.
 fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Shown {
+    // Before the commands: a list request queued by this one must find the hold on, and a view
+    // left must drop the queued request.
+    net.set_browsing(s.browsing());
     for c in req.net {
         match c {
             NetCmd::Refresh => {
@@ -165,6 +168,12 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
             }
             NetCmd::BookImages { id, rev, section } => {
                 net.enqueue(Job::BookImages { id, rev, section });
+            }
+            NetCmd::BookAdd(entry) => {
+                net.enqueue(Job::BookAdd(entry));
+            }
+            NetCmd::Browse(query) => {
+                net.enqueue(Job::Browse(query));
             }
             NetCmd::Prefetch(ids) => prefetch(net, ids),
             NetCmd::OutboxChanged => net.outbox_changed(),
@@ -456,18 +465,6 @@ fn setup(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> Live {
     let fx_tx = Mutex::new(tx.clone());
     let shelf_tx = Arc::new(Mutex::new(tx.clone()));
     let tx = Mutex::new(tx);
-    let net = NetHandle::spawn(
-        DeviceNet::new(
-            cfg.clone(),
-            Cache::new(feeds::cache::DEFAULT_DIR).with_write_guard(lifecycle::writes_allowed),
-        ),
-        RealWifi,
-        Arc::clone(&outbox),
-        linger,
-        move |d| {
-            let _ = net::lock(&tx).send((Instant::now(), Event::Net(d)));
-        },
-    );
     let t0 = Instant::now();
     // B6: the recogniser works in the opened panel's (portrait) pixels.
     let g = disp.fb.inner().geometry();
@@ -495,6 +492,19 @@ fn setup(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> Live {
         },
         outbox,
         state_path(),
+    );
+    let net = NetHandle::spawn(
+        DeviceNet::new(
+            s.cfg.clone(),
+            Cache::new(feeds::cache::DEFAULT_DIR).with_write_guard(lifecycle::writes_allowed),
+        )
+        .with_shelf_ids(Arc::clone(&s.shelf_ids)),
+        RealWifi,
+        Arc::clone(&s.outbox),
+        linger,
+        move |d| {
+            let _ = net::lock(&tx).send((Instant::now(), Event::Net(d)));
+        },
     );
     // The first battery read stays on the main loop; later ones go through the worker.
     s.battery = effects::read_battery(s.ops.as_mut());

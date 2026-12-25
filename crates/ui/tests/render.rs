@@ -926,3 +926,58 @@ fn queue_rows_clear_of_the_footer_button() {
         }
     }
 }
+
+/// The touch targets of the Shelf, the online lists and the search keyboard below the strip. Page
+/// zones and full-width rows are not buttons.
+#[test]
+fn bookshelf_and_search_buttons_are_large_enough_and_apart() {
+    let f = Fonts::embedded();
+    let names = ["shelf", "browse-", "search-"];
+    let (mut frames, mut letters) = (0, 0);
+    for (n, _, fr) in golden_fixtures(&f) {
+        if !names.iter().any(|p| n.starts_with(p)) {
+            continue;
+        }
+        frames += 1;
+        let width = fr.size().0 as i32;
+        let buttons: Vec<_> = fr
+            .targets
+            .iter()
+            .filter(|(r, t)| {
+                r.y >= TOP_STRIP_H
+                    && !matches!(
+                        t,
+                        Target::PrevPage
+                            | Target::NextPage
+                            | Target::LocalBooks
+                            | Target::Collection(_)
+                            | Target::OpenBook(_)
+                            | Target::Book(_)
+                            | Target::ReadingRow(_)
+                    )
+            })
+            .collect();
+        for (i, (r, t)) in buttons.iter().enumerate() {
+            assert!(r.h >= 72, "{n}: {t:?} is {} high", r.h);
+            if matches!(t, Target::Letter(_)) {
+                letters += 1;
+                assert!(r.w >= 80 && r.h >= 80, "{n}: {t:?} is {}x{}", r.w, r.h);
+            }
+            assert!(
+                r.x >= 32 && r.x + r.w as i32 <= width - 32,
+                "{n}: {t:?} in the side margin: x={} w={}",
+                r.x,
+                r.w
+            );
+            for (o, u) in &buttons[i + 1..] {
+                let apart = r.x + r.w as i32 <= o.x
+                    || o.x + o.w as i32 <= r.x
+                    || r.y + r.h as i32 <= o.y
+                    || o.y + o.h as i32 <= r.y;
+                assert!(apart, "{n}: {t:?} overlaps {u:?}");
+            }
+        }
+    }
+    assert!(frames >= 17, "{frames}");
+    assert_eq!(letters, 2 * 27);
+}

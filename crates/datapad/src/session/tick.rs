@@ -108,6 +108,7 @@ impl Session {
             self.sched.screen_changed();
             self.power_run = true;
         }
+        self.sync_browse(&mut req);
         req
     }
 

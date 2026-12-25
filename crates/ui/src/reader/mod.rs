@@ -31,6 +31,7 @@ pub(crate) const TITLE_W: i32 = MEASURE - 32;
 /// Text measure: the portrait content width, kept in landscape so lines stay readable.
 pub(crate) const MEASURE: i32 = crate::WIDTH as i32 - 2 * M;
 
+mod browse;
 mod chrome;
 mod item;
 mod layout;
@@ -38,6 +39,9 @@ mod lists;
 mod panel;
 mod pgm;
 
+pub use browse::{
+    browse, browse_rows, collection_label, shelf_index, BrowseBody, BrowseInput, BrowseRow,
+};
 pub use chrome::BarNav;
 use chrome::*;
 pub(crate) use chrome::{back_rect, pages_of};

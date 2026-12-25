@@ -30,9 +30,10 @@ pub use feeds::models::{
 };
 pub use gauge::BurnStyle;
 pub use reader::{
-    bookshelf_index, bookshelf_index_page_of, note_page, parse_pgm, reading_index,
-    reading_index_clamp_page, reading_index_page_of, toc_index, BarNav, Gray, IndexMarks,
-    ItemLayout, ReaderControls, Source,
+    bookshelf_index, bookshelf_index_page_of, browse, browse_rows, collection_label, note_page,
+    parse_pgm, reading_index, reading_index_clamp_page, reading_index_page_of, shelf_index,
+    toc_index, BarNav, BrowseBody, BrowseInput, BrowseRow, Gray, IndexMarks, ItemLayout,
+    ReaderControls, Source,
 };
 pub use search::{search_match, search_rects, search_row_queue, search_view, SearchHit, SearchRow};
 pub use settings::{away_reserved, settings, SettingsInput, SettingsTab, QUOTE_SET_SLOTS};
@@ -197,6 +198,20 @@ pub enum Target {
     KeyBackspace,
     /// The search keyboard's clear.
     KeyClear,
+    /// The search keyboard's `Library` key: send the query to the exporter.
+    SearchLibrary,
+    /// The Shelf's `On this Kindle` row.
+    LocalBooks,
+    /// A Shelf row: a collection of the exporter's books (`None` = all).
+    Collection(Option<String>),
+    /// The online list's order segment: 0 author, 1 title.
+    Sort(u8),
+    /// The online list's `A–Z` button: show or hide the letter page.
+    Letters,
+    /// A letter page button.
+    Letter(char),
+    /// The error notice of an online list: try again.
+    Retry,
 }
 
 /// One Settings control segment: the setting and the value it picks (each control produces only
