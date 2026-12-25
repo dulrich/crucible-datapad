@@ -3,10 +3,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 pub const DIR: &str = "/mnt/us/datapad/logs";
 const CAP: u64 = 1024 * 1024;
+/// How long a line waits for another thread's line; a write takes a few ms.
+const LOCK_WAIT: Duration = Duration::from_millis(500);
 
 static LOG: Mutex<Option<(PathBuf, File)>> = Mutex::new(None);
 
@@ -39,12 +42,26 @@ pub fn line_to(path: &str, msg: &str) {
 
 pub fn log(msg: &str) {
     let line = format!("{} [{}] {msg}\n", crate::clock::stamp(), std::process::id());
-    // try_lock: never deadlock when the panic hook logs while a log call was in flight.
-    let Ok(mut g) = LOG.try_lock() else {
+    let Some(mut g) = lock_within(&LOG, LOCK_WAIT) else {
         eprint!("{line}");
         return;
     };
     append(&mut g, &line);
+}
+
+/// Take the lock, waiting at most `wait` for another thread. Bounded, so that the panic hook never
+/// deadlocks when it logs while a log call was in flight on its own thread; `None` then.
+fn lock_within<T>(m: &Mutex<T>, wait: Duration) -> Option<MutexGuard<'_, T>> {
+    let t = Instant::now();
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::WouldBlock) if t.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Write one line to the open log (rotating past the cap), or stderr when none is open. Silent once
@@ -76,6 +93,24 @@ macro_rules! logf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_waits_for_another_thread_but_not_forever() {
+        let m = Mutex::new(());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let held = m.lock().unwrap();
+            s.spawn(|| {
+                tx.send(()).unwrap();
+                assert!(lock_within(&m, Duration::from_secs(60)).is_some());
+            });
+            rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            drop(held);
+        });
+        let _held = m.lock().unwrap();
+        assert!(lock_within(&m, Duration::from_millis(10)).is_none());
+    }
 
     #[test]
     fn marker_silences_write_and_rotation() {

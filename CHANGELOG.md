@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+- datapad: a log line is no longer lost when two threads log at the same moment.
+
 ## 0.21.0 — 2026-12-25
 
 The whole ebook library is on the Bookshelf: browsed and searched online, with only the opened books kept on the Kindle.
