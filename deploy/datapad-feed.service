@@ -14,10 +14,10 @@ EnvironmentFile=-%h/.config/datapad-feed/env
 ExecStart=%h/.local/bin/datapad-feed serve --bind 0.0.0.0:4791
 Restart=on-failure
 RestartSec=5
-# Measured plateau 267 MiB cgroup anon across the hourly re-render:
-# High = ~1.5x, Max = ~2.5x.
-MemoryHigh=400M
-MemoryMax=672M
+# Measured 453 MiB cgroup anon with 90,000 books and the note and book caches full
+# (page cache of the first scan comes on top and is reclaimed): High = ~1.5x, Max = ~2.5x.
+MemoryHigh=704M
+MemoryMax=1152M
 
 NoNewPrivileges=yes
 ProtectSystem=strict

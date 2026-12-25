@@ -4,11 +4,16 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.21.0 — 2026-12-25
+
+The whole ebook library is on the Bookshelf: browsed and searched online, with only the opened books kept on the Kindle.
+
 - datapad-feed: the books dir is scanned recursively (without `originals/`) in the background every 5 minutes, and at once when a requested book has moved or changed; other routes keep answering meanwhile. `probe-books` also lists duplicate and failed files.
 - datapad-feed: a book's rev now follows its content instead of its modification time, so cached books download once more; ids do not change when a file moves between collection folders.
 - datapad-feed: books are browsed through `/books/collections.json`, `/books/list.json` (pages of at most 64, by author or title, with letter offsets and a search that ignores case and accents) and `/books/lookup.json` (by id). `/books/index.json` is gone (404); Kindle releases up to 0.20.0 then keep their cached books. All books routes answer 503 until the first scan has finished.
 - datapad: the Bookshelf tab opens a Shelf (On this Kindle, All books, collections); the whole library is browsed online by author or title with letter jumps, and `Library` on the search keyboard searches it. Wi-Fi is held for up to 120 s of idle time while browsing.
 - datapad: the local books index is built by looking up only the books on the Kindle; a failed lookup keeps the previous index.
+- datapad-feed.service: `MemoryHigh` 400M → 704M and `MemoryMax` 672M → 1152M, measured with a library of 90,000 books.
 
 ## 0.20.0 — 2026-12-25
 
