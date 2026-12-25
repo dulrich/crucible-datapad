@@ -5,6 +5,8 @@ use screen::Waveform;
 use serde::Deserialize;
 use ui::UnsupportedGlyphs;
 
+use crate::tunnel_config::{self, TunnelMode};
+
 pub const DEFAULT_PATH: &str = "/mnt/us/datapad/config.json";
 
 /// What the away (power-key) screen shows: today's plain "Away" frame, a gallery image, a quote, or both.
@@ -243,6 +245,8 @@ pub struct Config {
     pub usb: UsbMode,
     /// The `display` block: `{ "wait": "all" }` (default) or `"critical"`.
     pub display_wait: WaitPolicy,
+    /// The `tunnel` block: absent = plain HTTP, present = through the tunnel or not at all.
+    pub tunnel: TunnelMode,
     /// Fallback messages from resolving the values (unknown waveform / mode / glyph policy), in order.
     pub warnings: Vec<String>,
 }
@@ -292,6 +296,14 @@ struct RawConfig {
     away: RawAway,
     usb: RawUsb,
     display: RawDisplay,
+    /// `None` = no such key; every value, `null` included, is `Some`.
+    #[serde(deserialize_with = "present")]
+    tunnel: Option<serde_json::Value>,
+}
+
+/// Any value that is there, `null` included (serde's own `Option` reads that as absent).
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 impl Default for RawConfig {
@@ -313,6 +325,7 @@ impl Default for RawConfig {
             away: RawAway::default(),
             usb: RawUsb::default(),
             display: RawDisplay::default(),
+            tunnel: None,
         }
     }
 }
@@ -431,6 +444,7 @@ impl RawConfig {
             ));
             WaitPolicy::All
         });
+        let tunnel = tunnel_config::resolve(self.tunnel.as_ref(), &mut warnings);
         Config {
             weather_url: set(self.weather_url),
             rate_limits_url: set(self.rate_limits_url),
@@ -448,6 +462,7 @@ impl RawConfig {
             away,
             usb,
             display_wait,
+            tunnel,
             warnings,
         }
     }

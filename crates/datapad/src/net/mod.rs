@@ -9,8 +9,10 @@
 //! - Shutdown: [`NetHandle`] is owned by `event_loop::session()`; dropping it (every return path) sets the
 //!   stop flag, wakes the worker and **joins** it, so `with_wifi`'s guard has restored the prior
 //!   `wirelessEnable` before `lifecycle::finish()` runs. Stop is checked between requests and in the
-//!   linger wait: the join waits for at most one in-flight request (bounded by the per-call
-//!   timeout of that fetch: 15 s in `store.rs`, 30 s in `away.rs`) or the Wi-Fi connect wait, plus the restore. The panic-hook path (`finish()` from the hook) cannot
+//!   linger wait: the join waits for at most one in-flight request or the Wi-Fi connect wait,
+//!   plus the restore. A plain request ends by its per-call timeout (15 s in `store.rs`, 30 s in
+//!   `away.rs`); a tunnelled one ([`Transport`]) sees the stop flag itself, in its handshake, connect
+//!   and body, and ends within 1 s. The tunnel is dropped before the radio is restored. The panic-hook path (`finish()` from the hook) cannot
 //!   join the worker; that risk is unchanged from before (a panic mid-window may leave Wi-Fi on).
 
 use std::sync::{Mutex, MutexGuard};
@@ -25,6 +27,7 @@ mod queue;
 mod radio;
 #[cfg(test)]
 mod test_support;
+mod transport;
 mod worker;
 
 pub use outbox::{flush, Outbox};
@@ -32,4 +35,5 @@ pub use queue::{needs_fetch, prefetch_ids, Job, Queue};
 pub use radio::{
     bounded_exit, is_wedge, radio_on_by_window, Fetched, Net, NetDone, RealWifi, Wifi,
 };
+pub use transport::Transport;
 pub use worker::NetHandle;

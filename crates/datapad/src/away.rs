@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use feeds::cache::Cache;
-use feeds::http::get_with;
 use feeds::models::{
     away_image_src, valid_item_id, AwayIndex, GalleryEntry, Orientation, QuoteAnchor, QuoteSet,
     Quotiness, Region, SET_321_QUOTES,
@@ -18,6 +17,7 @@ use ui::{AwayContent, QuoteBox, QuoteSize};
 use crate::config::AwayMode;
 use crate::lifecycle::beat;
 use crate::logf;
+use crate::net::Transport;
 use crate::state::{QuoteCursor, Rotation};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -131,8 +131,15 @@ pub fn toggled_sets(saved: &[String], sets: &[QuoteSet], id: &str) -> Option<Vec
 }
 
 /// Fetch `/away/index.json` into the cache (merged with the cached one). `true` when written.
-pub fn fetch_index(cache: &Cache, url: &str, bearer: Option<&str>) -> bool {
-    let r = get_with(url, FETCH_TIMEOUT, bearer)
+pub fn fetch_index(
+    http: &mut Transport,
+    cache: &Cache,
+    url: &str,
+    bearer: Option<&str>,
+    stop: &AtomicBool,
+) -> bool {
+    let r = http
+        .get(url, FETCH_TIMEOUT, bearer, stop)
         .map_err(|e| e.to_string())
         .and_then(|resp| resp.text().map(str::to_string).map_err(|e| e.to_string()))
         .and_then(|body| serde_json::from_str::<AwayIndex>(&body).map_err(|e| e.to_string()))
@@ -170,8 +177,16 @@ fn stored_revs(cache: &Cache) -> HashMap<String, String> {
 }
 
 /// Fetch one image to `path` (tmp + rename), only if it is a P5 of exactly the panel size.
-fn fetch_image(url: &str, bearer: Option<&str>, path: &Path, o: Orientation) -> bool {
-    let r = get_with(url, FETCH_TIMEOUT, bearer)
+fn fetch_image(
+    http: &mut Transport,
+    url: &str,
+    bearer: Option<&str>,
+    path: &Path,
+    o: Orientation,
+    stop: &AtomicBool,
+) -> bool {
+    let r = http
+        .get(url, FETCH_TIMEOUT, bearer, stop)
         .map_err(|e| e.to_string())
         .and_then(|resp| {
             match ui::parse_pgm(&resp.body) {
@@ -196,6 +211,7 @@ fn fetch_image(url: &str, bearer: Option<&str>, path: &Path, o: Orientation) -> 
 /// Fetch the images of `index` for orientation `o` whose stored rev differs (or whose file is
 /// gone), into `cache/away/`. At most the index's entries; `stop` is honoured between requests.
 pub fn fetch_images(
+    http: &mut Transport,
     cache: &Cache,
     base: &str,
     bearer: Option<&str>,
@@ -223,7 +239,7 @@ pub fn fetch_images(
             continue;
         }
         let url = format!("{base}/away/{}", away_image_src(&g.id, o));
-        if fetch_image(&url, bearer, &path, o) {
+        if fetch_image(http, &url, bearer, &path, o, stop) {
             revs.insert(key, rev.to_string());
         }
     }

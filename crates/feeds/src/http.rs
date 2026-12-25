@@ -1,4 +1,6 @@
-//! Minimal std-only HTTP/1.1 GET client: `http://host:port/path?query` only, `Connection: close`.
+//! Minimal std-only HTTP/1.1 client: `http://host:port/path?query` only, `Connection: close`.
+//! [`get_with`] and [`post_json_with`] run over plain TCP; a caller with its own stream renders a
+//! [`Request`] and runs the same exchange over that.
 
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
@@ -87,7 +89,7 @@ pub fn parse_url(url: &str) -> Result<(String, u16, String), HttpError> {
 
 /// GET with an optional bearer token. `timeout` bounds connect and each read.
 pub fn get_with(url: &str, timeout: Duration, bearer: Option<&str>) -> Result<Response, HttpError> {
-    request("GET", url, timeout, bearer, None)
+    over_tcp(&Request::get(url, bearer)?, timeout)
 }
 
 /// POST a JSON `body` (sent with `Content-Type: application/json` and `Content-Length`), with the
@@ -98,49 +100,81 @@ pub fn post_json_with(
     bearer: Option<&str>,
     body: &str,
 ) -> Result<Response, HttpError> {
-    request("POST", url, timeout, bearer, Some(body))
+    over_tcp(&Request::post_json(url, bearer, body)?, timeout)
 }
 
-fn request(
-    method: &str,
-    url: &str,
-    timeout: Duration,
-    bearer: Option<&str>,
-    body: Option<&str>,
-) -> Result<Response, HttpError> {
-    let (host, port, path) = parse_url(url)?;
-    if let Some(t) = bearer {
-        if t.contains(|c: char| c.is_control()) {
-            return Err(HttpError::Url("control character in bearer token".into()));
-        }
+/// One checked request, ready to send over any connected stream. It holds the bearer token, so it
+/// has no `Debug`.
+pub struct Request {
+    host: String,
+    port: u16,
+    text: String,
+}
+
+impl Request {
+    pub fn get(url: &str, bearer: Option<&str>) -> Result<Request, HttpError> {
+        Request::new("GET", url, bearer, None)
     }
-    let addr = (host.as_str(), port)
+
+    pub fn post_json(url: &str, bearer: Option<&str>, body: &str) -> Result<Request, HttpError> {
+        Request::new("POST", url, bearer, Some(body))
+    }
+
+    fn new(
+        method: &str,
+        url: &str,
+        bearer: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<Request, HttpError> {
+        let (host, port, path) = parse_url(url)?;
+        if let Some(t) = bearer {
+            if t.contains(|c: char| c.is_control()) {
+                return Err(HttpError::Url("control character in bearer token".into()));
+            }
+        }
+        let mut text = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\n");
+        if let Some(t) = bearer {
+            text.push_str(&format!("Authorization: Bearer {t}\r\n"));
+        }
+        if let Some(b) = body {
+            text.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                b.len()
+            ));
+        }
+        text.push_str("\r\n");
+        text.push_str(body.unwrap_or(""));
+        Ok(Request { host, port, text })
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Send the request and read the raw answer (for [`parse_response`]) until the server closes,
+    /// bounded in size. The stream's own error comes back unchanged.
+    pub fn exchange(&self, s: &mut (impl Read + Write)) -> std::io::Result<Vec<u8>> {
+        s.write_all(self.text.as_bytes())?;
+        let mut raw = Vec::new();
+        s.take(MAX_BODY as u64 + 65536).read_to_end(&mut raw)?;
+        Ok(raw)
+    }
+}
+
+fn over_tcp(req: &Request, timeout: Duration) -> Result<Response, HttpError> {
+    let addr = (req.host.as_str(), req.port)
         .to_socket_addrs()
         .map_err(HttpError::Io)?
         .next()
-        .ok_or_else(|| HttpError::Url(format!("no address for {host}")))?;
+        .ok_or_else(|| HttpError::Url(format!("no address for {}", req.host)))?;
     let mut s = TcpStream::connect_timeout(&addr, timeout).map_err(io_err)?;
     s.set_read_timeout(Some(timeout)).map_err(HttpError::Io)?;
     s.set_write_timeout(Some(timeout)).map_err(HttpError::Io)?;
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\n");
-    if let Some(t) = bearer {
-        req.push_str(&format!("Authorization: Bearer {t}\r\n"));
-    }
-    if let Some(b) = body {
-        req.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            b.len()
-        ));
-    }
-    req.push_str("\r\n");
-    req.push_str(body.unwrap_or(""));
-    s.write_all(req.as_bytes()).map_err(io_err)?;
-    let mut raw = Vec::new();
-    Read::by_ref(&mut s)
-        .take(MAX_BODY as u64 + 65536)
-        .read_to_end(&mut raw)
-        .map_err(io_err)?;
-    parse_response(&raw)
+    parse_response(&req.exchange(&mut s).map_err(io_err)?)
 }
 
 fn find(h: &[u8], n: &[u8]) -> Option<usize> {

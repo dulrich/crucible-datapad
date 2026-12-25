@@ -131,6 +131,22 @@ impl Drop for NetHandle {
     }
 }
 
+/// Pairs [`Net::window_opened`] with [`Net::window_closed`] on every way out of the window.
+struct OpenWindow<'a, N: Net>(&'a mut N);
+
+impl<'a, N: Net> OpenWindow<'a, N> {
+    fn new(net: &'a mut N) -> Self {
+        net.window_opened();
+        OpenWindow(net)
+    }
+}
+
+impl<N: Net> Drop for OpenWindow<'_, N> {
+    fn drop(&mut self) {
+        self.0.window_closed();
+    }
+}
+
 fn worker_loop<N: Net, W: Wifi>(
     sh: &Shared,
     net: &mut N,
@@ -158,12 +174,13 @@ fn worker_loop<N: Net, W: Wifi>(
         let t = Instant::now();
         let mut jobs = 0usize;
         let r = wifi.window(stop, &mut || {
+            let open = OpenWindow::new(net);
             if lock(outbox).pending() {
-                flush(outbox, &mut |id, v| net.post_read(id, v), stop);
+                flush(outbox, &mut |id, v| open.0.post_read(id, v, stop), stop);
             }
             while let Some(job) = next_job(sh, linger) {
                 jobs += 1;
-                run_job(sh, net, outbox, job, done);
+                run_job(sh, open.0, outbox, job, done);
             }
         });
         logf!("net: window jobs={jobs} ms={}", t.elapsed().as_millis());
@@ -231,7 +248,7 @@ fn run_job<N: Net>(
         }
         Job::BookImages { id, rev, section } => net.book_images(&id, &rev, section, stop),
         Job::Flush => {
-            flush(outbox, &mut |id, v| net.post_read(id, v), stop);
+            flush(outbox, &mut |id, v| net.post_read(id, v, stop), stop);
         }
         Job::Refresh => {
             net.refresh(stop);
@@ -287,7 +304,7 @@ mod tests {
                 complete: false,
             }
         }
-        fn post_read(&mut self, _: &str, _: bool) -> Result<u16, String> {
+        fn post_read(&mut self, _: &str, _: bool, _: &AtomicBool) -> Result<u16, String> {
             Ok(200)
         }
         fn refresh_books(&mut self, _: &AtomicBool) -> bool {
@@ -392,7 +409,7 @@ mod tests {
                 complete: true,
             }
         }
-        fn post_read(&mut self, id: &str, read: bool) -> Result<u16, String> {
+        fn post_read(&mut self, id: &str, read: bool, _: &AtomicBool) -> Result<u16, String> {
             lock(&self.log).push(format!("post {id} {read}"));
             Ok(200)
         }
@@ -455,6 +472,69 @@ mod tests {
         assert!(log.contains(&"post n true".to_string()));
         assert!(!log.contains(&"fetch fresh".to_string()));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// What a window made (the tunnel) is gone before the radio is restored, also after a panic.
+    #[test]
+    fn the_net_window_closes_before_the_radio_is_restored() {
+        struct Trace(Arc<Mutex<Vec<&'static str>>>, bool);
+        impl Net for Trace {
+            fn window_opened(&mut self) {
+                lock(&self.0).push("open");
+            }
+            fn window_closed(&mut self) {
+                lock(&self.0).push("close");
+            }
+            fn refresh(&mut self, _: &AtomicBool) {
+                lock(&self.0).push("refresh");
+                assert!(!self.1, "a panic inside the window");
+            }
+            fn needs_fetch(&mut self, _: &str) -> bool {
+                false
+            }
+            fn fetch_item(&mut self, _: &str, _: &AtomicBool) -> Fetched {
+                unreachable!()
+            }
+            fn post_read(&mut self, _: &str, _: bool, _: &AtomicBool) -> Result<u16, String> {
+                lock(&self.0).push("post");
+                Ok(200)
+            }
+        }
+        struct Radio(Arc<Mutex<Vec<&'static str>>>);
+        impl Wifi for Radio {
+            fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String> {
+                struct Restore<'a>(&'a Radio);
+                impl Drop for Restore<'_> {
+                    fn drop(&mut self) {
+                        lock(&self.0 .0).push("restore");
+                    }
+                }
+                let _g = Restore(self);
+                f();
+                Ok(())
+            }
+        }
+        for panics in [false, true] {
+            let d = tmp("order");
+            let mut outbox = Outbox::empty(&d.join("o.json"));
+            outbox.toggle("m");
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut h = NetHandle::spawn(
+                Trace(Arc::clone(&log), panics),
+                Radio(Arc::clone(&log)),
+                Arc::new(Mutex::new(outbox)),
+                Duration::ZERO,
+                |_| {},
+            );
+            h.enqueue(Job::Refresh);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while lock(&log).len() < 5 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            h.shutdown();
+            assert_eq!(*lock(&log), ["open", "post", "refresh", "close", "restore"]);
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     #[test]

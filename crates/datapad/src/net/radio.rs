@@ -22,14 +22,19 @@ pub struct Fetched {
 
 /// Network I/O, called only inside a Wi-Fi window by the worker.
 pub trait Net {
+    /// A Wi-Fi window opened (CONNECTED); called before any other method in it.
+    fn window_opened(&mut self) {}
+    /// The window ends: nothing made for it may outlive this call (the radio is restored next).
+    fn window_closed(&mut self) {}
     /// Fetch every feed and the reading index into the cache (stop checked between requests).
     fn refresh(&mut self, stop: &AtomicBool);
     /// Uncached or stale (see [`needs_fetch`]).
     fn needs_fetch(&mut self, id: &str) -> bool;
     /// Item JSON then all its images (re-downloaded); records the rev only on full success.
     fn fetch_item(&mut self, id: &str, stop: &AtomicBool) -> Fetched;
-    /// `POST /reading/<id>/read`; `Ok(status)` for any HTTP answer, `Err` for transport failures.
-    fn post_read(&mut self, id: &str, read: bool) -> Result<u16, String>;
+    /// `POST /reading/<id>/read`; `Ok(status)` for any HTTP answer, `Err` for transport failures
+    /// and a stop.
+    fn post_read(&mut self, id: &str, read: bool, stop: &AtomicBool) -> Result<u16, String>;
     /// Fetch `/books/index.json` into the book store (an error or 404 keeps the previous index);
     /// `true` = a new index was stored.
     fn refresh_books(&mut self, _stop: &AtomicBool) -> bool {

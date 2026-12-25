@@ -6,6 +6,8 @@
 //! datagrams, accepted or not. Between slices the caller's stop flag and deadline are checked, so
 //! neither a silent nor a hostile network can hold the thread.
 mod noise;
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
 #[cfg(test)]
 mod tests;
 

@@ -21,6 +21,7 @@ mod state;
 mod store;
 mod suspend;
 mod sysops;
+mod tunnel_config;
 mod uevent;
 mod usb;
 mod view;

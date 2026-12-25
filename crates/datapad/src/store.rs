@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use feeds::cache::{now_secs, Cache};
-use feeds::http::{get_with, post_json_with, HttpError};
+use feeds::http::HttpError;
 pub use feeds::models::item_key;
 use feeds::models::{parse_image_src, valid_item_id, AwayIndex, BlockKind};
 use ui::{ReadingIndex, ReadingItem};
@@ -18,7 +18,7 @@ use crate::clock;
 use crate::config::{AwayMode, Config};
 use crate::lifecycle::beat;
 use crate::logf;
-use crate::net::{self, Fetched, Net};
+use crate::net::{self, Fetched, Net, Transport};
 use crate::state::{State, STATE_PATH};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -62,8 +62,16 @@ pub fn jobs(cfg: &Config, mode: AwayMode, today: &str) -> Vec<(String, String, O
     v
 }
 
-fn fetch_into(cache: &Cache, key: &str, url: &str, bearer: Option<&str>) -> bool {
-    let r = get_with(url, FETCH_TIMEOUT, bearer)
+fn fetch_into(
+    http: &mut Transport,
+    cache: &Cache,
+    key: &str,
+    url: &str,
+    bearer: Option<&str>,
+    stop: &AtomicBool,
+) -> bool {
+    let r = http
+        .get(url, FETCH_TIMEOUT, bearer, stop)
         .map_err(|e| e.to_string())
         .and_then(|resp| resp.text().map(str::to_string).map_err(|e| e.to_string()))
         .and_then(|body| cache.write(key, &body).map_err(|e| e.to_string()));
@@ -130,17 +138,31 @@ fn record_rev(cache: &Cache, id: &str) {
     }
 }
 
-/// The device side of [`Net`]: plain HTTP into the file cache (runs on the worker thread).
+/// The device side of [`Net`]: HTTP into the file cache (runs on the worker thread). Every request
+/// goes through `http`, the only way off the device.
 pub struct DeviceNet {
-    pub cfg: Config,
-    pub cache: Cache,
+    cfg: Config,
+    cache: Cache,
+    http: Transport,
 }
 
 impl DeviceNet {
+    pub fn new(cfg: Config, cache: Cache) -> DeviceNet {
+        let http = Transport::new(cfg.tunnel.clone());
+        DeviceNet { cfg, cache, http }
+    }
+
+    /// Shorten the timeout of every tunnelled call.
+    #[cfg(test)]
+    pub fn with_limit(mut self, limit: Duration) -> DeviceNet {
+        self.http = self.http.with_limit(limit);
+        self
+    }
+
     /// Gallery modes only: after the index is cached, fetch the current orientation's changed
     /// images and evict the ones the (non-empty) gallery list no longer names. The orientation is
     /// read from `state.json` (saved on every rotation), so no session state crosses threads.
-    fn refresh_away(&self, mode: AwayMode, stop: &AtomicBool) {
+    fn refresh_away(&mut self, mode: AwayMode, stop: &AtomicBool) {
         if !mode.wants_image() || stop.load(Ordering::SeqCst) {
             return;
         }
@@ -158,6 +180,7 @@ impl DeviceNet {
         };
         let o = State::load(Path::new(STATE_PATH)).0.orientation;
         away::fetch_images(
+            &mut self.http,
             &self.cache,
             base,
             self.cfg.reading.token.as_deref(),
@@ -172,11 +195,20 @@ impl DeviceNet {
 impl DeviceNet {
     /// The exporter fetcher for the book store (bearer, timeout, heartbeat per request); `None`
     /// when reading is not configured. Runs inside the worker's OTA-checked Wi-Fi window.
-    fn book_get(&self) -> Option<impl FnMut(&str) -> Result<Vec<u8>, GetErr>> {
+    fn book_get<'a>(
+        &'a mut self,
+        stop: &'a AtomicBool,
+    ) -> Option<impl FnMut(&str) -> Result<Vec<u8>, GetErr> + 'a> {
         let base = self.cfg.reading_base()?.to_string();
         let token = self.cfg.reading.token.clone();
+        let http = &mut self.http;
         Some(move |path: &str| {
-            let r = get_with(&format!("{base}/{path}"), FETCH_TIMEOUT, token.as_deref());
+            let r = http.get(
+                &format!("{base}/{path}"),
+                FETCH_TIMEOUT,
+                token.as_deref(),
+                stop,
+            );
             beat();
             match r {
                 Ok(resp) => Ok(resp.body),
@@ -188,6 +220,14 @@ impl DeviceNet {
 }
 
 impl Net for DeviceNet {
+    fn window_opened(&mut self) {
+        self.http.open();
+    }
+
+    fn window_closed(&mut self) {
+        self.http.close();
+    }
+
     fn refresh(&mut self, stop: &AtomicBool) {
         // The mode is re-read from `state.json` (saved on every mode tap) on each refresh, so a
         // change on the device takes effect for the index and image prefetch without a restart.
@@ -200,30 +240,30 @@ impl Net for DeviceNet {
                 return;
             }
             if k == K_AWAY {
-                away::fetch_index(&self.cache, u, b.as_deref());
+                away::fetch_index(&mut self.http, &self.cache, u, b.as_deref(), stop);
             } else {
-                fetch_into(&self.cache, k, u, b.as_deref());
+                fetch_into(&mut self.http, &self.cache, k, u, b.as_deref(), stop);
             }
         }
         self.refresh_away(mode, stop);
     }
 
     fn refresh_books(&mut self, stop: &AtomicBool) -> bool {
-        let Some(mut get) = self.book_get() else {
+        let Some(mut get) = self.book_get(stop) else {
             return false;
         };
         BookStore::new(books::BOOKS_DIR).refresh_index(&mut get, stop)
     }
 
     fn open_book(&mut self, id: &str, stop: &AtomicBool) -> bool {
-        let Some(mut get) = self.book_get() else {
+        let Some(mut get) = self.book_get(stop) else {
             return false;
         };
         BookStore::new(books::BOOKS_DIR).open(id, &mut get, stop)
     }
 
     fn book_images(&mut self, id: &str, rev: &str, section: u32, stop: &AtomicBool) {
-        let Some(mut get) = self.book_get() else {
+        let Some(mut get) = self.book_get(stop) else {
             return;
         };
         BookStore::new(books::BOOKS_DIR).fetch_images(id, rev, section, &mut get, stop);
@@ -248,12 +288,26 @@ impl Net for DeviceNet {
         let token = self.cfg.reading.token.clone();
         let key = item_key(id);
         let url = format!("{base}/reading/{id}.json");
-        fetch_into(&self.cache, &key, &url, token.as_deref());
+        fetch_into(
+            &mut self.http,
+            &self.cache,
+            &key,
+            &url,
+            token.as_deref(),
+            stop,
+        );
         let item = match self.cache.read::<ReadingItem>(&key) {
             Ok(Some(c)) if c.value.id == id => c.value,
             _ => return fail,
         };
-        let complete = fetch_item_images(&self.cache, &base, token.as_deref(), &item, stop);
+        let complete = fetch_item_images(
+            &mut self.http,
+            &self.cache,
+            &base,
+            token.as_deref(),
+            &item,
+            stop,
+        );
         if complete {
             record_rev(&self.cache, id);
         }
@@ -263,16 +317,17 @@ impl Net for DeviceNet {
         }
     }
 
-    fn post_read(&mut self, id: &str, read: bool) -> Result<u16, String> {
+    fn post_read(&mut self, id: &str, read: bool, stop: &AtomicBool) -> Result<u16, String> {
         let base = self.cfg.reading_base().ok_or("reading not configured")?;
         if !valid_item_id(id) {
             return Ok(404);
         }
-        let r = post_json_with(
+        let r = self.http.post_json(
             &format!("{base}/reading/{id}/read"),
             FETCH_TIMEOUT,
             self.cfg.reading.token.as_deref(),
             &format!("{{\"read\":{read}}}"),
+            stop,
         );
         beat();
         match r {
@@ -330,8 +385,15 @@ pub fn write_image_file(path: &Path, body: &[u8]) -> Result<(), String> {
 }
 
 /// Fetch one image to `path` (tmp + rename); a failed or non-PGM response is logged and skipped.
-fn fetch_image(url: &str, bearer: Option<&str>, path: &Path) -> bool {
-    let r = get_with(url, FETCH_TIMEOUT, bearer)
+fn fetch_image(
+    http: &mut Transport,
+    url: &str,
+    bearer: Option<&str>,
+    path: &Path,
+    stop: &AtomicBool,
+) -> bool {
+    let r = http
+        .get(url, FETCH_TIMEOUT, bearer, stop)
         .map_err(|e| e.to_string())
         .and_then(|resp| {
             if ui::parse_pgm(&resp.body).is_none() {
@@ -353,6 +415,7 @@ fn fetch_image(url: &str, bearer: Option<&str>, path: &Path) -> bool {
 /// src is refused and logged, never fetchable, so it does not keep the item stale). Called on the
 /// network worker, inside its Wi-Fi window.
 fn fetch_item_images(
+    http: &mut Transport,
     cache: &Cache,
     base: &str,
     bearer: Option<&str>,
@@ -365,7 +428,7 @@ fn fetch_item_images(
             return false;
         }
         let path = image_path(cache.dir(), &item.id, n);
-        ok &= fetch_image(&format!("{base}/reading/{src}"), bearer, &path);
+        ok &= fetch_image(http, &format!("{base}/reading/{src}"), bearer, &path, stop);
     }
     ok
 }
