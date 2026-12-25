@@ -4,6 +4,13 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+## 0.20.0 — 2026-12-25
+
+datapad reaches its feeds from any Wi-Fi that lets WireGuard's UDP through: the client is built into the binary, with no TUN device and no second process on the Kindle.
+
+- datapad: an optional `tunnel` block in `config.json` (endpoint, server public key, own address, private-key and preshared-key files) sends every feed call through an embedded WireGuard client. Without the block nothing changes.
+- datapad: the tunnel fails closed. With a `tunnel` key, a bad block, an unreadable key file, a failed handshake or a URL outside the tunnel subnet refuses the call and logs it; no feed call falls back to plain HTTP. The other settings in `config.json` still apply when the block is bad.
+- datapad: each Wi-Fi window makes its own tunnel, and a network that blocks UDP costs one 15 s timeout per window. Leaving datapad ends a tunnelled call within 1 s.
 - datapad-feed: a missing or unreadable books dir now answers 404 on `/books/index.json` instead of an empty index, so the Kindle keeps its cached index and cached books still open.
 
 ## 0.19.4 — 2026-12-11
