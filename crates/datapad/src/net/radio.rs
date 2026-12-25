@@ -1,5 +1,6 @@
 //! The I/O seams (`Net`, `Wifi`), the radio window and its bounded exit.
 
+use std::net::{Ipv4Addr, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -7,6 +8,7 @@ use std::time::{Duration, Instant};
 use feeds::models::{BookIndexEntry, BookList, BookListQuery};
 use feeds::wifi::{with_wifi, Lipc, RealLipc, WifiError, WifiOpts};
 
+use crate::logf;
 use crate::net::NetHandle;
 use crate::sysops::SystemOps;
 
@@ -32,7 +34,7 @@ pub struct Fetched {
 
 /// Network I/O, called only inside a Wi-Fi window by the worker.
 pub trait Net {
-    /// A Wi-Fi window opened (CONNECTED); called before any other method in it.
+    /// A Wi-Fi window opened (CONNECTED, route up); called before any other method in it.
     fn window_opened(&mut self) {}
     /// The window ends: nothing made for it may outlive this call (the radio is restored next).
     fn window_closed(&mut self) {}
@@ -75,7 +77,8 @@ pub trait Wifi {
     fn window(&self, stop: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String>;
 }
 
-/// The device: `with_wifi` (OTA check, enable, wait for CONNECTED, restore on drop).
+/// The device: `with_wifi` (OTA check, enable, wait for CONNECTED, restore on drop), then a short
+/// wait for the route.
 pub struct RealWifi;
 
 /// Set while a [`RealWifi`] window may have turned the radio on (prior `wirelessEnable` was `0`):
@@ -100,10 +103,53 @@ impl Wifi for RealWifi {
             cancel: Some(stop),
             ..WifiOpts::default()
         };
-        let r = with_wifi(&RealLipc, Path::new("/"), opts, f);
+        let r = with_wifi(&RealLipc, Path::new("/"), opts, || {
+            let t = Instant::now();
+            let up = wait_route(stop, ROUTE_WAIT, ROUTE_POLL, &has_route);
+            let ms = t.elapsed().as_millis();
+            match up {
+                true if ms < ROUTE_POLL.as_millis() => {}
+                true => logf!("net: route up {ms} ms after CONNECTED"),
+                false => logf!("net: no route {ms} ms after CONNECTED; going on"),
+            }
+            f();
+        });
         // `with_wifi` has restored the prior value on every path by now.
         RADIO_ON_BY_WINDOW.store(false, Ordering::SeqCst);
         r.map_err(|e| e.to_string())
+    }
+}
+
+/// `wifid` reports CONNECTED once it has an address; the default route is set by another process
+/// (`cmd`) up to about a second later, and until then every call fails with ENETUNREACH.
+const ROUTE_WAIT: Duration = Duration::from_secs(5);
+const ROUTE_POLL: Duration = Duration::from_millis(50);
+
+/// Whether the kernel has a route off the local network. Connecting a UDP socket only looks the
+/// route up, it sends nothing; the address is a documentation one (RFC 5737).
+fn has_route() -> bool {
+    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|s| s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)))
+        .is_ok()
+}
+
+/// Poll `route` until it holds, `bound` has passed or `stop` is set; returns whether it held. The
+/// window goes on without one: a feed on the local network needs no default route.
+fn wait_route(
+    stop: &AtomicBool,
+    bound: Duration,
+    poll: Duration,
+    route: &dyn Fn() -> bool,
+) -> bool {
+    let t = Instant::now();
+    loop {
+        if route() {
+            return true;
+        }
+        if stop.load(Ordering::SeqCst) || t.elapsed() >= bound {
+            return false;
+        }
+        std::thread::sleep(poll);
     }
 }
 
@@ -233,6 +279,25 @@ mod tests {
         ];
         assert!(wedge.iter().all(|e| is_wedge(&e.to_string())));
         assert!(!other.iter().any(|e| is_wedge(&e.to_string())));
+    }
+
+    #[test]
+    fn route_wait_ends_with_the_route_the_bound_or_a_stop() {
+        let (ms, long) = (Duration::from_millis, Duration::from_secs(60));
+        let go = AtomicBool::new(false);
+        let asked = std::cell::Cell::new(0);
+        let third = || {
+            asked.set(asked.get() + 1);
+            asked.get() == 3
+        };
+        assert!(wait_route(&go, long, ms(1), &third));
+        assert_eq!(asked.get(), 3, "asked until it held, then no more");
+
+        assert!(!wait_route(&go, ms(20), ms(1), &|| false), "bounded");
+
+        let t = Instant::now();
+        assert!(!wait_route(&AtomicBool::new(true), long, ms(1), &|| false));
+        assert!(t.elapsed() < Duration::from_secs(5), "a stop ends it");
     }
 
     fn run_force(reads: &[&str]) -> (bool, Vec<String>, usize) {

@@ -4,6 +4,7 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+- datapad: a Wi-Fi window waits up to 5 s for the network route before its first request. The Kindle reports the connection a moment before the route exists, so a whole refresh or a list request could fail at once with `Network unreachable`. The log says how long the route took.
 - datapad: a log line is no longer lost when two threads log at the same moment.
 
 ## 0.21.0 — 2026-12-25
