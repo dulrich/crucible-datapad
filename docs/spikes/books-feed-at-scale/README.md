@@ -22,12 +22,14 @@ Measured 2026-12-25 on feed-host's live library and dev-host's vault clone. Indi
 
 Today's id is FNV of the file stem. Over the 90,355 files, 119 ids are shared by more than one file.
 
-- None of the 119 is the id of a vault book (1,676 vault EPUBs, all present in the library by id), so no id in use today is contested.
+- None of the 119 is the id of a vault book (1,676 vault EPUBs, all present in the library by id), so no id in use today is contested. All 1,676 are outside the Calibre-shaped paths, and no Calibre-shaped file has one of their stems.
 - With the last three path components as the key for Calibre-shaped files and the stem for all others, 32 shared ids remain. All 32 are pairs, and in each pair the two files are byte-identical (sha256): the same Terry Brooks books in `brooks/` and `Terry Brooks (English)/`.
 
 ## Revs
 
 A zip's central directory holds the name, CRC32 and size of every member, so a hash of it is a content-based rev that needs no full read. Reading the end record and the central directory of 9,000 random EPUBs took 6.3 s on a first pass and 0.8 s on a second (perl, one thread), with no unreadable file. For the whole library that extrapolates to about 63 s cold and 8 s warm.
+
+Reading the container and the OPF as well, as a scan must, took 11.7 s and 2.5 s for 9,000 other books: about 117 s cold and 25 s warm for the whole library. Building the sorted lists is not included.
 
 ## Saved positions
 
