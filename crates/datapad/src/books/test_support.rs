@@ -12,6 +12,7 @@ pub(crate) fn idx(v: &[(&str, &str, &str, &str)]) -> BookIndex {
                 author: None,
                 stem: stem.to_string(),
                 rev: rev.to_string(),
+                collection: String::new(),
             })
             .collect(),
     }

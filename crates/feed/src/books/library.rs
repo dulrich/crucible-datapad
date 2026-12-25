@@ -1,6 +1,7 @@
 //! The library state: a recursive scan of the books dir publishes an immutable [`Catalog`];
 //! requests read the published one and never wait for a scan.
 
+use super::browse::{clean, Orders, SortText, AUTHOR_CHARS, TITLE_CHARS};
 use super::{book_rev, opf, parse_book, parse_zip, stem_of, zip, BOOKS_BYTES};
 use crate::bundle::encode_pgm;
 use crate::util::{stamp, ByteLru, Stamp, Weigh};
@@ -34,10 +35,12 @@ impl Weigh for Arc<Served> {
 }
 
 /// What the scan reads from one EPUB.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Meta {
     pub title: Option<String>,
     pub author: Option<String>,
+    /// [`opf::Opf::author_file_as`].
+    pub author_file_as: Option<String>,
     pub rev: String,
 }
 
@@ -48,6 +51,7 @@ impl Meta {
         Ok(Meta {
             title: o.title,
             author: o.author,
+            author_file_as: o.author_file_as,
             rev: book_rev(zip.digest()),
         })
     }
@@ -57,8 +61,8 @@ impl Meta {
 #[derive(Debug)]
 pub struct Entry {
     pub meta: BookIndexEntry,
-    /// One of [`COLLECTIONS`].
-    pub collection: &'static str,
+    /// `meta`'s title and author as they are sorted and matched.
+    pub(super) sort: SortText,
     pub path: PathBuf,
     /// The file state the entry was read from: the freshness check, not part of the rev.
     stamp: Stamp,
@@ -110,6 +114,7 @@ pub struct Counts {
 pub struct Catalog {
     books: Vec<Arc<Entry>>,
     by_id: HashMap<String, usize>,
+    pub(super) orders: Orders,
     duplicates: Vec<(Arc<Entry>, Arc<Entry>)>,
     failures: Vec<Arc<FailedFile>>,
 }
@@ -130,6 +135,7 @@ impl Catalog {
                 },
             }
         }
+        c.orders = Orders::of(&c.books);
         c
     }
 
@@ -161,10 +167,10 @@ impl Catalog {
             }
         };
         for e in &self.books {
-            add(e.collection, |c| &mut c.served);
+            add(&e.meta.collection, |c| &mut c.served);
         }
         for (e, _) in &self.duplicates {
-            add(e.collection, |c| &mut c.duplicates);
+            add(&e.meta.collection, |c| &mut c.duplicates);
         }
         for f in &self.failures {
             add(f.collection, |c| &mut c.failures);
@@ -293,7 +299,7 @@ impl Library {
         self.refresh_with(&Meta::read)
     }
 
-    fn refresh_with(&self, read: &dyn Fn(&Path) -> Result<Meta, String>) -> bool {
+    pub(super) fn refresh_with(&self, read: &dyn Fn(&Path) -> Result<Meta, String>) -> bool {
         let started = Instant::now();
         let mut sc = lock(&self.scanner);
         let ready = matches!(self.books(), Books::Ready(_));
@@ -401,15 +407,20 @@ impl Library {
         match read(&path) {
             Ok(m) => {
                 let stem = stem_of(&path);
+                let title = m.title.and_then(|t| clean(&t, TITLE_CHARS));
+                let title = title.or_else(|| clean(&stem, TITLE_CHARS));
+                let meta = BookIndexEntry {
+                    id: library_book_id(&rel),
+                    title: title.unwrap_or_default(),
+                    author: m.author.and_then(|a| clean(&a, AUTHOR_CHARS)),
+                    stem,
+                    rev: m.rev,
+                    collection: collection.into(),
+                };
+                let file_as = m.author_file_as.and_then(|a| clean(&a, AUTHOR_CHARS));
                 Some(Known::Book(Arc::new(Entry {
-                    meta: BookIndexEntry {
-                        id: library_book_id(&rel),
-                        title: m.title.unwrap_or_else(|| stem.clone()),
-                        author: m.author,
-                        stem,
-                        rev: m.rev,
-                    },
-                    collection,
+                    sort: SortText::new(&meta, file_as.as_deref()),
+                    meta,
                     path,
                     stamp,
                 })))
@@ -444,21 +455,6 @@ impl Library {
     fn publish(&self, books: Books) {
         // the previous state is dropped after the lock is released
         let _previous = std::mem::replace(&mut *lock(&self.published), books);
-    }
-
-    /// The serialized index, built per call; `None` before the first scan and while the dir is
-    /// unavailable. The device keeps its cached index on a 404, but takes an empty index as
-    /// "no books".
-    pub fn index_json(&self) -> Option<String> {
-        #[derive(serde::Serialize)]
-        struct Index<'a> {
-            books: Vec<&'a BookIndexEntry>,
-        }
-        let Books::Ready(c) = self.books() else {
-            return None;
-        };
-        let books = c.books().iter().map(|e| &e.meta).collect();
-        serde_json::to_string(&Index { books }).ok()
     }
 
     /// Book `id` at `rev`, if its file is still the one that was scanned. A published book whose
@@ -642,9 +638,8 @@ mod tests {
             return Err("broken".into());
         }
         Ok(Meta {
-            title: None,
-            author: None,
             rev,
+            ..Meta::default()
         })
     }
 
@@ -757,7 +752,7 @@ mod tests {
             let lib = lib.clone();
             std::thread::spawn(move || {
                 let mut s = Server::new("t".into(), Arc::default()).with_books(lib);
-                let r = s.handle("GET", "/books/index.json", Some("Bearer t"));
+                let r = s.handle("GET", "/books/list.json", Some("Bearer t"));
                 let _ = tx.send((r.status, r.text()));
             });
             answered.replace(rx.recv_timeout(Duration::from_secs(20)).ok());

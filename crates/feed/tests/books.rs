@@ -5,7 +5,10 @@ use datapad_feed::books::{
     parse_book, split_block, Books, Catalog, Library, SECTION_CHARS, SECTION_IMAGES,
 };
 use datapad_feed::http::{Server, Slot};
-use feeds::models::{book_id, Block, BlockKind, Book, BookIndex, BookIndexEntry, BookSection};
+use feeds::models::{
+    book_id, book_lookup_path, Block, BlockKind, Book, BookIndex, BookIndexEntry, BookList,
+    BookListQuery, BookSection, BookSort, BOOK_COLLECTIONS_PATH,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -293,14 +296,19 @@ fn get(s: &mut Server, path: &str) -> (u16, Vec<u8>) {
     (r.status, r.body)
 }
 
+/// The lookup answer for `id`.
+fn lookup(s: &mut Server, id: &str) -> BookIndex {
+    let (st, body) = get(s, &format!("/{}", book_lookup_path(&[id])));
+    assert_eq!(st, 200);
+    serde_json::from_slice(&body).unwrap()
+}
+
 #[test]
 fn routes_serve_rev_pinned_books() {
     let d = tmpdir("routes");
     let path = write_epub(&d, "Synth_B000", true);
     let (mut s, lib) = server(&d);
-    let (st, body) = get(&mut s, "/books/index.json");
-    assert_eq!(st, 200);
-    let idx: BookIndex = serde_json::from_slice(&body).unwrap();
+    let idx = lookup(&mut s, &book_id("Synth_B000"));
     assert_eq!(idx.books.len(), 1);
     let e = &idx.books[0];
     assert_eq!(
@@ -335,6 +343,8 @@ fn routes_serve_rev_pinned_books() {
         format!("{base}/01.json"),
         format!("{base}/img/0.png"),
         "/books/../reading/index.json".into(),
+        "/books/index.json".into(),
+        "/books/list.json/x".into(),
         "/books/".into(),
     ] {
         assert_eq!(get(&mut s, &bad).0, 404, "{bad}");
@@ -344,12 +354,12 @@ fn routes_serve_rev_pinned_books() {
         401
     );
     assert_eq!(
-        s.handle("GET", "/books/index.json", Some("Bearer no"))
+        s.handle("GET", "/books/list.json?sort=x", Some("Bearer no"))
             .status,
         401
     );
     assert_eq!(
-        s.handle("POST", "/books/index.json", Some("Bearer tok"))
+        s.handle("POST", "/books/list.json", Some("Bearer tok"))
             .status,
         405
     );
@@ -366,7 +376,7 @@ fn routes_serve_rev_pinned_books() {
     );
     assert_eq!(get(&mut s, &format!("{base}/img/0.pgm")).0, 404);
     assert!(lib.refresh());
-    let idx: BookIndex = serde_json::from_slice(&get(&mut s, "/books/index.json").1).unwrap();
+    let idx = lookup(&mut s, &e.id);
     assert_ne!(idx.books[0].rev, e.rev);
     assert_eq!(get(&mut s, &format!("{base}/book.json")).0, 404);
     let fresh = format!("/books/{}/{}/book.json", e.id, idx.books[0].rev);
@@ -405,7 +415,7 @@ fn id_and_rev_survive_a_move_and_a_copy() {
     std::fs::rename(d.join("Ana"), d.join("biblioteca/Ana")).unwrap();
     assert!(lib.refresh());
     assert_eq!(only(&lib), before);
-    assert_eq!(catalog(&lib).books()[0].collection, "biblioteca");
+    assert_eq!(before.collection, "biblioteca");
     // a copy with another mtime
     let p = d.join("biblioteca").join(rel);
     std::fs::write(&p, epub(true)).unwrap();
@@ -441,28 +451,53 @@ fn a_pinned_miss_wakes_the_scan_and_the_moved_book_is_served_again() {
     while get(&mut s, &url).0 != 200 {
         wait("no rescan after the miss");
     }
-    assert_eq!(catalog(&lib).books()[0].collection, "kindle");
+    assert_eq!(only(&lib).collection, "kindle");
+}
+
+/// Each books route, the pinned ones for a book that does not exist, and a bad query.
+fn statuses(s: &mut Server) -> Vec<u16> {
+    [
+        "collections.json",
+        "list.json",
+        "lookup.json?ids=0123456789ab",
+        "list.json?sort=x",
+        "0123456789ab/0123/book.json",
+        "0123456789ab/0123/0.json",
+        "0123456789ab/0123/img/0.pgm",
+        "index.json",
+    ]
+    .iter()
+    .map(|p| get(s, &format!("/books/{p}")).0)
+    .collect()
 }
 
 #[test]
-fn missing_or_unreadable_dir_answers_404_and_an_empty_one_an_empty_index() {
-    let empty = (200, b"{\"books\":[]}".to_vec());
-    let d = tmpdir("absent");
-    let books = d.join("books");
-    let (mut s, lib) = server(&books);
-    assert_eq!(get(&mut s, "/books/index.json").0, 404);
+fn every_books_route_follows_the_library_state() {
+    let gone = vec![404; 8];
+    let ready = vec![200, 200, 200, 400, 404, 404, 404, 404];
+    let books = tmpdir("states").join("books");
+    let slot: Slot = Arc::new(Mutex::new(None));
+    let mut bare = Server::new(TOKEN.into(), slot.clone());
+    assert_eq!(statuses(&mut bare), gone, "no library");
+    let lib = Arc::new(Library::new(books.clone()));
+    let mut s = Server::new(TOKEN.into(), slot).with_books(lib.clone());
+    let first = vec![503, 503, 503, 503, 503, 503, 503, 404];
+    assert_eq!(statuses(&mut s), first, "before the first scan");
+    lib.refresh();
+    assert_eq!(statuses(&mut s), gone, "missing dir");
     // the dir appears empty, then goes away again: the listing is the same, the answer is not
     std::fs::create_dir(&books).unwrap();
     lib.refresh();
-    assert_eq!(get(&mut s, "/books/index.json"), empty);
+    assert_eq!(statuses(&mut s), ready);
+    assert_eq!(
+        get(&mut s, "/books/list.json").1,
+        br#"{"total":0,"offset":0,"books":[],"letters":[]}"#
+    );
     std::fs::remove_dir(&books).unwrap();
     lib.refresh();
-    assert_eq!(get(&mut s, "/books/index.json").0, 404);
-    let slot: Slot = Arc::new(Mutex::new(None));
-    let mut bare = Server::new(TOKEN.into(), slot);
-    assert_eq!(get(&mut bare, "/books/index.json").0, 404);
+    assert_eq!(statuses(&mut s), gone, "dir gone");
     assert_eq!(
-        get(&mut bare, "/reading/index.json").0,
+        get(&mut s, "/reading/index.json").0,
         503,
         "notes unaffected"
     );
@@ -473,10 +508,80 @@ fn missing_or_unreadable_dir_answers_404_and_an_empty_one_an_empty_index() {
     if std::fs::read_dir(&d).is_ok() {
         eprintln!("running as root: mode-000 case skipped");
     } else {
-        let (mut s, _) = server(&d);
-        assert_eq!(get(&mut s, "/books/index.json").0, 404);
+        assert_eq!(statuses(&mut server(&d).0), gone, "unreadable dir");
     }
     std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// One page with one picture, and `meta` in the OPF metadata.
+fn small_epub(meta: &str, picture: Vec<u8>) -> Vec<u8> {
+    let opf = format!(
+        r#"<package><metadata>{meta}</metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#
+    );
+    zip(&[
+        (
+            "META-INF/container.xml",
+            br#"<container><rootfiles><rootfile full-path="o.opf"/></rootfiles></container>"#
+                .to_vec(),
+            false,
+        ),
+        ("o.opf", opf.into_bytes(), false),
+        ("c.xhtml", xhtml(r#"<p>x</p><img src="p.png"/>"#), false),
+        ("p.png", picture, false),
+    ])
+}
+
+#[test]
+fn authors_sort_by_file_as_and_large_images_are_served() {
+    let d = tmpdir("file-as");
+    for (stem, meta) in [
+        // EPUB 2; a second creator's file-as is not the author's
+        (
+            "two",
+            r#"<dc:creator opf:file-as="Zola, &#201;mile" opf:role="aut">Émile Zola</dc:creator><dc:creator opf:file-as="Aa">Bb</dc:creator>"#,
+        ),
+        // EPUB 3
+        (
+            "three",
+            r##"<dc:creator id="a">Ana Pérez</dc:creator><dc:creator id="b">Bo</dc:creator><meta refines="#b" property="file-as">Aa</meta><meta refines="#a" property="role">aut</meta><meta refines="#a" property="file-as">Pérez, Ana</meta>"##,
+        ),
+        ("plain", "<dc:creator>Quim</dc:creator>"),
+        ("none", "<dc:title>N</dc:title>"),
+    ] {
+        let p = d.join(format!("{stem}.epub"));
+        std::fs::write(p, small_epub(meta, png(900, 900))).unwrap();
+    }
+    let (mut s, _) = server(&d);
+    let mut list = |sort| {
+        let q = BookListQuery {
+            sort,
+            ..BookListQuery::default()
+        };
+        let l: BookList =
+            serde_json::from_slice(&get(&mut s, &format!("/{}", q.path())).1).unwrap();
+        l
+    };
+    let l = list(BookSort::Author);
+    let shown: Vec<Option<&str>> = l.books.iter().map(|b| b.author.as_deref()).collect();
+    assert_eq!(
+        shown,
+        [None, Some("Ana Pérez"), Some("Quim"), Some("Émile Zola")]
+    );
+    let letters: String = l.letters.iter().map(|l| l.letter).collect();
+    assert_eq!(letters, "#PQZ");
+    let stems: Vec<String> = list(BookSort::Title)
+        .books
+        .into_iter()
+        .map(|b| b.stem)
+        .collect();
+    assert_eq!(stems, ["none", "plain", "three", "two"]);
+    let c = get(&mut s, &format!("/{BOOK_COLLECTIONS_PATH}")).1;
+    assert_eq!(c, br#"{"collections":[{"name":"unsorted","books":4}]}"#);
+    // the 256 KiB bound is for the browse routes only
+    let b = &l.books[0];
+    let (st, pgm) = get(&mut s, &format!("/books/{}/{}/img/0.pgm", b.id, b.rev));
+    assert_eq!(st, 200);
+    assert!(pgm.len() > 256 * 1024, "{}", pgm.len());
 }
 
 /// Corpus gate over the real library (`cargo test -p datapad-feed -- --ignored books_real_library`).

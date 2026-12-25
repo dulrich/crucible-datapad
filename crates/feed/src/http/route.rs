@@ -22,7 +22,8 @@ pub(super) fn post_id(path: &str) -> Option<&str> {
     valid_item_id(id).then_some(id)
 }
 
-/// What a request addresses, parsed once from method + path (query stripped).
+/// What a request addresses, parsed once from method + path (query stripped, except
+/// for the browse routes of [`BookRoute`]).
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Route<'a> {
     Reading(ReadingRoute<'a>),
@@ -42,10 +43,12 @@ pub(super) enum ReadingRoute<'a> {
     Image(&'a str, u32),
 }
 
-/// `/books/*` routes.
+/// `/books/*` routes; the first three carry their raw query string.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum BookRoute<'a> {
-    Index,
+    Collections(&'a str),
+    List(&'a str),
+    Lookup(&'a str),
     Manifest(&'a str, &'a str),
     Section(&'a str, &'a str, u32),
     Image(&'a str, &'a str, u32),
@@ -70,7 +73,7 @@ impl<'a> Route<'a> {
         if method != "GET" {
             return Route::MethodNotAllowed;
         }
-        let path = path.split('?').next().unwrap_or("");
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
         if path == "/fleet.json" {
             return Route::Fleet;
         }
@@ -83,7 +86,7 @@ impl<'a> Route<'a> {
             });
         }
         if let Some(rest) = path.strip_prefix("/books/") {
-            return parse_book_route(rest).map_or(Route::NotFound, Route::Books);
+            return parse_book_route(rest, query).map_or(Route::NotFound, Route::Books);
         }
         let Some(name) = path.strip_prefix("/reading/") else {
             return Route::NotFound;
@@ -109,12 +112,15 @@ pub(super) fn route_num(s: &str, ext: &str) -> Option<u32> {
     ok.then(|| d.parse().ok()).flatten()
 }
 
-/// `/books/` routes: `index.json`, `<id>/<rev>/book.json`, `<id>/<rev>/<n>.json`,
+/// `/books/` routes: `collections.json`, `list.json`, `lookup.json`, `<id>/<rev>/book.json`, `<id>/<rev>/<n>.json`,
 /// `<id>/<rev>/img/<n>.pgm`; ids and revs are lowercase hex, anything else (traversal,
 /// encodings, extra segments) is `None`.
-pub(super) fn parse_book_route(rest: &str) -> Option<BookRoute<'_>> {
-    if rest == "index.json" {
-        return Some(BookRoute::Index);
+pub(super) fn parse_book_route<'a>(rest: &'a str, query: &'a str) -> Option<BookRoute<'a>> {
+    match rest {
+        "collections.json" => return Some(BookRoute::Collections(query)),
+        "list.json" => return Some(BookRoute::List(query)),
+        "lookup.json" => return Some(BookRoute::Lookup(query)),
+        _ => {}
     }
     let seg: Vec<&str> = rest.split('/').collect();
     let (id, rev) = match seg.as_slice() {

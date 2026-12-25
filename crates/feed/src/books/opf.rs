@@ -9,6 +9,8 @@ use crate::util::percent_decode_lossy;
 pub struct Opf {
     pub title: Option<String>,
     pub author: Option<String>,
+    /// Sort form of `author`: its `opf:file-as` (EPUB 2), else the `file-as` that refines it.
+    pub author_file_as: Option<String>,
     /// Spine documents in reading order (member paths).
     pub spine: Vec<String>,
     /// Stylesheet members.
@@ -91,8 +93,12 @@ impl Opf {
         let mut items: Vec<(String, String, String, String)> = Vec::new(); // id, path, type, props
         let mut spine_ids = Vec::new();
         let mut toc_id = None;
+        let mut author_id = None;
+        let mut file_as: Vec<(&str, String)> = Vec::new(); // refined id, value
         for (i, t) in toks.iter().enumerate() {
-            let Tok::Start { name, .. } = t else { continue };
+            let Tok::Start { name, attrs, empty } = t else {
+                continue;
+            };
             match local(name) {
                 "title" if o.title.is_none() => {
                     o.title = Some(text_until(&toks, i + 1, "title").0).filter(|s| !s.is_empty());
@@ -100,6 +106,18 @@ impl Opf {
                 "creator" if o.author.is_none() => {
                     o.author =
                         Some(text_until(&toks, i + 1, "creator").0).filter(|s| !s.is_empty());
+                    if o.author.is_some() {
+                        author_id = t.attr("id");
+                        o.author_file_as = attrs
+                            .iter()
+                            .find(|(k, v)| local(k) == "file-as" && !v.trim().is_empty())
+                            .map(|(_, v)| v.clone());
+                    }
+                }
+                "meta" if !empty && t.attr("property") == Some("file-as") => {
+                    if let Some(id) = t.attr("refines").and_then(|r| r.strip_prefix('#')) {
+                        file_as.push((id, text_until(&toks, i + 1, "meta").0));
+                    }
                 }
                 "item" => {
                     let path = t.attr("href").and_then(|h| resolve(&opf_path, h));
@@ -118,6 +136,12 @@ impl Opf {
                 }
                 _ => {}
             }
+        }
+        if o.author_file_as.is_none() {
+            o.author_file_as = file_as
+                .into_iter()
+                .find(|(id, v)| Some(*id) == author_id && !v.is_empty())
+                .map(|(_, v)| v);
         }
         for id in &spine_ids {
             if let Some(it) = items.iter().find(|it| &it.0 == id) {

@@ -3,6 +3,7 @@
 //! one byte-budgeted LRU, and member images encoded through the shared image cache. No
 //! subprocess, no extracted copy on disk.
 
+mod browse;
 mod library;
 pub mod opf;
 pub mod xhtml;

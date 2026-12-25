@@ -6,6 +6,7 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 - datapad-feed: the books dir is scanned recursively (without `originals/`) in the background every 5 minutes, and at once when a requested book has moved or changed; other routes keep answering meanwhile. `probe-books` also lists duplicate and failed files.
 - datapad-feed: a book's rev now follows its content instead of its modification time, so cached books download once more; ids do not change when a file moves between collection folders.
+- datapad-feed: books are browsed through `/books/collections.json`, `/books/list.json` (pages of at most 64, by author or title, with letter offsets and a search that ignores case and accents) and `/books/lookup.json` (by id). `/books/index.json` is gone (404); Kindle releases up to 0.20.0 then keep their cached books. All books routes answer 503 until the first scan has finished.
 
 ## 0.20.0 — 2026-12-25
 

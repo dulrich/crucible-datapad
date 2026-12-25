@@ -19,6 +19,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod books;
 mod builder;
 mod images;
 mod route;
@@ -26,7 +27,7 @@ mod route;
 use builder::Clock;
 pub use builder::{Builder, Slot};
 pub use images::{ImageCache, ImageKey, Images, IMAGE_CACHE_BYTES, WARM_QUEUE, WARM_TOP};
-use route::{error, resp, AwayRoute, BookRoute, ReadingRoute, Route, PGM};
+use route::{error, resp, AwayRoute, ReadingRoute, Route, PGM};
 
 /// A bundle older than this is rebuilt even without a vault change (seconds).
 pub const TTL_SECS: u64 = 300;
@@ -206,35 +207,6 @@ impl Server {
         self
     }
 
-    fn respond_books(&self, route: &BookRoute<'_>) -> Response {
-        let Some(lib) = self.books.as_ref() else {
-            return error(404, "not found");
-        };
-        let found = match *route {
-            BookRoute::Index => lib.index_json().map(|b| resp(200, &b)),
-            BookRoute::Manifest(id, rev) => lib.served(id, rev).map(|s| resp(200, &s.book_json)),
-            BookRoute::Section(id, rev, n) => lib
-                .served(id, rev)
-                .and_then(|s| s.sections.get(n as usize).map(|b| resp(200, b))),
-            BookRoute::Image(id, rev, n) => self.book_image(lib, id, rev, n),
-        };
-        found.unwrap_or_else(|| error(404, "not found"))
-    }
-
-    fn book_image(&self, lib: &Library, id: &str, rev: &str, n: u32) -> Option<Response> {
-        let book = lib.fresh(id, rev)?;
-        let member = lib.parsed(&book)?.images.get(n as usize)?.clone();
-        let key = ImageKey::Member(book.path.clone(), member.clone(), rev.to_string());
-        let body = self
-            .images
-            .get_or_encode(key, || lib.encode_image(&book, &member))?;
-        Some(Response {
-            status: 200,
-            content_type: PGM,
-            body,
-        })
-    }
-
     /// Serves `/away/*` from `slot` (503 until its first build lands, or without a slot).
     pub fn with_away(mut self, slot: AwaySlot) -> Server {
         self.away = Some(slot);
@@ -270,8 +242,8 @@ impl Server {
             .ok_or_else(|| error(503, "source unavailable"))
     }
 
-    /// Pure request handler: method, path (query stripped), `Authorization` header value.
-    /// Order: method (405), bearer (401), then the route (503 / 404 / 200). The mark-read
+    /// Pure request handler: method, path with any query string, `Authorization` header value.
+    /// Order: method (405), bearer (401), then the route (503 / 404 / 400 / 200). The mark-read
     /// route is served only by [`Server::handle_post`]; here it is a 405 like any non-`GET`.
     pub fn handle(&mut self, method: &str, path: &str, auth: Option<&str>) -> Response {
         self.respond(Route::parse(method, path), auth)

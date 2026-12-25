@@ -17,8 +17,11 @@ the Kindle datapad: GET /reading/index.json and GET /reading/<id>.json, and\n\
 POST /reading/<id>/read {\"read\":true|false} (writes the note's `read` frontmatter through the daemon),\n\
 GET /fleet.json (a short Command Center fleet summary, cached 30 s), and the away-screen assets\n\
 GET /away/index.json (gallery entries + 3-2-1 quotes from daily notes and <vault>/quotes/<collection>/<yyyy-mm-dd>.md) and GET /away/<id>/<portrait|landscape>.pgm,\n\
-and the EPUB library GET /books/index.json, /books/<id>/<rev>/book.json, /books/<id>/<rev>/<n>.json and\n\
-/books/<id>/<rev>/img/<n>.pgm (rev-pinned: a stale rev is 404).\n\
+and the EPUB library: GET /books/collections.json (names and book counts),\n\
+GET /books/list.json?collection=NAME&sort=author|title&offset=N&limit=N&q=WORDS (a page of at most 64 books, all\n\
+parameters optional), GET /books/lookup.json?ids=ID,ID... (at most 64 ids), and /books/<id>/<rev>/book.json,\n\
+/books/<id>/<rev>/<n>.json and /books/<id>/<rev>/img/<n>.pgm (rev-pinned: a stale rev is 404).\n\
+Every books route is 503 until the first library scan has finished.\n\
 \n\
   --source SPEC    a reading source, repeatable: '<view file>#<view name>[|day][|created-desc][|queue=NAME]'\n\
                    (day: run on today's day note only; created-desc: newest first;\n\
@@ -42,7 +45,7 @@ and the EPUB library GET /books/index.json, /books/<id>/<rev>/book.json, /books/
                    missing = no fortune sets)\n\
   --books DIR      EPUB library dir (default $DATAPAD_FEED_BOOKS, else\n\
                    $XDG_DATA_HOME/datapad-feed/books, else $HOME/.local/share/datapad-feed/books;\n\
-                   missing or unreadable = empty books index)\n\
+                   missing or unreadable = 404 on every books route)\n\
   probe-books      parse every EPUB under --books (recursive, without originals/) and print per book:\n\
                    sections, chars, images, TOC entries, note refs, notes, unresolved TOC/note refs and\n\
                    parse errors, then the duplicate and the failed files and totals\n\
