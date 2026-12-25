@@ -43,8 +43,9 @@ and the EPUB library GET /books/index.json, /books/<id>/<rev>/book.json, /books/
   --books DIR      EPUB library dir (default $DATAPAD_FEED_BOOKS, else\n\
                    $XDG_DATA_HOME/datapad-feed/books, else $HOME/.local/share/datapad-feed/books;\n\
                    missing or unreadable = empty books index)\n\
-  probe-books      parse every EPUB in --books and print per book: sections, chars, images, TOC entries,\n\
-                   note refs, notes, unresolved TOC/note refs and parse errors, then totals\n\
+  probe-books      parse every EPUB under --books (recursive, without originals/) and print per book:\n\
+                   sections, chars, images, TOC entries, note refs, notes, unresolved TOC/note refs and\n\
+                   parse errors, then the duplicate and the failed files and totals\n\
   probe-views      print per-view row counts from the cv daemon (aggregate counts only)\n\
   image-trial      write DIR/<name>-trial.pgm per SRC: a 1072x1448 sheet tiling 6 e-ink encoder variants\n\
                    (r1c1 = the 0.1.x encode, r3c2 = the default) and print a legend of tile position -> options\n\

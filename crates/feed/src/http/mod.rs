@@ -222,16 +222,12 @@ impl Server {
     }
 
     fn book_image(&self, lib: &Library, id: &str, rev: &str, n: u32) -> Option<Response> {
-        let (path, stamp) = lib.locate(id, rev)?;
-        // never another revision's bytes: the file must still be at this rev's stamp
-        if crate::util::stamp(&path) != Some(stamp) {
-            return None;
-        }
-        let member = lib.served(id, rev)?.images.get(n as usize)?.clone();
-        let key = ImageKey::Member(path.clone(), member.clone(), rev.to_string());
+        let book = lib.fresh(id, rev)?;
+        let member = lib.parsed(&book)?.images.get(n as usize)?.clone();
+        let key = ImageKey::Member(book.path.clone(), member.clone(), rev.to_string());
         let body = self
             .images
-            .get_or_encode(key, || Library::encode_image(&path, &member))?;
+            .get_or_encode(key, || lib.encode_image(&book, &member))?;
         Some(Response {
             status: 200,
             content_type: PGM,

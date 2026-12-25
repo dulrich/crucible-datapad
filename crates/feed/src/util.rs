@@ -1,6 +1,7 @@
 //! Exporter-internal helpers shared by more than one module: the file stamp, FNV-1a, percent
 //! decoding and the byte-capped LRU.
 
+pub use feeds::models::{fnv1a, FNV_OFFSET};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::path::Path;
@@ -12,19 +13,6 @@ pub type Stamp = (u64, std::time::SystemTime);
 pub fn stamp(p: &Path) -> Option<Stamp> {
     let m = std::fs::metadata(p).ok()?;
     Some((m.len(), m.modified().ok()?))
-}
-
-/// The standard FNV-1a 64 offset basis.
-pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-
-/// FNV-1a 64 of `data`, continuing from `seed` (start from [`FNV_OFFSET`] or a previous hash).
-pub fn fnv1a(seed: u64, data: &[u8]) -> u64 {
-    let mut h = seed;
-    for b in data {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
 }
 
 /// Percent-decoding core. `hex` reads the escape at byte `i` of `s` (`b[i] == b'%'`). Strict:

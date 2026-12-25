@@ -2,12 +2,13 @@
 //! parsed and served through `Server::handle`; plus the `#[ignore]` corpus gate.
 
 use datapad_feed::books::{
-    book_id, parse_book, split_block, Library, SECTION_CHARS, SECTION_IMAGES,
+    parse_book, split_block, Books, Catalog, Library, SECTION_CHARS, SECTION_IMAGES,
 };
 use datapad_feed::http::{Server, Slot};
-use feeds::models::{Block, BlockKind, Book, BookIndex, BookSection};
+use feeds::models::{book_id, Block, BlockKind, Book, BookIndex, BookIndexEntry, BookSection};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 fn tmpdir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("dpfeed-books-{}-{name}", std::process::id()));
@@ -16,7 +17,15 @@ fn tmpdir(name: &str) -> PathBuf {
     d
 }
 
-/// Minimal zip: local headers + central directory + EOCD (CRC 0: the reader does not check).
+fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0u32, |crc, b| {
+        (0..8).fold(crc ^ u32::from(*b), |c, _| {
+            (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg())
+        })
+    })
+}
+
+/// Minimal zip: local headers + central directory + EOCD.
 fn zip(members: &[(&str, Vec<u8>, bool)]) -> Vec<u8> {
     let (mut out, mut cd) = (Vec::new(), Vec::new());
     for (name, data, deflate) in members {
@@ -36,7 +45,7 @@ fn zip(members: &[(&str, Vec<u8>, bool)]) -> Vec<u8> {
             h.extend(0u16.to_le_bytes());
             h.extend(method.to_le_bytes());
             h.extend([0u8; 4]); // time, date
-            h.extend(0u32.to_le_bytes()); // crc
+            h.extend(crc32(data).to_le_bytes());
             h.extend((body.len() as u32).to_le_bytes());
             h.extend((data.len() as u32).to_le_bytes());
             h.extend((name.len() as u16).to_le_bytes());
@@ -91,6 +100,11 @@ fn prose(n: usize) -> String {
 /// Spine: c1 (heading, noteref, 1-px rule, a real image, class italics), c2 (long chapter of
 /// many paragraphs), c3 (one oversized bold paragraph), notes (footnote aside).
 fn epub(nav: bool) -> Vec<u8> {
+    epub_with(nav, "b")
+}
+
+/// [`epub`] with `mark` (one letter) in the first chapter.
+fn epub_with(nav: bool, mark: &str) -> Vec<u8> {
     let container = br#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#.to_vec();
     let opf = format!(
         r#"<?xml version="1.0"?><package><metadata><dc:title>Synthetic &amp; Book</dc:title><dc:creator>A. Author</dc:creator></metadata><manifest>
@@ -112,9 +126,10 @@ fn epub(nav: bool) -> Vec<u8> {
         r##"<nav epub:type="toc"><ol><li><a href="text/c1.xhtml">Chapter One</a><ol><li><a href="text/c1.xhtml#sub">Sub</a></li></ol></li><li><a href="text/c2.xhtml">Chapter Two</a></li><li><a href="text/c3.xhtml#big">Big</a></li></ol></nav>"##,
     );
     let ncx = br#"<?xml version="1.0"?><ncx><navMap><navPoint id="a"><navLabel><text>One (ncx)</text></navLabel><content src="text/c1.xhtml"/><navPoint id="b"><navLabel><text>Sub (ncx)</text></navLabel><content src="text/c1.xhtml#sub"/></navPoint></navPoint><navPoint id="c"><navLabel><text>Two (ncx)</text></navLabel><content src="text/c2.xhtml"/></navPoint></navMap></ncx>"#.to_vec();
-    let c1 = xhtml(
+    let mut c1 = xhtml(
         r##"<h1>Chapter One</h1><p class="it">Slanted text<a epub:type="noteref" href="notes.xhtml#fn1">1</a>.</p><img src="../img/rule.png"/><p id="sub">After the rule.</p><img src="../img/pic.png" alt="a picture"/>"##,
     );
+    c1.extend(format!("<!-- {mark} -->").bytes());
     let c2: String = (0..120)
         .map(|i| format!("<p>Paragraph {i}. {}</p>", prose(800)))
         .collect();
@@ -268,6 +283,7 @@ const TOKEN: &str = "tok";
 
 fn server(dir: &Path) -> (Server, Arc<Library>) {
     let lib = Arc::new(Library::new(dir.to_path_buf()));
+    lib.refresh();
     let slot: Slot = Arc::new(Mutex::new(None));
     (Server::new(TOKEN.into(), slot).with_books(lib.clone()), lib)
 }
@@ -337,11 +353,17 @@ fn routes_serve_rev_pinned_books() {
             .status,
         405
     );
-    // a changed file is a new rev; the old rev is 404 at once, before any rescan
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    let mut bytes = std::fs::read(&path).unwrap();
-    bytes.extend(b"\0");
+    assert!(!lib.wait_wake(Duration::ZERO), "no miss above wakes a scan");
+    // a changed member is a new rev; the old rev is 404 at once, before any rescan
+    let bytes = epub_with(true, "c");
+    assert_eq!(bytes.len(), std::fs::read(&path).unwrap().len());
     std::fs::write(&path, &bytes).unwrap();
+    touch(&path, 60);
+    assert_eq!(
+        get(&mut s, &format!("{base}/book.json")).0,
+        404,
+        "parsed book retained"
+    );
     assert_eq!(get(&mut s, &format!("{base}/img/0.pgm")).0, 404);
     assert!(lib.refresh());
     let idx: BookIndex = serde_json::from_slice(&get(&mut s, "/books/index.json").1).unwrap();
@@ -349,6 +371,77 @@ fn routes_serve_rev_pinned_books() {
     assert_eq!(get(&mut s, &format!("{base}/book.json")).0, 404);
     let fresh = format!("/books/{}/{}/book.json", e.id, idx.books[0].rev);
     assert_eq!(get(&mut s, &fresh).0, 200);
+}
+
+/// Moves the mtime `secs` ahead: a new stamp without waiting for the clock.
+fn touch(p: &Path, secs: u64) {
+    let f = std::fs::File::options().write(true).open(p).unwrap();
+    f.set_modified(SystemTime::now() + Duration::from_secs(secs))
+        .unwrap();
+}
+
+fn catalog(lib: &Library) -> Arc<Catalog> {
+    match lib.books() {
+        Books::Ready(c) => c,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn only(lib: &Library) -> BookIndexEntry {
+    let c = catalog(lib);
+    assert_eq!(c.books().len(), 1);
+    c.books()[0].meta.clone()
+}
+
+#[test]
+fn id_and_rev_survive_a_move_and_a_copy() {
+    let d = tmpdir("move");
+    let rel = "Ana/Uno (1)/uno.epub";
+    std::fs::create_dir_all(d.join("Ana/Uno (1)")).unwrap();
+    std::fs::write(d.join(rel), epub(true)).unwrap();
+    let (_, lib) = server(&d);
+    let before = only(&lib);
+    std::fs::create_dir(d.join("biblioteca")).unwrap();
+    std::fs::rename(d.join("Ana"), d.join("biblioteca/Ana")).unwrap();
+    assert!(lib.refresh());
+    assert_eq!(only(&lib), before);
+    assert_eq!(catalog(&lib).books()[0].collection, "biblioteca");
+    // a copy with another mtime
+    let p = d.join("biblioteca").join(rel);
+    std::fs::write(&p, epub(true)).unwrap();
+    touch(&p, 60);
+    assert!(lib.refresh());
+    assert_eq!(only(&lib), before);
+}
+
+#[test]
+fn a_pinned_miss_wakes_the_scan_and_the_moved_book_is_served_again() {
+    let d = tmpdir("wake");
+    let path = write_epub(&d, "Synth_B000", true);
+    let lib = Arc::new(Library::new(d.clone()));
+    let slot: Slot = Arc::new(Mutex::new(None));
+    let mut s = Server::new(TOKEN.into(), slot).with_books(lib.clone());
+    let scanner = lib.clone();
+    // the interval never elapses here: after the first scan only a wake can rescan
+    std::thread::spawn(move || scanner.run(Duration::from_secs(3600)));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let wait = |what: &str| {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    while matches!(lib.books(), Books::NotScanned) {
+        wait("no first scan");
+    }
+    let e = only(&lib);
+    let url = format!("/books/{}/{}/book.json", e.id, e.rev);
+    assert_eq!(get(&mut s, &url).0, 200);
+    std::fs::create_dir(d.join("kindle")).unwrap();
+    std::fs::rename(&path, d.join("kindle/Synth_B000.epub")).unwrap();
+    assert_eq!(get(&mut s, &url).0, 404);
+    while get(&mut s, &url).0 != 200 {
+        wait("no rescan after the miss");
+    }
+    assert_eq!(catalog(&lib).books()[0].collection, "kindle");
 }
 
 #[test]
@@ -395,17 +488,18 @@ fn books_real_library() {
         return;
     };
     let dir = Path::new(&dir);
-    let Ok(rd) = std::fs::read_dir(dir) else {
+    let lib = Library::new(dir.to_path_buf());
+    lib.refresh();
+    let Books::Ready(found) = lib.books() else {
         eprintln!("books_real_library: {} absent, skipped", dir.display());
         return;
     };
-    let mut paths: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "epub"))
+    let mut failures: Vec<String> = found
+        .failures()
+        .iter()
+        .map(|f| format!("{}: scan: {}", f.path.display(), f.error))
         .collect();
-    paths.sort();
-    let mut failures = Vec::new();
+    let paths: Vec<&Path> = found.books().iter().map(|e| e.path.as_path()).collect();
     for p in &paths {
         let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
         // B004A8ZWM4: Calibre reported a missing image resource (rsrc1JA); exempt only from

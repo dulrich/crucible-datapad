@@ -1,21 +1,23 @@
-//! The EPUB library behind `/books/*`: a metadata-only scan of the books dir, lazily parsed
-//! books (zip -> OPF -> XHTML -> sections) held in one byte-budgeted LRU, and member images
-//! encoded through the shared image cache. No subprocess, no extracted copy on disk.
+//! The EPUB library behind `/books/*`: a background metadata-only scan of the books dir
+//! ([`Library`]), lazily parsed books (zip -> OPF -> XHTML -> sections, [`parse_book`]) held in
+//! one byte-budgeted LRU, and member images encoded through the shared image cache. No
+//! subprocess, no extracted copy on disk.
 
+mod library;
 pub mod opf;
 pub mod xhtml;
 pub mod xml;
 pub mod zip;
 
-use crate::bundle::{encode_pgm, output_dims, probe_bytes, EncodeOpts, ENCODER_VERSION};
-use crate::util::{fnv1a, stamp, ByteLru, Stamp, Weigh, FNV_OFFSET};
-use feeds::models::{
-    Anchor, Block, BlockKind, Book, BookIndex, BookIndexEntry, BookSection, Note, SectionInfo,
-    TocEntry,
-};
+use crate::bundle::{output_dims, probe_bytes, EncodeOpts, ENCODER_VERSION};
+use crate::util::{fnv1a, FNV_OFFSET};
+use feeds::models::{Anchor, Block, BlockKind, Book, BookSection, Note, SectionInfo, TocEntry};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+
+pub use library::{
+    probe_books, Books, Catalog, Counts, Entry, FailedFile, Library, Meta, Served, BOOKS_POLL,
+};
 
 /// Section bound in flow text chars. Measured on the host (`ui::ItemLayout::new`, portrait,
 /// preset 1, release): a 40,000-char section lays out in about the time of a 60,000-char
@@ -35,18 +37,10 @@ pub const BOOKS_BYTES: usize = 48 * 1024 * 1024;
 /// Part of every rev: bump when parsing or sectioning changes the served bytes.
 pub const BOOKS_FORMAT: &str = "books-1";
 
-/// Book id: the first 12 hex digits of FNV-1a 64 over the file stem (stable across revs).
-pub fn book_id(stem: &str) -> String {
-    format!("{:016x}", fnv1a(FNV_OFFSET, stem.as_bytes()))[..12].to_string()
-}
-
-/// Book rev: FNV-1a 64 hex over `(len, mtime ns)`, [`BOOKS_FORMAT`] and the image encoder.
-pub fn book_rev(st: &Stamp) -> String {
-    let ns =
-        st.1.duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-    let mut h = fnv1a(FNV_OFFSET, &st.0.to_le_bytes());
-    h = fnv1a(h, &ns.to_le_bytes());
+/// Book rev: FNV-1a 64 hex over the archive's content digest ([`zip::Zip::digest`]),
+/// [`BOOKS_FORMAT`] and the image encoder. A copy, a move or a new mtime keeps it.
+pub fn book_rev(digest: u64) -> String {
+    let mut h = fnv1a(FNV_OFFSET, &digest.to_le_bytes());
     h = fnv1a(h, BOOKS_FORMAT.as_bytes());
     h = fnv1a(h, ENCODER_VERSION.as_bytes());
     format!("{h:016x}")
@@ -204,8 +198,12 @@ fn place_image(
 
 /// Parses the EPUB at `path` into a manifest and its sections.
 pub fn parse_book(path: &Path, id: &str, rev: &str) -> Result<Parsed, String> {
-    let zip = zip::Zip::open(path)?;
-    let (_, opf) = opf::Opf::read(&zip)?;
+    parse_zip(&zip::Zip::open(path)?, &stem_of(path), id, rev)
+}
+
+/// [`parse_book`] over an open archive; `stem` is the title of a book whose OPF has none.
+fn parse_zip(zip: &zip::Zip, stem: &str, id: &str, rev: &str) -> Result<Parsed, String> {
+    let (_, opf) = opf::Opf::read(zip)?;
     let mut css = xhtml::Css::default();
     for c in &opf.css {
         if let Ok(s) = zip.text(c) {
@@ -237,7 +235,7 @@ pub fn parse_book(path: &Path, id: &str, rev: &str) -> Result<Parsed, String> {
         doc.blocks.retain_mut(|b| {
             shift.push(kept);
             let keep = b.kind != BlockKind::Image
-                || place_image(b, &zip, id, rev, &mut p.images, &mut p.stats);
+                || place_image(b, zip, id, rev, &mut p.images, &mut p.stats);
             kept += u32::from(keep);
             keep
         });
@@ -337,7 +335,7 @@ pub fn parse_book(path: &Path, id: &str, rev: &str) -> Result<Parsed, String> {
             blocks,
         });
     }
-    for t in opf.toc(&zip) {
+    for t in opf.toc(zip) {
         let file = t.href.split('#').next().unwrap_or("");
         match anchors.get(&t.href).or_else(|| anchors.get(file)) {
             Some(&anchor) => p.book.toc.push(TocEntry {
@@ -350,7 +348,7 @@ pub fn parse_book(path: &Path, id: &str, rev: &str) -> Result<Parsed, String> {
     }
     p.book.id = id.to_string();
     p.book.rev = rev.to_string();
-    p.book.title = opf.title.unwrap_or_else(|| stem_of(path));
+    p.book.title = opf.title.unwrap_or_else(|| stem.to_string());
     p.book.author = opf.author;
     for (i, blocks) in secs.out.into_iter().enumerate() {
         let chars: usize = blocks.iter().map(|b| b.text.chars().count()).sum();
@@ -372,272 +370,4 @@ fn stem_of(path: &Path) -> String {
     path.file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-/// A parsed book as served: pre-serialized manifest and sections.
-#[derive(Debug)]
-pub struct Served {
-    pub book_json: String,
-    pub sections: Vec<String>,
-    pub images: Vec<String>,
-    pub bytes: usize,
-}
-
-impl Weigh for Arc<Served> {
-    fn weight(&self) -> usize {
-        self.bytes
-    }
-}
-
-#[derive(Debug, Clone)]
-struct Entry {
-    meta: BookIndexEntry,
-    path: PathBuf,
-    stamp: Stamp,
-}
-
-struct State {
-    entries: Vec<Entry>,
-    index_json: String,
-    stamps: Vec<(PathBuf, Stamp)>,
-    lru: ByteLru<String, Arc<Served>>,
-    dir_error: bool,
-    scanned: bool,
-}
-
-/// The books dir state (cheap to share; all methods lock briefly, a parse holds the lock).
-pub struct Library {
-    dir: PathBuf,
-    state: Mutex<State>,
-}
-
-const EMPTY_INDEX: &str = "{\"books\":[]}";
-
-impl Library {
-    /// A library over `dir`, scanned once now.
-    pub fn new(dir: PathBuf) -> Library {
-        let lib = Library {
-            dir,
-            state: Mutex::new(State {
-                entries: Vec::new(),
-                index_json: EMPTY_INDEX.into(),
-                stamps: Vec::new(),
-                lru: ByteLru::new(BOOKS_BYTES),
-                dir_error: false,
-                scanned: false,
-            }),
-        };
-        lib.refresh();
-        lib
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// The `*.epub` files with their stamps, sorted; `Err` if the dir is unreadable.
-    fn list(&self) -> Result<Vec<(PathBuf, Stamp)>, String> {
-        let rd = std::fs::read_dir(&self.dir).map_err(|e| e.to_string())?;
-        let mut v: Vec<(PathBuf, Stamp)> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .is_some_and(|x| x.eq_ignore_ascii_case("epub"))
-            })
-            .filter_map(|p| Some((p.clone(), stamp(&p)?)))
-            .collect();
-        v.sort();
-        Ok(v)
-    }
-
-    /// Rescans the dir if any file's `(len, mtime)` changed; metadata only (container + OPF).
-    /// An unreadable or missing dir serves no index ([`Library::index_json`]) and logs once.
-    /// Returns whether the index changed.
-    pub fn refresh(&self) -> bool {
-        let list = self.list();
-        let Ok(mut st) = self.state.lock() else {
-            return false;
-        };
-        let list = match list {
-            Ok(l) => {
-                st.dir_error = false;
-                l
-            }
-            Err(e) => {
-                if !st.dir_error {
-                    eprintln!(
-                        "datapad-feed: books dir {}: {e} (no index)",
-                        self.dir.display()
-                    );
-                }
-                st.dir_error = true;
-                Vec::new()
-            }
-        };
-        if st.scanned && list == st.stamps {
-            return false;
-        }
-        st.scanned = true;
-        let old = std::mem::take(&mut st.entries);
-        let mut entries: Vec<Entry> = Vec::new();
-        for (path, stamp) in &list {
-            if let Some(e) = old.iter().find(|e| &e.path == path && e.stamp == *stamp) {
-                entries.push(e.clone());
-                continue;
-            }
-            let stem = stem_of(path);
-            let id = book_id(&stem);
-            if entries.iter().any(|e| e.meta.id == id) {
-                eprintln!("datapad-feed: books: id collision for {stem}, skipped");
-                continue;
-            }
-            let meta = zip::Zip::open(path).and_then(|z| opf::Opf::read(&z));
-            match meta {
-                Ok((_, o)) => entries.push(Entry {
-                    meta: BookIndexEntry {
-                        id,
-                        title: o.title.unwrap_or_else(|| stem.clone()),
-                        author: o.author,
-                        stem,
-                        rev: book_rev(stamp),
-                    },
-                    path: path.clone(),
-                    stamp: *stamp,
-                }),
-                Err(e) => eprintln!("datapad-feed: books: {stem}: {e}"),
-            }
-        }
-        let idx = BookIndex {
-            books: entries.iter().map(|e| e.meta.clone()).collect(),
-        };
-        st.index_json = serde_json::to_string(&idx).unwrap_or_else(|_| EMPTY_INDEX.into());
-        st.stamps = list;
-        let live: Vec<String> = entries.iter().map(|e| e.meta.id.clone()).collect();
-        st.lru
-            .retain(|k| live.iter().any(|id| k.starts_with(id.as_str())));
-        st.entries = entries;
-        true
-    }
-
-    /// The serialized index; `None` while the dir is missing or unreadable. The device keeps
-    /// its cached index on a 404, but takes an empty index as "no books".
-    pub fn index_json(&self) -> Option<String> {
-        let st = self.state.lock().ok()?;
-        (!st.dir_error).then(|| st.index_json.clone())
-    }
-
-    /// `(path, stamp)` of book `id` at `rev`; `None` for an unknown id or a stale rev.
-    pub fn locate(&self, id: &str, rev: &str) -> Option<(PathBuf, Stamp)> {
-        let st = self.state.lock().ok()?;
-        st.entries
-            .iter()
-            .find(|e| e.meta.id == id && e.meta.rev == rev)
-            .map(|e| (e.path.clone(), e.stamp))
-    }
-
-    /// The served book `id` at `rev`, parsed on first use and kept in the LRU.
-    pub fn served(&self, id: &str, rev: &str) -> Option<Arc<Served>> {
-        let (path, stamp) = self.locate(id, rev)?;
-        let key = format!("{id}/{rev}");
-        let mut st = self.state.lock().ok()?;
-        if let Some(s) = st.lru.get(&key) {
-            return Some(s);
-        }
-        if crate::util::stamp(&path) != Some(stamp) {
-            return None;
-        }
-        let p = match parse_book(&path, id, rev) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("datapad-feed: books: parse {}: {e}", path.display());
-                return None;
-            }
-        };
-        let sections: Vec<String> = p
-            .sections
-            .iter()
-            .filter_map(|s| serde_json::to_string(s).ok())
-            .collect();
-        let book_json = serde_json::to_string(&p.book).ok()?;
-        let bytes = book_json.len() + sections.iter().map(String::len).sum::<usize>();
-        let s = Arc::new(Served {
-            book_json,
-            sections,
-            images: p.images,
-            bytes,
-        });
-        st.lru.insert(key, s.clone());
-        Some(s)
-    }
-
-    /// Retained parsed bytes (tests, logs).
-    pub fn retained(&self) -> usize {
-        self.state.lock().map_or(0, |s| s.lru.bytes())
-    }
-
-    /// Encodes archive member `member` of the EPUB at `path` (the PGM the manifest dims advertise).
-    pub fn encode_image(path: &Path, member: &str) -> Option<Vec<u8>> {
-        let bytes = zip::Zip::open(path).ok()?.read(member).ok()?;
-        encode_pgm(&bytes).map(|(_, _, pgm)| pgm)
-    }
-
-    /// Polls [`Library::refresh`] forever.
-    pub fn run(self: Arc<Self>, every: std::time::Duration) {
-        loop {
-            std::thread::sleep(every);
-            if self.refresh() {
-                eprintln!("datapad-feed: books index rescanned");
-            }
-        }
-    }
-}
-
-/// `probe-books`: per-book counts and diagnostics, then totals.
-pub fn probe_books(dir: &Path) -> Result<String, String> {
-    let lib = Library::new(dir.to_path_buf());
-    let entries = lib.state.lock().map_err(|_| "lock")?.entries.clone();
-    let mut out = String::from("stem\tsections\tchars\timages\ttoc\tnote_refs\tnotes\tunresolved_toc\tunresolved_notes\terrors\n");
-    let mut tot = [0usize; 8];
-    let mut failed = 0;
-    for e in &entries {
-        match parse_book(&e.path, &e.meta.id, &e.meta.rev) {
-            Ok(p) => {
-                let row = [
-                    p.sections.len(),
-                    p.book.chars as usize,
-                    p.images.len(),
-                    p.book.toc.len(),
-                    p.stats.note_refs,
-                    p.book.notes.len(),
-                    p.stats.unresolved_toc,
-                    p.stats.unresolved_notes,
-                ];
-                for (t, v) in tot.iter_mut().zip(row) {
-                    *t += v;
-                }
-                let cells: Vec<String> = row.iter().map(ToString::to_string).collect();
-                out.push_str(&format!(
-                    "{}\t{}\t{}\n",
-                    e.meta.stem,
-                    cells.join("\t"),
-                    p.stats.errors.len()
-                ));
-                for err in p.stats.errors.iter().take(3) {
-                    out.push_str(&format!("  error: {err}\n"));
-                }
-            }
-            Err(err) => {
-                failed += 1;
-                out.push_str(&format!("{}\tparse failed: {err}\n", e.meta.stem));
-            }
-        }
-    }
-    let cells: Vec<String> = tot.iter().map(ToString::to_string).collect();
-    out.push_str(&format!(
-        "total {} books ({failed} failed)\t{}\n",
-        entries.len(),
-        cells.join("\t")
-    ));
-    Ok(out)
 }

@@ -4,6 +4,9 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+- datapad-feed: the books dir is scanned recursively (without `originals/`) in the background every 5 minutes, and at once when a requested book has moved or changed; other routes keep answering meanwhile. `probe-books` also lists duplicate and failed files.
+- datapad-feed: a book's rev now follows its content instead of its modification time, so cached books download once more; ids do not change when a file moves between collection folders.
+
 ## 0.20.0 — 2026-12-25
 
 datapad reaches its feeds from any Wi-Fi that lets WireGuard's UDP through: the client is built into the binary, with no TUN device and no second process on the Kindle.

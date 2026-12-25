@@ -1,5 +1,85 @@
 use super::Block;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// The standard FNV-1a 64 offset basis.
+pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a 64 of `data`, continuing from `seed` (start from [`FNV_OFFSET`] or a previous hash).
+pub fn fnv1a(seed: u64, data: &[u8]) -> u64 {
+    let mut h = seed;
+    for b in data {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// The library's collections; each is a top-level folder of the books dir.
+pub const COLLECTIONS: [&str; 6] = [
+    "standard-ebooks",
+    "kindle",
+    "classics",
+    "series",
+    "biblioteca",
+    "unsorted",
+];
+
+fn short_hash(s: &str) -> String {
+    format!("{:016x}", fnv1a(FNV_OFFSET, s.as_bytes()))[..12].to_string()
+}
+
+/// Id of a book known by its file stem only (a `cc.db` row): the first 12 hex digits of
+/// FNV-1a 64 over the stem. Equals [`library_book_id`] for every book that is not
+/// Calibre-shaped.
+pub fn book_id(stem: &str) -> String {
+    short_hash(stem)
+}
+
+/// The collection folder `rel` lies in, if any, and the path components below it.
+fn split_collection(rel: &str) -> (Option<&'static str>, Vec<&str>) {
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    let named = COLLECTIONS
+        .into_iter()
+        .find(|c| parts.len() > 1 && parts[0] == *c);
+    if named.is_some() {
+        parts.remove(0);
+    }
+    (named, parts)
+}
+
+/// `<Author>/<Title (number)>/<file>`, at any depth.
+fn calibre_shaped(parts: &[&str]) -> bool {
+    parts.len() >= 3
+        && parts[parts.len() - 2]
+            .strip_suffix(')')
+            .and_then(|p| p.rsplit_once(" ("))
+            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Id of the library file at `rel` (relative to the books dir, `/`-separated): a Calibre-shaped
+/// path hashes its last three components, any other its file stem ([`book_id`]). The collection
+/// folder is not part of it, so a move into or between collections keeps the id.
+pub fn library_book_id(rel: &str) -> String {
+    let (_, parts) = split_collection(rel);
+    if calibre_shaped(&parts) {
+        return short_hash(&parts[parts.len() - 3..].join("/"));
+    }
+    let stem = Path::new(rel).file_stem().unwrap_or_default();
+    book_id(&stem.to_string_lossy())
+}
+
+/// Collection of the library file at `rel`: its top-level folder when that is one of
+/// [`COLLECTIONS`]; else by shape: Calibre-shaped is `biblioteca`, another directory `series`,
+/// a loose file `unsorted`.
+pub fn library_collection(rel: &str) -> &'static str {
+    match split_collection(rel) {
+        (Some(c), _) => c,
+        (None, parts) if calibre_shaped(&parts) => "biblioteca",
+        (None, parts) if parts.len() > 1 => "series",
+        _ => "unsorted",
+    }
+}
 
 // ---- books (exporter `/books/*`) ----
 //
@@ -15,14 +95,14 @@ pub struct BookIndex {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookIndexEntry {
-    /// Stable short id (hash of the file stem); route segment.
+    /// Stable short id ([`library_book_id`]); route segment.
     pub id: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     /// EPUB file stem (Kindle `title_ASIN`), the join key to the device's `cc.db`.
     pub stem: String,
-    /// Revision of the file; every `/books/<id>/<rev>/…` route is pinned to it.
+    /// Revision of the file's content; every `/books/<id>/<rev>/…` route is pinned to it.
     pub rev: String,
 }
 
@@ -92,6 +172,50 @@ pub struct BookSection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_ids_ignore_the_collection_folder() {
+        // ids in use on the device: FNV of the stem, wherever the file lies
+        assert_eq!(book_id("Synth_B000"), "b0f905b85978");
+        for rel in [
+            "Synth_B000.epub",
+            "kindle/Synth_B000.epub",
+            "series/Some Saga/Synth_B000.epub",
+            "Some Saga/Synth_B000.epub",
+            "classics/Title (12)/Synth_B000.epub",
+            "A/Title (x1)/Synth_B000.epub",
+        ] {
+            assert_eq!(library_book_id(rel), "b0f905b85978", "{rel}");
+        }
+        let calibre = library_book_id("Ana Pérez/Un título (12)/Un título - Ana Pérez.epub");
+        assert_eq!(
+            calibre,
+            library_book_id("biblioteca/Ana Pérez/Un título (12)/Un título - Ana Pérez.epub")
+        );
+        assert_ne!(
+            calibre,
+            library_book_id("Ana Pérez/Un título (13)/Un título - Ana Pérez.epub")
+        );
+        assert_ne!(calibre, book_id("Un título - Ana Pérez"));
+    }
+
+    #[test]
+    fn collections_come_from_the_folder_then_the_shape() {
+        for (rel, want) in [
+            ("standard-ebooks/a.epub", "standard-ebooks"),
+            ("kindle/a.epub", "kindle"),
+            ("classics/A/T (1)/a.epub", "classics"),
+            ("series/S/a.epub", "series"),
+            ("biblioteca/A/T (1)/a.epub", "biblioteca"),
+            ("unsorted/a.epub", "unsorted"),
+            ("A/T (1)/a.epub", "biblioteca"),
+            ("Saga/a.epub", "series"),
+            ("Saga/Part (one)/a.epub", "series"),
+            ("a.epub", "unsorted"),
+        ] {
+            assert_eq!(library_collection(rel), want, "{rel}");
+        }
+    }
 
     #[test]
     fn book_contract_round_trips() {

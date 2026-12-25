@@ -53,10 +53,10 @@ fn serve(o: ServeOpts) -> Result<(), String> {
         .map_err(|e| format!("spawn away builder: {e}"))?;
     eprintln!("datapad-feed: books dir {}", o.books.display());
     let library = Arc::new(books::Library::new(o.books));
-    let poll = library.clone();
+    let scanner = library.clone();
     std::thread::Builder::new()
         .name("books-scan".into())
-        .spawn(move || poll.run(http::POLL))
+        .spawn(move || scanner.run(books::BOOKS_POLL))
         .map_err(|e| format!("spawn books scanner: {e}"))?;
     let images = http::Images::default()
         .spawn_warmer()

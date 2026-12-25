@@ -1,11 +1,13 @@
 //! Owned read-only zip reader: EOCD scan, central directory, stored and deflate members
 //! (inflate via `miniz_oxide`). Zip64 and encrypted members are refused; CRCs are not checked.
-//! Members are read on demand from the file (the archive is never held in memory).
+//! Members are read on demand through the file handle opened with the directory, so one [`Zip`]
+//! never mixes two files that shared a path (the archive is never held in memory).
 
+use crate::util::{fnv1a, FNV_OFFSET};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Largest inflated member accepted (an XHTML document or one image).
 pub const MAX_MEMBER: usize = 16 * 1024 * 1024;
@@ -23,8 +25,9 @@ struct Entry {
 
 #[derive(Debug)]
 pub struct Zip {
-    path: PathBuf,
+    file: File,
     entries: HashMap<String, Entry>,
+    digest: u64,
 }
 
 fn u16le(b: &[u8], i: usize) -> u16 {
@@ -61,6 +64,7 @@ impl Zip {
         let mut cd = vec![0; cd_size as usize];
         f.read_exact(&mut cd).map_err(|e| e.to_string())?;
         let mut entries = HashMap::new();
+        let mut digest = FNV_OFFSET;
         let mut i = 0;
         for _ in 0..count {
             if i + 46 > cd.len() || u32le(&cd, i) != 0x0201_4b50 {
@@ -84,13 +88,24 @@ impl Zip {
             if ent.csize == 0xffff_ffff || ent.usize == 0xffff_ffff || ent.offset == 0xffff_ffff {
                 return Err("zip64 archives are not supported".into());
             }
+            digest = fnv1a(digest, &(nlen as u64).to_le_bytes());
+            digest = fnv1a(digest, name);
+            digest = fnv1a(digest, &cd[i + 16..i + 20]); // CRC-32
+            digest = fnv1a(digest, &cd[i + 24..i + 28]); // inflated size
             entries.insert(String::from_utf8_lossy(name).into_owned(), ent);
             i += 46 + nlen + elen + clen;
         }
         Ok(Zip {
-            path: path.to_path_buf(),
+            file: f,
             entries,
+            digest,
         })
+    }
+
+    /// FNV-1a 64 over each member's name (length first), CRC-32 and inflated size, in directory
+    /// order: the archive's content without its timestamps.
+    pub fn digest(&self) -> u64 {
+        self.digest
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -109,7 +124,7 @@ impl Zip {
         if e.usize > MAX_MEMBER as u64 || e.csize > MAX_MEMBER as u64 {
             return Err(format!("member {name} too large"));
         }
-        let mut f = File::open(&self.path).map_err(|e| e.to_string())?;
+        let mut f = &self.file;
         f.seek(SeekFrom::Start(e.offset))
             .map_err(|e| e.to_string())?;
         let mut lh = [0u8; 30];
