@@ -1,6 +1,6 @@
-# Books feed at scale: ids, revs and saved positions without media-host
+# Books feed at scale: ids, revs and saved positions without a second exporter host
 
-Measured 2026-12-25 on feed-host's live library and dev-host's vault clone. Indicative: single runs unless stated.
+Measured 2026-12-25 on the exporter host's live library and the dev laptop's vault clone. Indicative: single runs unless stated.
 
 ## Library state
 
