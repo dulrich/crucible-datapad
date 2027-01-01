@@ -31,9 +31,8 @@ pub const SECTION_IMAGES: usize = 24;
 pub const RULE_PX: u32 = 4;
 /// The one books byte budget: retained parsed books (their serialized JSON) are evicted
 /// least-recently-used past this. A parse's transient work adds at most one inflated member
-/// ([`zip::MAX_MEMBER`], 16 MiB) plus the book being built. Sized into the unit's headroom:
-/// 400 MiB `MemoryHigh` - 267 MiB measured plateau (notes + 96 MiB image cache) = 133 MiB;
-/// 48 MiB retained + ~40 MiB worst transient leaves ~45 MiB slack.
+/// ([`zip::MAX_MEMBER`], 16 MiB) plus the book being built. The unit's `MemoryHigh` is 704M
+/// (`deploy/datapad-feed.service`), over 453 MiB measured there with the note and book caches full.
 pub const BOOKS_BYTES: usize = 48 * 1024 * 1024;
 /// Part of every rev: bump when parsing or sectioning changes the served bytes.
 pub const BOOKS_FORMAT: &str = "books-1";

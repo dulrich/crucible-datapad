@@ -734,6 +734,7 @@ fn corpus() {
         .collect();
     files.retain(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")));
     files.sort();
+    assert!(!files.is_empty(), "no PDF in PDF_EPUB_CORPUS");
     let words = std::fs::read_to_string("/usr/share/dict/words").ok();
     for f in files {
         let start = std::time::Instant::now();

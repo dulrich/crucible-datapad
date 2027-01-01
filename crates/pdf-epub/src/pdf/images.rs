@@ -13,7 +13,7 @@ use kurbo::{Affine, BezPath};
 use std::collections::HashMap;
 
 /// The exporter's largest accepted member.
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Longest side of a re-encoded picture.
 const MAX_SIDE: u32 = 2000;
 /// Largest source image decoded.

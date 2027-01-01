@@ -6,7 +6,7 @@ use crate::{Block, Book, Chapter, EpubError, Image, ImageFormat, Span};
 use std::fmt::Write as _;
 
 /// The exporter's largest accepted member (`zip::MAX_MEMBER`).
-const MAX_MEMBER: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_MEMBER: usize = 16 * 1024 * 1024;
 const MODIFIED: &str = "2000-01-01T00:00:00Z";
 /// 1980-01-01, the DOS epoch.
 const DOS_DATE: u16 = 0x0021;

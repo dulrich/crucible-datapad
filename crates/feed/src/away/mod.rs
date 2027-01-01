@@ -1,5 +1,6 @@
 //! Away-screen assets: the gallery (host images encoded to panel-sized 16-gray PGMs in both
-//! orientations, cached by file stamp) and quotes extracted from the vault's 3-2-1 notes.
+//! orientations, cached by file stamp) and quote sets: quotes, ideas and questions extracted from
+//! the vault's 3-2-1 notes, plus one set per fortune file.
 //! Built off the request path by [`run_builder`]; served by `http` from an [`AwaySlot`].
 
 use crate::bundle::{encode_pgm_with, item_id, item_rev, EncodeOpts, Fit};
@@ -589,22 +590,36 @@ mod tests {
     /// Read-only measurement against the live vault and a fortunes dir (WP-4 sizing): per-set
     /// counts, five samples per set and the encoded index size.
     #[test]
-    #[ignore]
+    #[ignore = "needs DATAPAD_LIVE_VAULT=<vault>; optional DATAPAD_LIVE_FORTUNES=<folder>"]
     fn live_sets_probe() {
         let var = |k: &str| {
             std::env::var_os(k)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         };
-        let Some(vault) = var("DATAPAD_LIVE_VAULT") else {
-            eprintln!("live_sets_probe: DATAPAD_LIVE_VAULT unset, skipped");
-            return;
-        };
+        let vault = var("DATAPAD_LIVE_VAULT").expect("DATAPAD_LIVE_VAULT");
         let mut b = AwayBuilder::new(tmp("live-gallery"));
-        if let Some(f) = var("DATAPAD_LIVE_FORTUNES") {
-            b = b.with_fortunes(f);
+        let fortunes = var("DATAPAD_LIVE_FORTUNES");
+        if let Some(f) = &fortunes {
+            b = b.with_fortunes(f.clone());
         }
         let a = b.step_on(Some(&vault), 0);
+        let vault_set = |id: &str| VAULT_SETS.iter().any(|(v, _)| *v == id);
+        assert!(
+            a.index.sets.iter().any(|s| vault_set(&s.id) && s.count > 0),
+            "no quotes from the vault {}",
+            vault.display()
+        );
+        if let Some(f) = &fortunes {
+            assert!(
+                a.index
+                    .sets
+                    .iter()
+                    .any(|s| !vault_set(&s.id) && s.count > 0),
+                "no fortune set from {}",
+                f.display()
+            );
+        }
         println!(
             "index: {} bytes, {} quotes",
             a.index_json.len(),

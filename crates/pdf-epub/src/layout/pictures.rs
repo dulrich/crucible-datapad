@@ -4,7 +4,7 @@ use super::{Facts, LeftPicture, Line};
 use crate::{Document, Picture};
 
 /// The exporter drops pictures with a side this short as rules.
-const RULE_PX: u32 = 4;
+pub(crate) const RULE_PX: u32 = 4;
 /// The same picture at the same place on this many pages is part of the page design.
 const DECORATION_PAGES: usize = 3;
 /// Share of page 1 a cover picture fills.

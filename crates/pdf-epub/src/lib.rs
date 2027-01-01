@@ -269,3 +269,15 @@ impl fmt::Display for EpubError {
 }
 
 impl std::error::Error for EpubError {}
+
+#[cfg(test)]
+mod tests {
+    use datapad_feed::books::{zip, RULE_PX};
+
+    #[test]
+    fn limits_match_the_exporter() {
+        assert_eq!(crate::epub::MAX_MEMBER, zip::MAX_MEMBER);
+        assert_eq!(crate::pdf::images::MAX_BYTES, zip::MAX_MEMBER);
+        assert_eq!(crate::layout::pictures::RULE_PX, RULE_PX);
+    }
+}

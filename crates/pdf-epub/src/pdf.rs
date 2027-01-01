@@ -6,7 +6,7 @@
 //! content in optional-content groups that are switched off is not read.
 
 mod count;
-mod images;
+pub(crate) mod images;
 mod outline;
 mod text;
 

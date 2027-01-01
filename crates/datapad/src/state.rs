@@ -119,7 +119,7 @@ pub struct Prefs {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burn_style: Option<u8>,
     /// What a prev / next item or section tap does to the reader controls, an index into
-    /// `ui::AFTER_NAV` (default 0, stay shown). Stored and shown; the reader consults it from WP-3.
+    /// `ui::AFTER_NAV` (default 0, stay shown); the reader consults it on a prev / next tap.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_nav: Option<u8>,
     /// Away quote size, an index into `ui::QUOTE_SIZES` (default 0, A); read at each away frame.

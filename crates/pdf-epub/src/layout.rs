@@ -12,7 +12,7 @@ mod hyphens;
 mod learn;
 mod lines;
 mod notes;
-mod pictures;
+pub(crate) mod pictures;
 mod sections;
 
 pub use hyphens::HyphenFacts;

@@ -56,7 +56,7 @@ fn exit_y() -> i32 {
     foot_y() + EXIT_GAP
 }
 
-/// The Away tab's reserved area for the dataset toggles (WP-3 draws into it): a label line, then two rows of three 80 px toggles, below the Away tab's controls. Full width between the margins.
+/// The Away tab's reserved area for the dataset toggles (drawn on that tab when there are quote sets): a label line, then two rows of three 80 px toggles, below the Away tab's controls. Full width between the margins.
 pub fn away_reserved(orientation: Orientation) -> Rect {
     let w = crate::size(orientation).0 as i32 - 2 * M;
     Rect::new(

@@ -49,6 +49,8 @@ pub enum Action {
 }
 
 /// Refuses names that are no plain, portable file name; never repairs one.
+/// Names ending in `.rejected.txt` or `.source-key` are accepted here although
+/// `scripts/book-intake.sh` (`stem_problem`) refuses them at intake.
 fn check_stem(stem: &str) -> Result<(), String> {
     let bad = if stem.is_empty() {
         "is empty"
@@ -245,4 +247,16 @@ pub fn run(job: &Job, tool: &str) -> Result<(String, Verdict), String> {
         if n == 1 { "reason" } else { "reasons" }
     );
     Ok((line, outcome.verdict))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The converter takes these; `scripts/book-intake.sh` (`stem_problem`) refuses them.
+    #[test]
+    fn intake_only_endings_are_accepted_here() {
+        assert_eq!(check_stem("book.rejected.txt"), Ok(()));
+        assert_eq!(check_stem("book.source-key"), Ok(()));
+    }
 }

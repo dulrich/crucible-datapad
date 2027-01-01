@@ -586,18 +586,16 @@ fn authors_sort_by_file_as_and_large_images_are_served() {
 
 /// Corpus gate over the real library (`cargo test -p datapad-feed -- --ignored books_real_library`).
 #[test]
-#[ignore]
+#[ignore = "needs DATAPAD_FEED_BOOKS=<folder with EPUBs>"]
 fn books_real_library() {
-    let Some(dir) = std::env::var_os("DATAPAD_FEED_BOOKS").filter(|v| !v.is_empty()) else {
-        eprintln!("books_real_library: DATAPAD_FEED_BOOKS unset, skipped");
-        return;
-    };
+    let dir = std::env::var_os("DATAPAD_FEED_BOOKS")
+        .filter(|v| !v.is_empty())
+        .expect("DATAPAD_FEED_BOOKS");
     let dir = Path::new(&dir);
     let lib = Library::new(dir.to_path_buf());
     lib.refresh();
     let Books::Ready(found) = lib.books() else {
-        eprintln!("books_real_library: {} absent, skipped", dir.display());
-        return;
+        panic!("books_real_library: {} absent", dir.display());
     };
     let mut failures: Vec<String> = found
         .failures()

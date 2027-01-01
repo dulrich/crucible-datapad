@@ -765,13 +765,13 @@ mod tests {
 
     /// Read-only measurement against the live vault (WP-4 gate 3).
     #[test]
-    #[ignore]
+    #[ignore = "needs DATAPAD_LIVE_VAULT=<vault>"]
     fn live_vault_quote_count() {
-        let Some(vault) = std::env::var_os("DATAPAD_LIVE_VAULT").filter(|v| !v.is_empty()) else {
-            eprintln!("live_vault_quote_count: DATAPAD_LIVE_VAULT unset, skipped");
-            return;
-        };
+        let vault = std::env::var_os("DATAPAD_LIVE_VAULT")
+            .filter(|v| !v.is_empty())
+            .expect("DATAPAD_LIVE_VAULT");
         let s = vault_quotes(Path::new(&vault));
+        assert!(!s.quotes.is_empty(), "no quotes in the vault");
         println!(
             "live quotes: {} in pool ({} in a 120 window), {} skipped from {} notes",
             s.quotes.len(),
