@@ -1,4 +1,4 @@
-//! Running headers, page numbers and blank-page notices.
+//! Running headers, page numbers, blank-page notices and drawings made with a symbol font.
 
 use super::{family, Facts, Learned, Line, Removed, Why};
 use crate::Document;
@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const EDGE: f32 = 0.14;
 /// Pages that must agree before a number, a text or a style counts as furniture.
 const REPEATS: usize = 3;
+/// Width, in type sizes, that no letter or digit reaches; an em dash has 1.
+const WIDEST: f32 = 1.5;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Number {
@@ -125,6 +127,13 @@ fn edge_lines(page: &[Line], (top, bottom): (f32, f32)) -> Vec<usize> {
         .collect()
 }
 
+/// Only a character alone on its line: the width of a longer line includes its spacing.
+fn is_drawing(l: &Line) -> bool {
+    let mut chars = l.text.trim().chars();
+    matches!((chars.next(), chars.next()), (Some(c), None) if c.is_alphanumeric())
+        && l.x1 - l.x0 > WIDEST * l.size
+}
+
 /// Takes the furniture out of `pages` and lists it in `facts`.
 pub(super) fn remove(
     pages: &mut [Vec<Line>],
@@ -189,10 +198,15 @@ pub(super) fn remove(
         for (i, l) in page.iter().enumerate() {
             if is_blank_notice(&l.text) {
                 gone.insert(i, Why::BlankNotice);
+            } else if is_drawing(l) {
+                gone.insert(i, Why::Drawing);
             }
         }
         for &i in edge {
             let l = &page[i];
+            if gone.get(&i) == Some(&Why::Drawing) {
+                continue;
+            }
             if is_number(l) {
                 gone.insert(i, Why::PageNumber);
             } else if repeats(l) || (number(&l.text).is_none() && in_header_style(l)) {

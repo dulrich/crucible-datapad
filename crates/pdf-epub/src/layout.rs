@@ -43,6 +43,8 @@ pub enum Why {
     NotesTitle,
     /// A printed title equal to the title the contents give, apart from its place.
     Title,
+    /// A logo or ornament that a symbol font draws in the place of a letter or digit.
+    Drawing,
 }
 
 #[derive(Debug, Clone)]

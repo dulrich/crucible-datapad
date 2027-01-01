@@ -104,6 +104,29 @@ fn headers_and_page_numbers_go_and_a_section_numeral_stays() {
 }
 
 #[test]
+fn a_logo_stored_as_a_digit_is_left_out_and_listed() {
+    let mut s = Sheet::new();
+    s.put("W", 20.0, 200.0, 60.0, "1");
+    s.y = 100.0;
+    s.title("One").prose(0, 2);
+    s.put("B", 20.0, 200.0, s.y + 20.0, "1");
+    s.down(5.0).prose(500, 2);
+    let setup = Setup {
+        more_fonts: "/W<</Type/Font/Subtype/Type1/BaseFont/Courier/FirstChar 49/LastChar 49\
+                     /Widths[2800]/Encoding/WinAnsiEncoding>>",
+        ..one_chapter()
+    };
+    let o = outcome(&pdf(&[s], &setup));
+    no_loss(&o);
+    assert_eq!(
+        list(&o.report, "Drawings left out"),
+        ["page 1: stored as “1”"]
+    );
+    let ones = blocks(&o).iter().filter(|(_, t)| t == "1").count();
+    assert_eq!(ones, 1, "the real numeral stays:\n{}", o.report);
+}
+
+#[test]
 fn a_paragraph_runs_over_two_pages() {
     let (mut a, mut b) = (chapter("One", 0), Sheet::new());
     let first = filler(900, COLUMNS - 2, "a");

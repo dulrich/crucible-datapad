@@ -380,6 +380,14 @@ fn removed_lists(facts: &Facts, out: &mut String) {
         "Titles left out because they are shown elsewhere",
         &titles,
     );
+    let drawings: Vec<String> = of(Why::Drawing)
+        .map(|r| format!("page {}: stored as “{}”", r.page + 1, r.text.trim()))
+        .collect();
+    section(
+        out,
+        "Drawings left out, stored in the PDF as a letter or digit",
+        &drawings,
+    );
     let mut headers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for r in of(Why::Header).chain(of(Why::BlankNotice)) {
         headers.entry(&r.text).or_default().push(r.page);
