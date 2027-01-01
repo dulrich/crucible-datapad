@@ -103,6 +103,47 @@ fn headers_and_page_numbers_go_and_a_section_numeral_stays() {
     );
 }
 
+/// A diary: most dates stand inside the pages, four of them open one, and the same foot note
+/// closes four pages.
+#[test]
+fn text_that_repeats_at_the_page_edges_stays() {
+    let sheets: Vec<Sheet> = (0..8)
+        .map(|n| {
+            let mut s = if n == 0 {
+                chapter("One", 0)
+            } else {
+                Sheet::new()
+            };
+            s.put("C", 8.0, LEFT, 40.0, "A Made-Up Header");
+            s.put("C", 8.0, 300.0, 760.0, &(n + 11).to_string());
+            if n >= 4 {
+                s.y = 60.0;
+                s.put("C", 10.0, 250.0, 60.0, &format!("{n} January 1940"));
+                s.down(3.0);
+            }
+            if n > 0 {
+                s.prose(1000 * n, 3).down(1.0);
+                s.put("C", 10.0, 250.0, s.y, &format!("{} January 1940", n + 10));
+                s.down(2.0).prose(1000 * n + 500, 3);
+            }
+            if n >= 4 {
+                s.put("C", 7.0, LEFT, 735.0, "*This letter was not sent.");
+            }
+            s
+        })
+        .collect();
+    let o = outcome(&pdf(&sheets, &one_chapter()));
+    let b = blocks(&o);
+    for n in (4..8).chain(11..18) {
+        let date = format!("{n} January 1940");
+        assert!(b.iter().any(|(_, t)| *t == date), "{date} {b:?}");
+    }
+    assert_eq!(
+        list(&o.report, "Headers and notices left out"),
+        ["A Made-Up Header (pages 1, 2, 3, 4, 5, 6, 7, 8)"]
+    );
+}
+
 #[test]
 fn a_logo_stored_as_a_digit_is_left_out_and_listed() {
     let mut s = Sheet::new();

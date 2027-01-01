@@ -4,7 +4,7 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
-- pdf-epub: new command that converts a PDF of a prose book to EPUB (`pdf-epub convert PDF --out DIR`), with chapters, quotes, emphasis, pictures and tappable notes. It compares the finished EPUB with the text of the PDF and writes a report that says `clean`, `check` or `refused`, and what to look at on which page. Scans are refused within seconds, also when they carry an invisible text layer.
+- pdf-epub: new command that converts a PDF of a prose book to EPUB (`pdf-epub convert PDF --out DIR`), with chapters, quotes, emphasis, pictures and tappable notes. It compares the finished EPUB with the text of the PDF and writes a report that says `clean`, `check` or `refused`, and what to look at on which page. Scans are refused within seconds, also when they carry an invisible text layer. A line that repeats at the top or the bottom of some pages but also stands inside the text, such as the dates of a diary, is kept and not taken for a page header.
 
 ## 0.21.1 — 2026-12-25
 

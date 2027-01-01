@@ -127,6 +127,12 @@ fn edge_lines(page: &[Line], (top, bottom): (f32, f32)) -> Vec<usize> {
         .collect()
 }
 
+/// A footnote with its mark: `*This letter was not sent.`
+fn is_note(text: &str) -> bool {
+    let rest = text.trim_start_matches(['*', '†', '‡', '§']);
+    rest.len() < text.len() && rest.starts_with(char::is_alphabetic)
+}
+
 /// Only a character alone on its line: the width of a longer line includes its spacing.
 fn is_drawing(l: &Line) -> bool {
     let mut chars = l.text.trim().chars();
@@ -177,9 +183,27 @@ pub(super) fn remove(
     // The few roman numbers of a preface count when they look like the other page numbers.
     let is_number =
         |l: &Line| agree(l) >= REPEATS || (agree(l) + 1 == REPEATS && sure.contains(&shape(l)));
+    // A line that stands inside the pages as often as at their edges, in the same font, is text
+    // that happens to open or close some pages: the dates of a diary, a heading of every chapter.
+    let kind = |l: &Line| (pattern(&l.text), l.font);
+    let mut places: BTreeMap<_, (usize, usize)> = BTreeMap::new();
+    for (page, edge) in pages.iter().zip(&edges) {
+        for (i, l) in page.iter().enumerate() {
+            let (outer, inner) = places.entry(kind(l)).or_default();
+            *(if edge.contains(&i) { outer } else { inner }) += 1;
+        }
+    }
+    let is_text = |l: &Line| {
+        is_note(&l.text)
+            || places
+                .get(&kind(l))
+                .is_some_and(|(outer, inner)| inner >= outer)
+                && l.text.contains(char::is_alphanumeric)
+    };
     let repeats = |l: &Line| {
         number(&l.text).is_none()
             && patterns.get(&pattern(&l.text)).copied().unwrap_or(0) >= REPEATS
+            && !is_text(l)
     };
     let mut styles: BTreeMap<Style, usize> = BTreeMap::new();
     for l in at_edge().filter(|l| is_number(l) || repeats(l)) {
@@ -243,5 +267,7 @@ mod tests {
         assert!(number("Chapter 3").is_none());
         assert_eq!(pattern("Page 12 of 30"), "page # of #");
         assert_eq!(roman("xiv"), Some(14));
+        assert!(is_note("*This letter was not sent."));
+        assert!(!is_note("* 12 *") && !is_note("* * *") && !is_note("A Header"));
     }
 }
