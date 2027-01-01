@@ -4,6 +4,8 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 ## Unreleased
 
+- pdf-epub: new command that converts a PDF of a prose book to EPUB (`pdf-epub convert PDF --out DIR`), with chapters, quotes, emphasis, pictures and tappable notes. It compares the finished EPUB with the text of the PDF and writes a report that says `clean`, `check` or `refused`, and what to look at on which page. Scans are refused.
+
 ## 0.21.1 — 2026-12-25
 
 The first requests after Wi-Fi comes on no longer fail with `Network unreachable`.

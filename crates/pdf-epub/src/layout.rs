@@ -1,0 +1,249 @@
+//! Layout rules: [`Document`] to [`Book`]. Everything about the design of the book is learned
+//! from the book; no rule names a book, a font or a page.
+//!
+//! Whatever a rule removes, moves or guesses goes into [`Facts`]. A rule that cannot decide
+//! keeps the text.
+
+mod assemble;
+mod blocks;
+mod footnotes;
+mod furniture;
+mod hyphens;
+mod learn;
+mod lines;
+mod notes;
+mod pictures;
+mod sections;
+
+pub use hyphens::HyphenFacts;
+
+use crate::{Book, Document};
+use learn::{family, Learned};
+
+/// What the caller decides.
+#[derive(Debug, Clone, Default)]
+pub struct Options<'a> {
+    pub title: String,
+    pub author: Option<String>,
+    pub identifier: String,
+    pub keep_index: bool,
+    /// One word per line; `None` when this machine has no word list.
+    pub word_list: Option<&'a str>,
+}
+
+/// Why text of the PDF is not in the book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    Header,
+    PageNumber,
+    BlankNotice,
+    Contents,
+    Index,
+    /// The title of a notes section whose notes all became links, or one of its group titles.
+    NotesTitle,
+    /// A printed title equal to the title the contents give, apart from its place.
+    Title,
+}
+
+#[derive(Debug, Clone)]
+pub struct Removed {
+    pub page: usize,
+    pub text: String,
+    pub why: Why,
+}
+
+/// Text that stands at another place in the book than in the PDF.
+#[derive(Debug, Clone)]
+pub struct Moved {
+    pub first: usize,
+    pub last: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChapterSource {
+    Outline,
+    PrintedContents,
+    HeadingStyle,
+    #[default]
+    None,
+}
+
+#[derive(Debug, Clone)]
+pub struct LeftPicture {
+    pub page: usize,
+    pub reason: String,
+    /// A rule, a cover repeat or page decoration, not content.
+    pub harmless: bool,
+}
+
+/// Page indices count from 0.
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    pub removed: Vec<Removed>,
+    pub moved: Vec<Moved>,
+    /// Contents titles that the PDF does not print at their place.
+    pub added_titles: Vec<String>,
+    pub source: ChapterSource,
+    /// Outline entries that could not be used, in words.
+    pub outline: Vec<String>,
+    /// Page, title, printed headings.
+    pub title_mismatches: Vec<(usize, String, String)>,
+    pub headings: Vec<(usize, String)>,
+    pub hyphens: HyphenFacts,
+    pub pictures: Vec<LeftPicture>,
+    pub note_problems: Vec<String>,
+    pub note_refs: usize,
+    pub notes: usize,
+    pub quotes: usize,
+    pub items: usize,
+    pub paragraphs: usize,
+    pub lower_starts: Vec<(usize, String)>,
+    pub open_ends: Vec<(usize, String)>,
+    /// Pages read as two columns.
+    pub column_pages: Vec<usize>,
+}
+
+/// Text in one style.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Piece {
+    text: String,
+    bold: bool,
+    italic: bool,
+    sup: bool,
+    /// Index into the foot notes of the whole book.
+    note: Option<usize>,
+}
+
+impl Piece {
+    fn plain(text: &str) -> Self {
+        Piece {
+            text: text.to_owned(),
+            ..Piece::default()
+        }
+    }
+}
+
+/// Appends a piece, joining it to the last one when the style is the same.
+fn push_piece(pieces: &mut Vec<Piece>, p: Piece) {
+    match pieces.last_mut() {
+        Some(l) if (l.bold, l.italic, l.sup, l.note) == (p.bold, p.italic, p.sup, p.note) => {
+            l.text.push_str(&p.text);
+        }
+        _ => pieces.push(p),
+    }
+}
+
+/// One line of one column.
+#[derive(Debug, Clone)]
+struct Line {
+    page: usize,
+    x0: f32,
+    x1: f32,
+    y: f32,
+    size: f32,
+    font: usize,
+    pieces: Vec<Piece>,
+    text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Heading {
+        level: u8,
+        in_contents: bool,
+    },
+    Paragraph,
+    Quote,
+    Item,
+    /// A term and its meaning from a two-column list.
+    Row,
+    Image(usize),
+    /// A chapter starts here; indexes the planned starts.
+    Chapter(usize),
+}
+
+#[derive(Debug, Clone)]
+struct Blk {
+    kind: Kind,
+    pieces: Vec<Piece>,
+    first: usize,
+    last: usize,
+    size: f32,
+    x0: f32,
+    /// Left edge of the last line after the first.
+    run_on: Option<f32>,
+    /// The last line ends well before the right edge.
+    short: bool,
+}
+
+impl Blk {
+    fn text(&self) -> String {
+        self.pieces.iter().map(|p| p.text.as_str()).collect()
+    }
+
+    fn is_text(&self) -> bool {
+        matches!(self.kind, Kind::Paragraph | Kind::Quote | Kind::Item)
+    }
+
+    fn is_heading(&self) -> bool {
+        matches!(self.kind, Kind::Heading { .. })
+    }
+}
+
+fn is_bullet(c: char) -> bool {
+    matches!(
+        c,
+        '•' | '▪'
+            | '■'
+            | '●'
+            | '◦'
+            | '‣'
+            | '∙'
+            | '·'
+            | '○'
+            | '□'
+            | '➢'
+            | '✓'
+            | '❖'
+            | '\u{fffd}'
+    ) || ('\u{e000}'..='\u{f8ff}').contains(&c)
+}
+
+/// Letters and digits only, in lower case.
+fn norm(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether the text ends like a finished sentence.
+fn ends_sentence(s: &str) -> bool {
+    s.trim_end()
+        .ends_with(['.', '!', '?', ':', ';', '”', '"', '’', '\'', ')', ']', '…'])
+}
+
+/// A short piece of `s` for the report.
+pub(crate) fn excerpt(s: &str, n: usize) -> String {
+    let mut out: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((i, _)) = out.char_indices().nth(n) {
+        out.truncate(i);
+        out.push('…');
+    }
+    out
+}
+
+/// Converts a document. The book passes the writer unless there is no text at all.
+pub fn convert(doc: &Document, options: &Options) -> (Book, Facts) {
+    let mut facts = Facts::default();
+    let mut pages = lines::read(doc);
+    let learned = Learned::new(&pages, doc);
+    furniture::remove(&mut pages, doc, &learned, &mut facts);
+    let (cover, pictures) = pictures::place(doc, &pages, &mut facts);
+    let starts = sections::plan(doc, &mut pages, &learned, options.keep_index, &mut facts);
+    let hyphens = hyphens::Hyphens::new(&pages, options.word_list);
+    let built = blocks::build(doc, pages, &learned, &starts, pictures, hyphens, &mut facts);
+    let book = assemble::book(doc, options, cover, &starts, built, &mut facts);
+    (book, facts)
+}

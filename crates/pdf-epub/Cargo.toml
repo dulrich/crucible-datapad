@@ -3,10 +3,15 @@ name = "pdf-epub"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "../build-id.rs"
 
 [lib]
 name = "pdf_epub"
 path = "src/lib.rs"
+
+[[bin]]
+name = "pdf-epub"
+path = "src/main.rs"
 
 [dependencies]
 # `hayro-font` must be the version `hayro-interpret` uses, or font names silently stop matching.
@@ -17,6 +22,7 @@ hayro-cmap = "=0.1.2"
 kurbo = "=0.13.2"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+sha2 = { version = "=0.11.3", default-features = false }
 
 [dev-dependencies]
 datapad-feed = { path = "../feed" }

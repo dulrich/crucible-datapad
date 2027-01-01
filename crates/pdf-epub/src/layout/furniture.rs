@@ -1,0 +1,233 @@
+//! Running headers, page numbers and blank-page notices.
+
+use super::{family, Facts, Learned, Line, Removed, Why};
+use crate::Document;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Share of the page height at the top and the bottom where furniture stands.
+const EDGE: f32 = 0.14;
+/// Pages that must agree before a number, a text or a style counts as furniture.
+const REPEATS: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Number {
+    Arabic(i64),
+    Roman(i64),
+}
+
+pub(super) fn roman(t: &str) -> Option<i64> {
+    let digit = |c: char| {
+        Some(match c.to_ascii_lowercase() {
+            'i' => 1,
+            'v' => 5,
+            'x' => 10,
+            'l' => 50,
+            'c' => 100,
+            _ => return None,
+        })
+    };
+    if t.is_empty() || t.len() > 8 {
+        return None;
+    }
+    let v: Vec<i64> = t.chars().map(digit).collect::<Option<_>>()?;
+    Some(
+        v.iter()
+            .enumerate()
+            .map(|(i, x)| {
+                if v.get(i + 1).is_some_and(|y| x < y) {
+                    -x
+                } else {
+                    *x
+                }
+            })
+            .sum(),
+    )
+}
+
+/// A line that is only a page number: `12`, `- xii -`, `Page 3 of 20`.
+fn number(text: &str) -> Option<Number> {
+    let t = text
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    let t = t.strip_prefix("page ").unwrap_or(&t);
+    let t = t.split_once(" of ").map_or(t, |(n, _)| n);
+    let t = t.split_once('/').map_or(t, |(n, _)| n).trim();
+    if !t.is_empty() && t.len() <= 4 && t.chars().all(|c| c.is_ascii_digit()) {
+        return t.parse().ok().map(Number::Arabic);
+    }
+    roman(t).map(Number::Roman)
+}
+
+/// The text with every number replaced, so that `Page 7` and `Page 8` are the same.
+fn pattern(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.trim().to_lowercase().chars() {
+        match c {
+            c if c.is_ascii_digit() => {
+                if !out.ends_with('#') {
+                    out.push('#');
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_blank_notice(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.len() < 70 && t.contains("page") && t.contains("blank") && t.contains("intentionally")
+}
+
+type Style = (usize, i32, i32);
+
+fn style(l: &Line) -> Style {
+    (l.font, (l.size * 10.0).round() as i32, l.y.round() as i32)
+}
+
+/// The zones at the top and the bottom of the page where furniture stands: the edge of the
+/// paper, or the edge of the text when the book has wide margins.
+fn zones(pages: &[Vec<Line>], height: f32, body: f32) -> (f32, f32) {
+    let edge = |last: bool| {
+        let mut ys: Vec<f32> = pages
+            .iter()
+            .filter_map(|p| if last { p.last() } else { p.first() })
+            .map(|l| l.y)
+            .collect();
+        ys.sort_by(f32::total_cmp);
+        let at = if last {
+            ys.len() * 9 / 10
+        } else {
+            ys.len() / 10
+        };
+        ys.get(at).copied()
+    };
+    (
+        (EDGE * height).max(edge(false).unwrap_or(0.0) + body),
+        ((1.0 - EDGE) * height).min(edge(true).unwrap_or(height) - body),
+    )
+}
+
+/// Indices of the two outermost rows at the top and the bottom of a page.
+fn edge_lines(page: &[Line], (top, bottom): (f32, f32)) -> Vec<usize> {
+    let rows: BTreeSet<i32> = page.iter().map(|l| l.y.round() as i32).collect();
+    let outer: BTreeSet<i32> = rows
+        .iter()
+        .take(2)
+        .chain(rows.iter().rev().take(2))
+        .copied()
+        .collect();
+    (0..page.len())
+        .filter(|&i| {
+            let y = page[i].y;
+            outer.contains(&(y.round() as i32)) && (y < top || y > bottom)
+        })
+        .collect()
+}
+
+/// Takes the furniture out of `pages` and lists it in `facts`.
+pub(super) fn remove(
+    pages: &mut [Vec<Line>],
+    doc: &Document,
+    learned: &Learned,
+    facts: &mut Facts,
+) {
+    let all: &[Vec<Line>] = pages;
+    let edges: Vec<Vec<usize>> = pages
+        .iter()
+        .zip(&doc.pages)
+        .map(|(p, d)| edge_lines(p, zones(all, d.height, learned.body)))
+        .collect();
+    let at_edge = || {
+        edges
+            .iter()
+            .zip(pages.iter())
+            .flat_map(|(e, p)| e.iter().map(move |&i| &p[i]))
+    };
+    // Page numbers keep their distance to the page index; section numerals do not.
+    let offset = |l: &Line| {
+        number(&l.text).map(|n| match n {
+            Number::Arabic(v) => Number::Arabic(l.page as i64 - v),
+            Number::Roman(v) => Number::Roman(l.page as i64 - v),
+        })
+    };
+    let mut offsets: BTreeMap<Number, usize> = BTreeMap::new();
+    let mut patterns: BTreeMap<String, usize> = BTreeMap::new();
+    for l in at_edge() {
+        *patterns.entry(pattern(&l.text)).or_default() += 1;
+        if let Some(o) = offset(l) {
+            *offsets.entry(o).or_default() += 1;
+        }
+    }
+    let agree = |l: &Line| offset(l).map_or(0, |o| offsets.get(&o).copied().unwrap_or(0));
+    let shape = |l: &Line| (l.font, (l.size * 10.0).round() as i32);
+    let sure: BTreeSet<(usize, i32)> = at_edge()
+        .filter(|l| agree(l) >= REPEATS)
+        .map(shape)
+        .collect();
+    // The few roman numbers of a preface count when they look like the other page numbers.
+    let is_number =
+        |l: &Line| agree(l) >= REPEATS || (agree(l) + 1 == REPEATS && sure.contains(&shape(l)));
+    let repeats = |l: &Line| {
+        number(&l.text).is_none()
+            && patterns.get(&pattern(&l.text)).copied().unwrap_or(0) >= REPEATS
+    };
+    let mut styles: BTreeMap<Style, usize> = BTreeMap::new();
+    for l in at_edge().filter(|l| is_number(l) || repeats(l)) {
+        *styles.entry(style(l)).or_default() += 1;
+    }
+    let needed = REPEATS.max(pages.len() / 50);
+    let in_header_style = |l: &Line| {
+        styles.get(&style(l)).copied().unwrap_or(0) >= needed
+            && l.size < 1.3 * learned.body
+            && ((l.size - learned.body).abs() > 0.05
+                || family(&doc.fonts, l.font) != learned.family)
+    };
+    let mut out: Vec<BTreeMap<usize, Why>> = Vec::new();
+    for (page, edge) in pages.iter().zip(&edges) {
+        let mut gone: BTreeMap<usize, Why> = BTreeMap::new();
+        for (i, l) in page.iter().enumerate() {
+            if is_blank_notice(&l.text) {
+                gone.insert(i, Why::BlankNotice);
+            }
+        }
+        for &i in edge {
+            let l = &page[i];
+            if is_number(l) {
+                gone.insert(i, Why::PageNumber);
+            } else if repeats(l) || (number(&l.text).is_none() && in_header_style(l)) {
+                gone.insert(i, Why::Header);
+            }
+        }
+        out.push(gone);
+    }
+    for (page, gone) in pages.iter_mut().zip(out) {
+        let mut i = 0;
+        page.retain(|l| {
+            let why = gone.get(&i).copied();
+            i += 1;
+            if let Some(why) = why {
+                facts.removed.push(Removed {
+                    page: l.page,
+                    text: l.text.clone(),
+                    why,
+                });
+            }
+            why.is_none()
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_and_patterns() {
+        assert!(number("- xii -") == Some(Number::Roman(12)));
+        assert!(number("Page 3 of 20") == Some(Number::Arabic(3)));
+        assert!(number("Chapter 3").is_none());
+        assert_eq!(pattern("Page 12 of 30"), "page # of #");
+        assert_eq!(roman("xiv"), Some(14));
+    }
+}

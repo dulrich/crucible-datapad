@@ -1,16 +1,27 @@
-//! PDF to EPUB: the two ends of the converter.
+//! PDF to EPUB for plain prose books.
 //!
 //! [`pdf::read`] turns a PDF into a [`Document`] (characters with their place and font facts,
-//! pictures, outline). [`epub::write`] turns a [`Book`] into EPUB 3 bytes. Both are pure: no file
-//! access and no printing. The layout rules between them are a separate step.
+//! pictures, outline). [`layout::convert`] learns the design of the book and turns the document
+//! into a [`Book`] plus the facts for the report. [`epub::write`] turns the book into EPUB 3
+//! bytes. [`compare::compare`] then holds the finished EPUB against the PDF, and [`report`]
+//! gives the verdict. [`run::convert`] is the whole way in memory; only [`cli`] touches files.
 //!
-//! Nothing uncertain is quiet: whatever the reader leaves out or cannot vouch for shows in
-//! [`PageIssues`] or as `page: None` in the outline.
+//! Nothing is lost silently and nothing uncertain is quiet: whatever the reader leaves out or
+//! cannot vouch for shows in [`PageIssues`] or as `page: None` in the outline, whatever the
+//! layout removes, moves or guesses shows in [`layout::Facts`], and the comparison trusts
+//! neither.
 
 #![forbid(unsafe_code)]
 
+pub mod cli;
+pub mod compare;
 pub mod epub;
+pub mod layout;
 pub mod pdf;
+pub mod report;
+pub mod run;
+
+pub(crate) use layout::excerpt;
 
 use std::fmt;
 

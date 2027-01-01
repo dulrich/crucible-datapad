@@ -1,0 +1,129 @@
+//! Facts about the book's design, learned from the book.
+
+use super::Line;
+use crate::{Document, Font};
+use std::collections::BTreeMap;
+
+pub(super) struct Learned {
+    pub body: f32,
+    pub family: String,
+    pub body_bold: bool,
+    /// Left and right text edge of even and odd page indices.
+    margins: [(f32, f32); 2],
+    leading: BTreeMap<i32, f32>,
+    /// Paragraphs start with an indent rather than after a blank line.
+    pub indented: bool,
+    /// Characters per font family, and in total.
+    family_chars: BTreeMap<String, usize>,
+    total_chars: usize,
+}
+
+fn key(size: f32) -> i32 {
+    (size * 10.0).round() as i32
+}
+
+/// The most frequent value; the smallest of equals.
+pub(super) fn mode<K: Ord + Copy>(count: &BTreeMap<K, usize>) -> Option<K> {
+    let top = count.values().max()?;
+    count.iter().find(|(_, n)| *n == top).map(|(k, _)| *k)
+}
+
+/// Size and font of most of the text.
+pub(super) fn body_style(pages: &[Vec<Line>]) -> (f32, usize) {
+    let mut n: BTreeMap<(i32, usize), usize> = BTreeMap::new();
+    for l in pages.iter().flatten() {
+        *n.entry((key(l.size), l.font)).or_default() += l.text.chars().count();
+    }
+    mode(&n).map_or((10.0, 0), |(s, f)| (s as f32 / 10.0, f))
+}
+
+pub(super) fn family(fonts: &[Font], font: usize) -> &str {
+    fonts
+        .get(font)
+        .map_or("", |f| f.name.split(['-', ',']).next().unwrap_or(""))
+}
+
+impl Learned {
+    pub fn new(pages: &[Vec<Line>], doc: &Document) -> Self {
+        let (body, font) = body_style(pages);
+        let mut family_chars: BTreeMap<String, usize> = BTreeMap::new();
+        let mut leading: BTreeMap<i32, BTreeMap<i32, usize>> = BTreeMap::new();
+        let mut edges = [
+            (BTreeMap::new(), BTreeMap::new()),
+            (BTreeMap::new(), BTreeMap::new()),
+        ];
+        for (i, page) in pages.iter().enumerate() {
+            for l in page {
+                *family_chars
+                    .entry(family(&doc.fonts, l.font).to_owned())
+                    .or_default() += l.text.chars().count();
+                if key(l.size) == key(body) {
+                    let (left, right) = &mut edges[i % 2];
+                    *left.entry(l.x0.round() as i32).or_insert(0usize) += 1;
+                    *right.entry(l.x1.round() as i32).or_insert(0usize) += 1;
+                }
+            }
+            for w in page.windows(2) {
+                let d = w[1].y - w[0].y;
+                if key(w[0].size) == key(w[1].size) && d > 0.5 * w[0].size && d < 3.0 * w[0].size {
+                    *leading
+                        .entry(key(w[0].size))
+                        .or_default()
+                        .entry(key(d))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+        let edge = |n: usize| {
+            let (l, r) = &edges[n];
+            Some((mode(l)? as f32, mode(r)? as f32))
+        };
+        let (even, odd) = (edge(0), edge(1));
+        let any = even.or(odd).unwrap_or((0.0, 400.0));
+        let mut learned = Learned {
+            body,
+            family: family(&doc.fonts, font).to_owned(),
+            body_bold: doc.fonts.get(font).and_then(|f| f.bold) == Some(true),
+            margins: [even.unwrap_or(any), odd.unwrap_or(any)],
+            leading: leading
+                .into_iter()
+                .filter_map(|(s, n)| Some((s, mode(&n)? as f32 / 10.0)))
+                .collect(),
+            indented: false,
+            total_chars: family_chars.values().sum(),
+            family_chars,
+        };
+        let indents = pages
+            .iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|w| {
+                let (ml, _) = learned.margins(w[0].page);
+                let step = w[0].x0 - ml;
+                w[0].page == w[1].page
+                    && key(w[0].size) == key(body)
+                    && step > 0.6 * body
+                    && step < 4.0 * body
+                    && (w[1].x0 - ml).abs() < 0.3 * body
+                    && w[1].y - w[0].y < 1.3 * learned.leading(body)
+            })
+            .count();
+        learned.indented = indents * 3 >= pages.len();
+        learned
+    }
+
+    pub fn margins(&self, page: usize) -> (f32, f32) {
+        self.margins[page % 2]
+    }
+
+    /// Usual distance between two lines of this size.
+    pub fn leading(&self, size: f32) -> f32 {
+        self.leading.get(&key(size)).copied().unwrap_or(size * 1.25)
+    }
+
+    /// Whether the family is used for little of the text, as a heading font is.
+    pub fn is_rare(&self, family: &str) -> bool {
+        self.family_chars.get(family).copied().unwrap_or(0) * 20 < self.total_chars
+    }
+}
