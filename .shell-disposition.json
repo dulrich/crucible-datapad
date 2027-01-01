@@ -6,6 +6,8 @@
   ],
   "entries": [
     {"path":"device/launchers/datapad.sh","disposition":"sh","modes":["exec"],"exec-suffix":"datapad.sh"},
+    {"path":"scripts/book-intake.sh","disposition":"sh","modes":["exec"]},
+    {"path":"scripts/book-intake.test.sh","disposition":"sh","modes":["exec"]},
     {"path":"scripts/deploy.sh","disposition":"sh","modes":["exec"]},
     {"path":"scripts/ebooks-ingest.sh","disposition":"sh","modes":["exec"]},
     {"path":"scripts/fleet-gates.sh","disposition":"sh","modes":["exec"]},
