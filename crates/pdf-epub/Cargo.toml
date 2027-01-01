@@ -1,0 +1,26 @@
+[package]
+name = "pdf-epub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "pdf_epub"
+path = "src/lib.rs"
+
+[dependencies]
+# `hayro-font` must be the version `hayro-interpret` uses, or font names silently stop matching.
+hayro-interpret = "=0.10.0"
+hayro-syntax = "=0.10.0"
+hayro-font = "=0.6.0"
+hayro-cmap = "=0.1.2"
+kurbo = "=0.13.2"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+
+[dev-dependencies]
+datapad-feed = { path = "../feed" }
+feeds = { path = "../feeds" }
+
+[lints]
+workspace = true
