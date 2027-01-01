@@ -11,7 +11,7 @@
 //!   `wirelessEnable` before `lifecycle::finish()` runs. Stop is checked between requests and in the
 //!   linger wait: the join waits for at most one in-flight request or the Wi-Fi connect wait,
 //!   plus the restore. A plain request ends by its per-call timeout (15 s in `store.rs`, 30 s in
-//!   `away.rs`); a tunnelled one ([`Transport`]) sees the stop flag itself, in its handshake, connect
+//!   `away/fetch.rs`); a tunnelled one ([`Transport`]) sees the stop flag itself, in its handshake, connect
 //!   and body, and ends within 1 s. The tunnel is dropped before the radio is restored. The panic-hook path (`finish()` from the hook) cannot
 //!   join the worker; that risk is unchanged from before (a panic mid-window may leave Wi-Fi on).
 
