@@ -3,17 +3,17 @@
 use super::footnotes::{self, FootNotes};
 use super::furniture::roman;
 use super::hyphens::Hyphens;
+use super::learn::INDENT;
+use super::marker::leading_number;
 use super::pictures::Placed;
-use super::sections::{is_back_matter, is_index, is_notes, Start};
+use super::sections::{Role, Start};
 use super::{
-    ends_sentence, family, is_bullet, push_piece, Blk, Facts, HyphenFacts, Kind, Learned, Line,
-    Moved, Piece,
+    ends_sentence, family, is_bullet, push_piece, text_of, Blk, Element, Facts, HyphenFacts, Kind,
+    Learned, Line, Moved, Part, Piece,
 };
 use crate::Document;
 use std::collections::BTreeSet;
 
-/// Text this much larger than the body is a heading.
-const LARGE: f32 = 1.18;
 /// Longer lines are text, whatever their style.
 const LONGEST_HEADING: usize = 120;
 /// More heading lines than this in a row, at text size, are emphasised text.
@@ -25,11 +25,9 @@ const CROSSING_LINES: usize = 2;
 const CHUNK_GAP: f32 = 1.3;
 /// A finished sentence that leaves this share of the line empty ends its paragraph.
 const SHORT_LINE: f32 = 0.33;
-/// An indent, in em.
-const INDENT: f32 = 0.6;
 
 pub(super) struct Built {
-    pub blocks: Vec<Blk>,
+    pub parts: Vec<Part>,
     pub feet: FootNotes,
     pub hyphens: HyphenFacts,
 }
@@ -45,14 +43,17 @@ struct Builder<'a> {
     learned: &'a Learned,
     hyphens: Hyphens,
     facts: &'a mut Facts,
-    out: Vec<Blk>,
+    /// Finished parts.
+    parts: Vec<Part>,
+    /// The part being filled.
+    part: Part,
     /// Nothing of the current column has been placed yet.
     fresh: bool,
     /// Lines that start a numbered list item: page, baseline, left edge.
     numbered: BTreeSet<(usize, i32, i32)>,
     last_text_page: Option<usize>,
-    in_notes: bool,
-    in_index: bool,
+    /// Of the section that is open.
+    role: Role,
 }
 
 // ---- headings
@@ -70,13 +71,13 @@ pub(super) fn heading_line(l: &Line, learned: &Learned, doc: &Document) -> bool 
     // The number over a chapter title.
     let number =
         !l.text.is_empty() && l.text.len() <= 3 && l.text.chars().all(|c| c.is_ascii_digit());
-    if number && l.size >= LARGE * LARGE * learned.body {
+    if number && l.size >= learned.very_large() {
         return true;
     }
     if letters == 0 || l.text.chars().count() > LONGEST_HEADING || l.text.starts_with(is_bullet) {
         return false;
     }
-    if l.size >= LARGE * learned.body {
+    if l.size >= learned.large() {
         return letters > 1 || roman(l.text.trim_end_matches('.')).is_some();
     }
     if l.size < 0.9 * learned.body || l.text.ends_with([',', ';']) {
@@ -190,13 +191,11 @@ fn ends_open(cell: &[&Line]) -> bool {
 
 // ---- lists
 
-/// The number of a line that starts like a list item, and the length of its marker.
+/// The number of a line that starts like a list item: `1. `, `1) ` or `(1) `.
 fn item_number(text: &str) -> Option<u32> {
-    let t = text.strip_prefix('(').unwrap_or(text);
-    let digits = t.chars().take_while(char::is_ascii_digit).count();
-    let rest = t.get(digits..)?;
-    let marker = rest.strip_prefix(['.', ')'])?;
-    (digits > 0 && digits <= 3 && marker.starts_with(' ')).then(|| t.get(..digits)?.parse().ok())?
+    let n = leading_number(text)?;
+    let set_off = n.rest.starts_with(". ") || n.rest.starts_with(") ");
+    n.value().filter(|_| set_off)
 }
 
 fn place_key(l: &Line) -> (usize, i32, i32) {
@@ -242,7 +241,7 @@ fn without_bullet(l: &Line) -> Option<Line> {
             break;
         }
     }
-    l.text = l.pieces.iter().map(|p| p.text.as_str()).collect();
+    l.text = text_of(&l.pieces);
     Some(l)
 }
 
@@ -261,16 +260,21 @@ pub(super) fn new_block(l: &Line, kind: Kind) -> Blk {
     }
 }
 
-/// Adds a line to a block: a space or a settled hyphen between them.
+/// Adds a line to a block.
 pub(super) fn append(b: &mut Blk, l: &Line, hyphens: &mut Hyphens) {
-    b.last = l.page;
-    b.run_on = Some(l.x0);
+    extend(b, l.page, l.x0, &l.pieces, hyphens);
+}
+
+/// Adds text that starts at `x0` to a block: a space or a settled hyphen between them.
+pub(super) fn extend(b: &mut Blk, page: usize, x0: f32, pieces: &[Piece], hyphens: &mut Hyphens) {
+    b.last = page;
+    b.run_on = Some(x0);
     let text = b.text();
     if let Some(p) = b.pieces.last_mut() {
         if p.text.ends_with('\u{ad}') {
             p.text.pop();
         } else if p.text.ends_with('-') {
-            if hyphens.keep(&text, &l.text, l.page) == Some(false) {
+            if hyphens.keep(&text, &text_of(pieces), page) == Some(false) {
                 p.text.pop();
             }
         } else if !p.text.ends_with(['—', '–', '\n', ' ']) {
@@ -282,9 +286,34 @@ pub(super) fn append(b: &mut Blk, l: &Line, hyphens: &mut Hyphens) {
         }
     }
     b.pieces.retain(|p| !p.text.is_empty());
-    for p in &l.pieces {
+    for p in pieces {
         push_piece(&mut b.pieces, p.clone());
     }
+}
+
+/// The text block that a new line could continue; pictures do not end it.
+fn open_block(elements: &[Element]) -> Option<&Blk> {
+    let b = elements.iter().rev().find_map(Element::text)?;
+    b.is_text().then_some(b)
+}
+
+fn open_block_mut(elements: &mut [Element]) -> Option<&mut Blk> {
+    let b = elements.iter_mut().rev().find_map(Element::text_mut)?;
+    b.is_text().then_some(b)
+}
+
+/// The blocks that hold text of `page`, back to the last element that ends before it.
+fn on_page<'a>(parts: &'a mut [Part], part: &'a mut Part, page: usize) -> Vec<&'a mut Blk> {
+    let mut out: Vec<&mut Blk> = parts
+        .iter_mut()
+        .chain([part])
+        .rev()
+        .flat_map(|p| p.elements.iter_mut().rev())
+        .take_while(|e| e.last_page() >= page)
+        .filter_map(Element::text_mut)
+        .collect();
+    out.reverse();
+    out
 }
 
 impl Builder<'_> {
@@ -311,18 +340,13 @@ impl Builder<'_> {
         out
     }
 
-    /// The text block that a new line could continue.
-    fn open_block(&self) -> Option<usize> {
-        let i = self
-            .out
-            .iter()
-            .rposition(|b| !matches!(b.kind, Kind::Image(_)))?;
-        self.out[i].is_text().then_some(i)
+    fn push(&mut self, b: Blk) {
+        self.part.elements.push(Element::Text(b));
     }
 
     /// Whether the first line of a page or column continues the last block.
     fn continues(&self, l: &Line, kind: Kind, indented: bool) -> bool {
-        let Some(b) = self.open_block().map(|i| &self.out[i]) else {
+        let Some(b) = open_block(&self.part.elements) else {
             return false;
         };
         let adjacent = b.last == l.page || Some(b.last) == self.last_text_page;
@@ -330,7 +354,7 @@ impl Builder<'_> {
         if !adjacent || (b.size - l.size).abs() > 0.05 {
             return false;
         }
-        if self.in_index && !indented {
+        if self.role == Role::Index && !indented {
             // An entry of its own at the top of the column.
             return false;
         }
@@ -370,12 +394,12 @@ impl Builder<'_> {
                 last: b.last,
                 text: b.text(),
             });
-            self.out.push(b);
+            self.push(b);
         }
     }
 
     fn add_heading(&mut self, chunk: &[Line], subs: &[&Start]) {
-        let level = if chunk[0].size >= LARGE * self.learned.body {
+        let level = if chunk[0].size >= self.learned.large() {
             2
         } else {
             3
@@ -387,13 +411,13 @@ impl Builder<'_> {
         for l in &chunk[1..] {
             append(&mut b, l, &mut self.hyphens);
         }
-        self.out.push(b);
+        self.push(b);
     }
 
     fn add_chunk(&mut self, chunk: Vec<Line>, flow: &Flow, subs: &[&Start]) {
         let size = chunk[0].size;
         let forced = subs.iter().any(|s| (s.y - chunk[0].y).abs() < 0.5);
-        let large = size >= LARGE * self.learned.body;
+        let large = size >= self.learned.large();
         if forced || (self.heading(&chunk[0]) && (large || chunk.len() <= MOST_HEADING_LINES)) {
             self.add_heading(&chunk, subs);
             return;
@@ -411,27 +435,27 @@ impl Builder<'_> {
         let centred = is_centred(&chunk, flow);
         let base = if quote { left } else { flow.left };
         let levels = indent_levels(&chunk);
-        let hanging = flow.columns && (levels.len() > 1 || self.in_index)
+        let hanging = flow.columns && (levels.len() > 1 || self.role == Role::Index)
             || chunk.len() > 2
                 && (chunk[0].x0 - left).abs() < 1.0
                 && chunk.iter().filter(|l| l.x0 > left + INDENT * size).count() * 2 > chunk.len();
+        let in_notes = self.role == Role::Notes;
         let mut prev: Option<&Line> = None;
         let mut opened = false;
         for l in &chunk {
             let bullet = without_bullet(l);
-            let item =
-                bullet.is_some() || (!self.in_notes && self.numbered.contains(&place_key(l)));
+            let item = bullet.is_some() || (!in_notes && self.numbered.contains(&place_key(l)));
             let indented = l.x0 > base + INDENT * size;
             let mut kind = if quote { Kind::Quote } else { Kind::Paragraph };
             let new = if item {
                 kind = Kind::Item;
                 true
             } else if let Some(p) = prev {
-                let open = self.out.last();
-                let item_above = open.filter(|b| b.kind == Kind::Item);
+                let above = self.part.elements.last().and_then(Element::text);
+                let item_above = above.filter(|b| b.kind == Kind::Item);
                 if centred {
                     false
-                } else if self.in_notes && indented && item_number(&l.text).is_some() {
+                } else if in_notes && indented && item_number(&l.text).is_some() {
                     true
                 } else if let Some(b) = item_above {
                     match b.run_on {
@@ -457,16 +481,16 @@ impl Builder<'_> {
             if new {
                 let mut b = new_block(line, kind);
                 b.x0 = l.x0;
-                self.out.push(b);
-            } else if let Some(i) = self.open_block() {
+                self.push(b);
+            } else if let Some(b) = open_block_mut(&mut self.part.elements) {
                 if centred && prev.is_some() {
-                    push_piece(&mut self.out[i].pieces, Piece::plain("\n"));
+                    push_piece(&mut b.pieces, Piece::plain("\n"));
                 }
-                append(&mut self.out[i], line, &mut self.hyphens);
+                append(b, line, &mut self.hyphens);
             }
-            if let Some(i) = self.open_block() {
+            if let Some(b) = open_block_mut(&mut self.part.elements) {
                 let edge = if quote { right } else { flow.right };
-                self.out[i].short = l.x1 < edge - 1.5 * size;
+                b.short = l.x1 < edge - 1.5 * size;
             }
             self.fresh = false;
             opened = new;
@@ -523,26 +547,25 @@ pub(super) fn build(
         learned,
         hyphens,
         facts,
-        out: Vec::new(),
+        parts: Vec::new(),
+        part: Part::default(),
         fresh: true,
         numbered,
         last_text_page: None,
-        in_notes: false,
-        in_index: false,
+        role: Role::default(),
     };
     let mut feet = FootNotes::default();
     let mut next = 0;
-    let mut title = "";
     for (n, pictures) in pictures.into_iter().enumerate() {
         let mut lines = std::mem::take(&mut pages[n]);
         let here: Vec<&Start> = starts.iter().filter(|s| s.page == n).collect();
         let (subs, tops): (Vec<&Start>, Vec<&Start>) = here.iter().partition(|s| s.sub);
         let (width, height) = (doc.pages[n].width, doc.pages[n].height);
-        let opens = tops.first().map_or(title, |s| s.title.as_str());
-        let foot = if is_back_matter(opens) {
-            Vec::new()
-        } else {
+        // The small type of back matter is no foot note.
+        let foot = if tops.first().map_or(b.role, |s| s.role) == Role::Prose {
             footnotes::take(&mut lines, learned, height)
+        } else {
+            Vec::new()
         };
         let any = !lines.is_empty();
         let parts = columns(lines, width);
@@ -580,25 +603,23 @@ pub(super) fn build(
                     .is_some_and(|s| s.page < n || (s.page == n && s.y <= y + 0.5))
                 {
                     b.open_start(next, &starts[next], &mut feet);
-                    if !starts[next].sub {
-                        title = &starts[next].title;
-                    }
                     next += 1;
                 }
                 while let Some((_, image)) = pictures.next_if(|p| p.0 < y) {
                     b.add_picture(image, n);
                 }
-                let before = b.out.len();
+                let before = b.part.elements.len();
                 b.add_chunk(chunk, &flow, &subs);
-                if b.out.len() > before {
-                    feet.flush(&mut b.out, before);
+                if b.part.elements.len() > before {
+                    feet.flush(&mut b.part.elements, before);
                 }
             }
         }
         for (_, image) in pictures {
             b.add_picture(image, n);
         }
-        feet.place(foot, &mut b.out, n, &mut b.hyphens, b.facts);
+        let mut text = on_page(&mut b.parts, &mut b.part, n);
+        feet.place(foot, &mut text, n, &mut b.hyphens, b.facts);
         if any {
             b.last_text_page = Some(n);
         }
@@ -606,46 +627,34 @@ pub(super) fn build(
     for (i, s) in starts.iter().enumerate().skip(next) {
         b.open_start(i, s, &mut feet);
     }
-    let end = b.out.len();
-    feet.flush(&mut b.out, end);
+    b.end_part(None, &mut feet);
     Built {
-        blocks: b.out,
+        parts: b.parts,
         feet,
         hyphens: b.hyphens.facts,
     }
 }
 
 impl Builder<'_> {
+    /// Closes the part with the notes that wait for its end; `next` is the start it gives way to.
+    fn end_part(&mut self, next: Option<usize>, feet: &mut FootNotes) {
+        let end = self.part.elements.len();
+        feet.flush(&mut self.part.elements, end);
+        let part = Part {
+            start: next,
+            ..Part::default()
+        };
+        self.parts.push(std::mem::replace(&mut self.part, part));
+    }
+
     fn open_start(&mut self, i: usize, s: &Start, feet: &mut FootNotes) {
-        if s.sub {
-            return;
+        if !s.sub {
+            self.end_part(Some(i), feet);
+            self.role = s.role;
         }
-        let end = self.out.len();
-        feet.flush(&mut self.out, end);
-        self.in_notes = is_notes(&s.title);
-        self.in_index = is_index(&s.title);
-        self.out.push(Blk {
-            kind: Kind::Chapter(i),
-            pieces: Vec::new(),
-            first: s.page,
-            last: s.page,
-            size: 0.0,
-            x0: 0.0,
-            run_on: None,
-            short: true,
-        });
     }
 
     fn add_picture(&mut self, image: usize, page: usize) {
-        self.out.push(Blk {
-            kind: Kind::Image(image),
-            pieces: Vec::new(),
-            first: page,
-            last: page,
-            size: 0.0,
-            x0: 0.0,
-            run_on: None,
-            short: true,
-        });
+        self.part.elements.push(Element::Image { image, page });
     }
 }

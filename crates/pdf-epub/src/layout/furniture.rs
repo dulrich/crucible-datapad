@@ -1,6 +1,6 @@
 //! Running headers, page numbers, blank-page notices and drawings made with a symbol font.
 
-use super::{family, Facts, Learned, Line, Removed, Why};
+use super::{family, marker, Facts, Learned, Line, Removed, Style, Why};
 use crate::Document;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -81,10 +81,9 @@ fn is_blank_notice(text: &str) -> bool {
     t.len() < 70 && t.contains("page") && t.contains("blank") && t.contains("intentionally")
 }
 
-type Style = (usize, i32, i32);
-
-fn style(l: &Line) -> Style {
-    (l.font, (l.size * 10.0).round() as i32, l.y.round() as i32)
+/// A style at its baseline: headers keep both.
+fn place(l: &Line) -> (Style, i32) {
+    (l.style(), l.y.round() as i32)
 }
 
 /// The zones at the top and the bottom of the page where furniture stands: the edge of the
@@ -129,7 +128,8 @@ fn edge_lines(page: &[Line], (top, bottom): (f32, f32)) -> Vec<usize> {
 
 /// A footnote with its mark: `*This letter was not sent.`
 fn is_note(text: &str) -> bool {
-    let rest = text.trim_start_matches(['*', '†', '‡', '§']);
+    // The asterisk operator marks no note here.
+    let rest = text.trim_start_matches(|c| c != '∗' && marker::symbol(c).is_some());
     rest.len() < text.len() && rest.starts_with(char::is_alphabetic)
 }
 
@@ -175,14 +175,13 @@ pub(super) fn remove(
         }
     }
     let agree = |l: &Line| offset(l).map_or(0, |o| offsets.get(&o).copied().unwrap_or(0));
-    let shape = |l: &Line| (l.font, (l.size * 10.0).round() as i32);
-    let sure: BTreeSet<(usize, i32)> = at_edge()
+    let sure: BTreeSet<Style> = at_edge()
         .filter(|l| agree(l) >= REPEATS)
-        .map(shape)
+        .map(Line::style)
         .collect();
     // The few roman numbers of a preface count when they look like the other page numbers.
     let is_number =
-        |l: &Line| agree(l) >= REPEATS || (agree(l) + 1 == REPEATS && sure.contains(&shape(l)));
+        |l: &Line| agree(l) >= REPEATS || (agree(l) + 1 == REPEATS && sure.contains(&l.style()));
     // A line that stands inside the pages as often as at their edges, in the same font, is text
     // that happens to open or close some pages: the dates of a diary, a heading of every chapter.
     let kind = |l: &Line| (pattern(&l.text), l.font);
@@ -205,13 +204,13 @@ pub(super) fn remove(
             && patterns.get(&pattern(&l.text)).copied().unwrap_or(0) >= REPEATS
             && !is_text(l)
     };
-    let mut styles: BTreeMap<Style, usize> = BTreeMap::new();
+    let mut styles: BTreeMap<(Style, i32), usize> = BTreeMap::new();
     for l in at_edge().filter(|l| is_number(l) || repeats(l)) {
-        *styles.entry(style(l)).or_default() += 1;
+        *styles.entry(place(l)).or_default() += 1;
     }
     let needed = REPEATS.max(pages.len() / 50);
     let in_header_style = |l: &Line| {
-        styles.get(&style(l)).copied().unwrap_or(0) >= needed
+        styles.get(&place(l)).copied().unwrap_or(0) >= needed
             && l.size < 1.3 * learned.body
             && ((l.size - learned.body).abs() > 0.05
                 || family(&doc.fonts, l.font) != learned.family)

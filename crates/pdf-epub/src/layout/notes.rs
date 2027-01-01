@@ -1,17 +1,8 @@
 //! Notes collected at the end of the book: groups, and their chapters.
 
-use super::sections::{is_notes, Start};
-use super::{excerpt, norm, Blk, Facts, Kind, Moved, Removed, Why};
-use std::collections::BTreeMap;
-
-/// A chapter before it becomes part of the book.
-pub(super) struct Part {
-    /// Index of the planned start; `None` for the text before the first one.
-    pub start: Option<usize>,
-    pub blocks: Vec<Blk>,
-    /// Notes by printed number, once references and notes match one to one.
-    pub linked: BTreeMap<u32, Vec<Blk>>,
-}
+use super::marker::leading_number;
+use super::sections::{Role, Start};
+use super::{excerpt, norm, Blk, Element, Facts, Moved, Part, Removed, Why};
 
 #[derive(Default)]
 struct Group {
@@ -28,21 +19,25 @@ const SAME_TITLE: f32 = 0.6;
 
 fn note_number(b: &Blk) -> Option<u32> {
     let text = b.text();
-    let digits = text.chars().take_while(char::is_ascii_digit).count();
-    let rest = text.get(digits..)?;
+    let n = leading_number(&text)?;
     let raised = b.pieces.first().is_some_and(|p| p.sup);
-    (digits > 0 && digits <= 3 && (raised || rest.starts_with(['.', ' ', ')'])))
-        .then(|| text.get(..digits)?.parse().ok())?
+    let set_off = raised || n.rest.starts_with(['.', ' ', ')']);
+    n.value().filter(|_| !n.opened && set_off)
 }
 
 /// Splits the blocks of a notes section; returns what belongs to no note, too.
-fn groups(blocks: Vec<Blk>) -> (Vec<Blk>, Vec<Group>) {
+fn groups(elements: Vec<Element>) -> (Vec<Element>, Vec<Group>) {
     let mut before = Vec::new();
     let mut out: Vec<Group> = Vec::new();
     let mut head: Vec<Blk> = Vec::new();
     // Under group titles a second "1." is a list inside a note.
-    let titled = blocks.iter().any(Blk::is_heading);
-    for b in blocks {
+    let titled = elements.iter().any(Element::is_heading);
+    for e in elements {
+        let Element::Text(b) = e else {
+            // The writer takes no picture in a note, so it stays in the notes chapter.
+            before.push(e);
+            continue;
+        };
         let n = note_number(&b).filter(|_| b.is_text());
         let last = out.last().and_then(|g| g.notes.last()).map(|n| n.0);
         match n {
@@ -57,19 +52,17 @@ fn groups(blocks: Vec<Blk>) -> (Vec<Blk>, Vec<Group>) {
                     g.notes.push((n, vec![b]));
                 }
             }
-            // The writer takes no picture in a note, so it stays in the notes chapter.
-            _ if matches!(b.kind, Kind::Image(_)) => before.push(b),
             _ if b.is_heading() => head.push(b),
             _ if !head.is_empty() => head.push(b),
             _ => match out.last_mut().and_then(|g| g.notes.last_mut()) {
                 Some((_, note)) => note.push(b),
-                None => before.push(b),
+                None => before.push(Element::Text(b)),
             },
         }
     }
     match out.last_mut().and_then(|g| g.notes.last_mut()) {
         Some((_, note)) => note.extend(head),
-        None => before.extend(head),
+        None => before.extend(head.into_iter().map(Element::Text)),
     }
     (before, out)
 }
@@ -98,9 +91,10 @@ fn likeness(a: &str, b: &str) -> f32 {
 }
 
 /// Numbers in superscript that no foot note has claimed, each with its place.
-fn references(blocks: &[Blk]) -> Vec<u32> {
-    blocks
+fn references(elements: &[Element]) -> Vec<u32> {
+    elements
         .iter()
+        .filter_map(Element::text)
         .flat_map(|b| &b.pieces)
         .filter(|p| p.sup && p.note.is_none())
         .filter_map(|p| p.text.trim().parse().ok())
@@ -156,11 +150,11 @@ fn title_of<'s>(part: &Part, starts: &'s [Start]) -> &'s str {
 
 /// Gives every chapter its notes where references and notes match one to one.
 pub(super) fn attach(parts: &mut Vec<Part>, starts: &[Start], facts: &mut Facts) {
-    let is_section = |p: &Part| p.start.is_some_and(|i| is_notes(&starts[i].title));
-    let mut sections: Vec<(usize, Vec<Blk>, Vec<Option<Group>>)> = Vec::new();
+    let is_section = |p: &Part| p.start.is_some_and(|i| starts[i].role == Role::Notes);
+    let mut sections: Vec<(usize, Vec<Element>, Vec<Option<Group>>)> = Vec::new();
     for (i, p) in parts.iter_mut().enumerate() {
         if is_section(p) {
-            let (before, g) = groups(std::mem::take(&mut p.blocks));
+            let (before, g) = groups(std::mem::take(&mut p.elements));
             sections.push((i, before, g.into_iter().map(Some).collect()));
         }
     }
@@ -168,7 +162,7 @@ pub(super) fn attach(parts: &mut Vec<Part>, starts: &[Start], facts: &mut Facts)
         .iter()
         .enumerate()
         .filter(|(_, p)| !is_section(p))
-        .map(|(i, p)| (i, references(&p.blocks)))
+        .map(|(i, p)| (i, references(&p.elements)))
         .filter(|(_, r)| !r.is_empty())
         .collect();
     let mut problems = Vec::new();
@@ -251,7 +245,7 @@ pub(super) fn attach(parts: &mut Vec<Part>, starts: &[Start], facts: &mut Facts)
     }
     let mut empty = Vec::new();
     for (s, (i, before, groups)) in sections.into_iter().enumerate() {
-        let mut blocks = before;
+        let mut elements = before;
         for (at, g) in groups.into_iter().enumerate() {
             let Some(g) = g else {
                 continue;
@@ -263,15 +257,12 @@ pub(super) fn attach(parts: &mut Vec<Part>, starts: &[Start], facts: &mut Facts)
                     "{n} notes under “{head}” belong to no chapter with references"
                 ));
             }
-            blocks.extend(g.head);
-            blocks.extend(g.notes.into_iter().flat_map(|n| n.1));
+            let notes = g.notes.into_iter().flat_map(|n| n.1);
+            elements.extend(g.head.into_iter().chain(notes).map(Element::Text));
         }
         // Its title is a heading above nothing once all notes have moved.
-        if blocks
-            .iter()
-            .all(|b| matches!(b.kind, Kind::Heading { .. }))
-        {
-            for b in &blocks {
+        if elements.iter().all(Element::is_heading) {
+            for b in elements.iter().filter_map(Element::text) {
                 facts.removed.push(Removed {
                     page: b.first,
                     text: b.text(),
@@ -280,7 +271,7 @@ pub(super) fn attach(parts: &mut Vec<Part>, starts: &[Start], facts: &mut Facts)
             }
             empty.push(i);
         }
-        parts[i].blocks = blocks;
+        parts[i].elements = elements;
     }
     let mut i = 0;
     parts.retain(|_| {

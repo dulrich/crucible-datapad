@@ -11,6 +11,7 @@ mod furniture;
 mod hyphens;
 mod learn;
 mod lines;
+mod marker;
 mod notes;
 pub(crate) mod pictures;
 mod sections;
@@ -18,7 +19,8 @@ mod sections;
 pub use hyphens::HyphenFacts;
 
 use crate::{Book, Document};
-use learn::{family, Learned};
+use learn::{family, Learned, Style};
+use std::collections::BTreeMap;
 
 /// What the caller decides.
 #[derive(Debug, Clone, Default)]
@@ -136,6 +138,10 @@ fn push_piece(pieces: &mut Vec<Piece>, p: Piece) {
     }
 }
 
+fn text_of(pieces: &[Piece]) -> String {
+    pieces.iter().map(|p| p.text.as_str()).collect()
+}
+
 /// One line of one column.
 #[derive(Debug, Clone)]
 struct Line {
@@ -149,6 +155,12 @@ struct Line {
     text: String,
 }
 
+impl Line {
+    fn style(&self) -> Style {
+        Style::new(self.size, self.font)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Heading {
@@ -160,11 +172,9 @@ enum Kind {
     Item,
     /// A term and its meaning from a two-column list.
     Row,
-    Image(usize),
-    /// A chapter starts here; indexes the planned starts.
-    Chapter(usize),
 }
 
+/// A block of text.
 #[derive(Debug, Clone)]
 struct Blk {
     kind: Kind,
@@ -181,7 +191,7 @@ struct Blk {
 
 impl Blk {
     fn text(&self) -> String {
-        self.pieces.iter().map(|p| p.text.as_str()).collect()
+        text_of(&self.pieces)
     }
 
     fn is_text(&self) -> bool {
@@ -191,6 +201,50 @@ impl Blk {
     fn is_heading(&self) -> bool {
         matches!(self.kind, Kind::Heading { .. })
     }
+}
+
+/// What a chapter is made of.
+#[derive(Debug, Clone)]
+enum Element {
+    Text(Blk),
+    Image { image: usize, page: usize },
+}
+
+impl Element {
+    fn text(&self) -> Option<&Blk> {
+        match self {
+            Element::Text(b) => Some(b),
+            Element::Image { .. } => None,
+        }
+    }
+
+    fn text_mut(&mut self) -> Option<&mut Blk> {
+        match self {
+            Element::Text(b) => Some(b),
+            Element::Image { .. } => None,
+        }
+    }
+
+    fn is_heading(&self) -> bool {
+        self.text().is_some_and(Blk::is_heading)
+    }
+
+    fn last_page(&self) -> usize {
+        match self {
+            Element::Text(b) => b.last,
+            Element::Image { page, .. } => *page,
+        }
+    }
+}
+
+/// A chapter before it becomes part of the book.
+#[derive(Debug, Default)]
+struct Part {
+    /// Index of the planned start; `None` for the text before the first one.
+    start: Option<usize>,
+    elements: Vec<Element>,
+    /// Notes by printed number, once references and notes match one to one.
+    linked: BTreeMap<u32, Vec<Blk>>,
 }
 
 fn is_bullet(c: char) -> bool {

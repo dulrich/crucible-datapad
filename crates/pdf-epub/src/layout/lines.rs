@@ -1,6 +1,6 @@
 //! Characters to lines: baselines, columns gaps and words, all decided by position.
 
-use super::{Line, Piece};
+use super::{text_of, Line, Piece, Style};
 use crate::{Char, Document, Font};
 use std::collections::BTreeMap;
 
@@ -35,8 +35,8 @@ fn median(mut v: Vec<f32>) -> f32 {
     v.get(v.len().saturating_sub(1) / 2).copied().unwrap_or(0.0)
 }
 
-fn style_of(c: &Char) -> (usize, i32) {
-    (c.font, (c.size * 10.0).round() as i32)
+fn style_of(c: &Char) -> Style {
+    Style::new(c.size, c.font)
 }
 
 /// Gaps between neighbouring letters that have no space glyph between them.
@@ -202,20 +202,20 @@ fn dropped(c: char) -> bool {
 fn line_of(
     page: usize,
     row: &[&Char],
-    usual: &BTreeMap<(usize, i32), f32>,
+    usual: &BTreeMap<Style, f32>,
     fonts: &[Font],
 ) -> Option<Line> {
     let solid: Vec<&&Char> = row.iter().filter(|c| !c.c.is_whitespace()).collect();
     let (first, last) = (solid.first()?, solid.last()?);
     let gaps = letter_gaps(row);
     let of_line = median(gaps.clone());
-    let mut weight: BTreeMap<(usize, i32), (usize, f32)> = BTreeMap::new();
+    let mut weight: BTreeMap<Style, (usize, f32)> = BTreeMap::new();
     for c in solid.iter().filter(|c| !c.superscript) {
         weight.entry(style_of(c)).or_insert((0, c.y)).0 += 1;
     }
     let (style, y) = weight
         .iter()
-        .max_by_key(|(_, (n, _))| *n)
+        .max_by_key(|(s, (n, _))| (*n, s.font, s.tenths))
         .map_or((style_of(first), first.y), |(s, (_, y))| (*s, *y));
     let of_style = usual.get(&style).copied();
     let letter = if gaps.len() >= MIN_GAPS {
@@ -258,7 +258,7 @@ fn line_of(
             text: c.c.to_string(),
             bold: f.and_then(|f| f.bold) == Some(true),
             italic: f.and_then(|f| f.italic) == Some(true),
-            sup: c.superscript && c.size < 0.85 * (style.1 as f32 / 10.0),
+            sup: c.superscript && c.size < 0.85 * style.size(),
             note: None,
         };
         super::push_piece(&mut pieces, piece);
@@ -267,7 +267,7 @@ fn line_of(
     if let Some(p) = pieces.last_mut() {
         p.text.truncate(p.text.trim_end().len());
     }
-    let text: String = pieces.iter().map(|p| p.text.as_str()).collect();
+    let text = text_of(&pieces);
     if text.is_empty() {
         return None;
     }
@@ -276,8 +276,8 @@ fn line_of(
         x0: first.x0,
         x1: last.x1,
         y,
-        size: style.1 as f32 / 10.0,
-        font: style.0,
+        size: style.size(),
+        font: style.font,
         pieces,
         text,
     })
@@ -339,7 +339,7 @@ fn attach_drop_caps(lines: &mut Vec<Line>, body: f32) {
 pub(super) fn read(doc: &Document) -> Vec<Vec<Line>> {
     let mut sizes: BTreeMap<i32, usize> = BTreeMap::new();
     for c in doc.pages.iter().flat_map(|p| &p.chars) {
-        *sizes.entry(style_of(c).1).or_default() += 1;
+        *sizes.entry(style_of(c).tenths).or_default() += 1;
     }
     let usual_size = super::learn::mode(&sizes).map_or(10.0, |s| s as f32 / 10.0);
     let chars: Vec<Vec<Char>> = doc
@@ -351,7 +351,7 @@ pub(super) fn read(doc: &Document) -> Vec<Vec<Line>> {
         .iter()
         .map(|c| join_loose(rows(c).into_iter().map(split).collect()))
         .collect();
-    let mut by_style: BTreeMap<(usize, i32), Vec<f32>> = BTreeMap::new();
+    let mut by_style: BTreeMap<Style, Vec<f32>> = BTreeMap::new();
     for row in pages.iter().flatten().flatten() {
         if let Some(c) = row.iter().find(|c| !c.c.is_whitespace()) {
             by_style
@@ -360,7 +360,7 @@ pub(super) fn read(doc: &Document) -> Vec<Vec<Line>> {
                 .extend(letter_gaps(row));
         }
     }
-    let usual: BTreeMap<(usize, i32), f32> = by_style
+    let usual: BTreeMap<Style, f32> = by_style
         .into_iter()
         .filter(|(_, v)| v.len() >= MIN_GAPS)
         .map(|(k, v)| (k, median(v)))
@@ -375,7 +375,7 @@ pub(super) fn read(doc: &Document) -> Vec<Vec<Line>> {
                 .collect()
         })
         .collect();
-    let (body, _) = super::learn::body_style(&out);
+    let body = super::learn::body_style(&out).size();
     for p in &mut out {
         attach_drop_caps(p, body);
     }

@@ -383,7 +383,11 @@ fn a_picture_among_the_notes_stays_out_of_them() {
 }
 
 fn with_foot_note(mark: bool) -> Outcome {
-    let (mut a, mut b) = (chapter("One", 0), Sheet::new());
+    foot_note_in("One", mark)
+}
+
+fn foot_note_in(title: &'static str, mark: bool) -> Outcome {
+    let (mut a, mut b) = (chapter(title, 0), Sheet::new());
     a.line(LEFT, "A claim that needs proof");
     if mark {
         a.mark(24, "*");
@@ -401,7 +405,24 @@ fn with_foot_note(mark: bool) -> Outcome {
     );
     a.put("C", 8.0, LEFT, 710.0, "of the page.");
     b.prose(3000, 8);
-    outcome(&pdf(&[a, b], &one_chapter()))
+    let setup = Setup {
+        outline: vec![(title, 0)],
+        ..Setup::default()
+    };
+    outcome(&pdf(&[a, b], &setup))
+}
+
+#[test]
+fn back_matter_is_known_by_whole_words() {
+    for (title, refs) in [
+        ("Human Resources", 1),
+        ("Sources", 0),
+        ("Select Bibliography", 0),
+    ] {
+        let o = foot_note_in(title, true);
+        no_loss(&o);
+        assert_eq!(parsed(&o).stats.note_refs, refs, "{title}\n{}", o.report);
+    }
 }
 
 #[test]
@@ -473,6 +494,34 @@ fn text_behind_the_index_is_reported() {
         ["page 3 was left out with the index but does not look like one"]
     );
     assert_eq!(o.verdict, Verdict::Check);
+}
+
+#[test]
+fn a_section_that_is_no_index_is_laid_out_as_prose() {
+    let (mut a, mut b) = (Sheet::new(), Sheet::new());
+    a.title("Index").prose(1000, 6);
+    let first = filler(900, COLUMNS - 2, "a");
+    a.line(LEFT + 12.0, &first).mark(70, "*");
+    a.put("C", 8.0, LEFT, 700.0, "* The proof is at the foot.");
+    b.line(LEFT, "continues here on the next page and then it ends.")
+        .prose(2000, 6);
+    let setup = Setup {
+        outline: vec![("One", 0), ("Index", 1)],
+        ..Setup::default()
+    };
+    let o = outcome(&pdf(&[chapter("One", 0), a, b], &setup));
+    no_loss(&o);
+    assert_eq!(
+        list(&o.report, "Contents of the PDF"),
+        ["“Index” (page 2) does not look like an index and was kept"]
+    );
+    assert_eq!(parsed(&o).stats.note_refs, 1, "{}", o.report);
+    let want = format!("{first}* continues here on the next page and then it ends.");
+    assert!(
+        has(&blocks(&o), BlockKind::Paragraph, &want),
+        "{:?}",
+        blocks(&o)
+    );
 }
 
 fn index_book(behind: Option<Sheet>) -> Vec<u8> {

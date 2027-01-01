@@ -1,10 +1,11 @@
 //! Blocks to the book the writer takes: chapters, titles, notes and the counts for the report.
 
 use super::blocks::Built;
-use super::notes::{self, Part};
-use super::sections::{is_index, Start};
+use super::notes;
+use super::sections::{Role, Start};
 use super::{
-    ends_sentence, excerpt, norm, Blk, ChapterSource, Facts, Kind, Options, Piece, Removed, Why,
+    ends_sentence, excerpt, norm, Blk, ChapterSource, Element, Facts, Kind, Options, Part, Piece,
+    Removed, Why,
 };
 use crate::{Block, Book, Chapter, Document, Image, Note, Span};
 use std::collections::BTreeMap;
@@ -12,42 +13,24 @@ use std::collections::BTreeMap;
 /// Excerpts in the report.
 const EXCERPT: usize = 60;
 
-fn parts(blocks: Vec<Blk>) -> Vec<Part> {
-    let mut out = vec![Part {
-        start: None,
-        blocks: Vec::new(),
-        linked: BTreeMap::new(),
-    }];
-    for b in blocks {
-        match (b.kind, out.last_mut()) {
-            (Kind::Chapter(i), _) => out.push(Part {
-                start: Some(i),
-                blocks: Vec::new(),
-                linked: BTreeMap::new(),
-            }),
-            (_, Some(p)) => p.blocks.push(b),
-            _ => {}
-        }
-    }
-    out
-}
-
 /// Takes the printed title off the chapter when its letters are those of the contents title.
 fn settle_title(part: &mut Part, start: &Start, facts: &mut Facts) {
-    let lead = part
-        .blocks
+    // The headings that open the chapter.
+    let lead: Vec<&Blk> = part
+        .elements
         .iter()
+        .map_while(Element::text)
         .take_while(|b| b.is_heading() && b.first == start.page)
-        .count();
+        .collect();
     let want = norm(&start.title);
-    for from in 0..lead {
+    for from in 0..lead.len() {
         let mut got = String::new();
-        for to in from..lead {
-            got.push_str(&norm(&part.blocks[to].text()));
+        for to in from..lead.len() {
+            got.push_str(&norm(&lead[to].text()));
             if got == want {
                 if from > 0 {
                     // The title moves above the lines that were printed over it.
-                    for b in &part.blocks[from..=to] {
+                    for b in &lead[from..=to] {
                         facts.removed.push(Removed {
                             page: b.first,
                             text: b.text(),
@@ -56,20 +39,20 @@ fn settle_title(part: &mut Part, start: &Start, facts: &mut Facts) {
                     }
                     facts.added_titles.push(start.title.clone());
                 }
-                part.blocks.drain(from..=to);
+                part.elements.drain(from..=to);
                 return;
             }
         }
     }
+    let printed: Vec<String> = lead.iter().map(|b| b.text()).collect();
     // The title may be printed in the style of the text.
-    if let Some(first) = part.blocks.first() {
+    if let Some(first) = part.elements.first().and_then(Element::text) {
         if first.is_text() && norm(&first.text()) == want {
-            part.blocks.remove(0);
+            part.elements.remove(0);
             return;
         }
     }
     facts.added_titles.push(start.title.clone());
-    let printed: Vec<String> = part.blocks[..lead].iter().map(Blk::text).collect();
     facts
         .title_mismatches
         .push((start.page, start.title.clone(), printed.join(" / ")));
@@ -135,16 +118,7 @@ impl Notes<'_> {
 
     fn block(&mut self, b: &Blk) -> Option<Block> {
         let heading = b.is_heading();
-        let text = match b.kind {
-            Kind::Image(image) => {
-                return Some(Block::Image {
-                    image,
-                    alt: String::new(),
-                })
-            }
-            Kind::Chapter(_) => return None,
-            _ => self.spans(&b.pieces, heading),
-        };
+        let text = self.spans(&b.pieces, heading);
         if text.iter().all(|s| s.text.trim().is_empty()) {
             return None;
         }
@@ -156,21 +130,31 @@ impl Notes<'_> {
             },
             Kind::Quote => Block::Quote(text),
             Kind::Item => Block::ListItem { depth: 0, text },
-            _ => Block::Paragraph(text),
+            Kind::Paragraph | Kind::Row => Block::Paragraph(text),
         })
+    }
+
+    fn element(&mut self, e: &Element) -> Option<Block> {
+        match e {
+            Element::Text(b) => self.block(b),
+            Element::Image { image, .. } => Some(Block::Image {
+                image: *image,
+                alt: String::new(),
+            }),
+        }
     }
 }
 
 /// Counts for the report; an `index` has no sentences to check.
-fn count(blocks: &[Blk], index: bool, facts: &mut Facts) {
-    for b in blocks {
+fn count(elements: &[Element], index: bool, facts: &mut Facts) {
+    for b in elements.iter().filter_map(Element::text) {
         let text = b.text();
         match b.kind {
             Kind::Heading { .. } => facts.headings.push((b.first, excerpt(&text, 100))),
             Kind::Quote => facts.quotes += 1,
             Kind::Item => facts.items += 1,
             Kind::Paragraph => facts.paragraphs += 1,
-            _ => {}
+            Kind::Row => {}
         }
         if index || !matches!(b.kind, Kind::Paragraph | Kind::Quote) {
             continue;
@@ -233,7 +217,7 @@ pub(super) fn book(
 ) -> Book {
     facts.hyphens = built.hyphens;
     let mut feet = built.feet.notes;
-    let mut parts = parts(built.blocks);
+    let mut parts = built.parts;
     notes::attach(&mut parts, starts, facts);
     let mut chapters = Vec::new();
     for mut part in parts {
@@ -241,12 +225,12 @@ pub(super) fn book(
         if let Some(s) = start {
             settle_title(&mut part, s, facts);
         }
-        if start.is_none() && part.blocks.is_empty() {
+        if start.is_none() && part.elements.is_empty() {
             continue;
         }
         count(
-            &part.blocks,
-            start.is_some_and(|s| is_index(&s.title)),
+            &part.elements,
+            start.is_some_and(|s| s.role == Role::Index),
             facts,
         );
         let mut n = Notes {
@@ -256,7 +240,7 @@ pub(super) fn book(
             placed: BTreeMap::new(),
             refs: 0,
         };
-        let blocks: Vec<Block> = part.blocks.iter().filter_map(|b| n.block(b)).collect();
+        let blocks: Vec<Block> = part.elements.iter().filter_map(|e| n.element(e)).collect();
         let mut notes = Vec::new();
         // Notes may refer to further notes, which then join the end of the list.
         while notes.len() < n.out.len() {

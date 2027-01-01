@@ -1,8 +1,10 @@
 //! Notes at the foot of a page.
 
-use super::blocks::{append, new_block};
+use super::blocks::{append, extend, new_block};
 use super::hyphens::Hyphens;
-use super::{ends_sentence, Blk, Facts, Kind, Learned, Line, Moved, Piece};
+use super::learn::INDENT;
+use super::marker::{self, symbol, Marker};
+use super::{ends_sentence, text_of, Blk, Element, Facts, Kind, Learned, Line, Moved, Piece};
 
 /// Type this much smaller than the text at the foot of a page is a note even without a mark;
 /// block quotes are larger.
@@ -22,29 +24,19 @@ pub(super) struct FootNotes {
     pending: Vec<Blk>,
 }
 
-fn symbol(c: char) -> Option<char> {
-    match c {
-        '*' | '∗' => Some('*'),
-        '†' | '‡' | '§' => Some(c),
-        _ => None,
-    }
-}
-
 /// The mark a note starts with: one or more symbols, or a number. A bare number may also be
 /// the text of a run-on line, so it counts only on the `first` line of the foot.
 fn mark(pieces: &[Piece], first_line: bool) -> Option<String> {
     let first = pieces.first()?;
-    let text: String = pieces.iter().map(|p| p.text.as_str()).collect();
-    let symbols: String = text.chars().map_while(symbol).collect();
-    if !symbols.is_empty() {
-        return Some(symbols);
-    }
-    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
-    let after = text.get(digits.len()..)?;
-    let set_off = after.starts_with(['.', ')'])
-        || (first_line && after.starts_with(' '))
-        || (first.sup && first.text.trim() == digits);
-    (!digits.is_empty() && digits.len() <= 3 && set_off).then_some(digits)
+    let text = text_of(pieces);
+    let n = match marker::leading(&text)? {
+        Marker::Symbols(s) => return Some(s),
+        Marker::Number(n) => n,
+    };
+    let set_off = n.rest.starts_with(['.', ')'])
+        || (first_line && n.rest.starts_with(' '))
+        || (first.sup && first.text.trim() == n.digits);
+    (!n.opened && n.value().is_some() && set_off).then(|| n.digits.to_owned())
 }
 
 /// Takes the notes off the foot of a page.
@@ -79,11 +71,10 @@ pub(super) fn take(lines: &mut Vec<Line>, learned: &Learned, height: f32) -> Vec
     foot
 }
 
-/// Finds the mark in the text blocks of the page and turns it into a link to note `id`.
-fn link(out: &mut [Blk], page: usize, mark: &str, id: usize) -> bool {
-    let on_page = out.iter().rposition(|b| b.last < page).map_or(0, |i| i + 1);
+/// Finds the mark in the text of the page and turns it into a link to note `id`.
+fn link(text: &mut [&mut Blk], mark: &str, id: usize) -> bool {
     let numeric = mark.starts_with(|c: char| c.is_ascii_digit());
-    for b in &mut out[on_page..] {
+    for b in text {
         for i in 0..b.pieces.len() {
             let p = &b.pieces[i];
             if p.note.is_some() {
@@ -136,14 +127,15 @@ fn link(out: &mut [Blk], page: usize, mark: &str, id: usize) -> bool {
 
 impl FootNotes {
     /// Puts waiting notes at `at`, where a new block begins.
-    pub fn flush(&mut self, out: &mut Vec<Blk>, at: usize) {
-        out.splice(at..at, self.pending.drain(..));
+    pub fn flush(&mut self, out: &mut Vec<Element>, at: usize) {
+        out.splice(at..at, self.pending.drain(..).map(Element::Text));
     }
 
+    /// Turns the lines at the foot of a page into notes of the marks in its `text`.
     pub fn place(
         &mut self,
         lines: Vec<Line>,
-        out: &mut [Blk],
+        text: &mut [&mut Blk],
         page: usize,
         hyphens: &mut Hyphens,
         facts: &mut Facts,
@@ -151,7 +143,7 @@ impl FootNotes {
         let left = lines.iter().map(|l| l.x0).fold(f32::MAX, f32::min);
         let mut blocks: Vec<Blk> = Vec::new();
         for l in &lines {
-            let indented = l.x0 > left + 0.6 * l.size;
+            let indented = l.x0 > left + INDENT * l.size;
             match blocks.last_mut() {
                 Some(b) if !indented && mark(&l.pieces, false).is_none() => append(b, l, hyphens),
                 Some(b)
@@ -178,7 +170,7 @@ impl FootNotes {
             });
             let id = self.notes.len();
             let found = mark(&b.pieces, i == 0);
-            if found.as_ref().is_some_and(|m| link(out, page, m, id)) {
+            if found.as_ref().is_some_and(|m| link(text, m, id)) {
                 self.notes.push(vec![b]);
                 current = Some(id);
                 continue;
@@ -187,7 +179,8 @@ impl FootNotes {
                 Some(note) if found.is_none() => {
                     let open = note.last().is_some_and(|l| !ends_sentence(&l.text()));
                     match note.last_mut() {
-                        Some(l) if i == 0 && open => join(l, b, hyphens),
+                        // The rest of a note from the page before.
+                        Some(l) if i == 0 && open => extend(l, b.last, b.x0, &b.pieces, hyphens),
                         _ => note.push(b),
                     }
                 }
@@ -206,19 +199,4 @@ impl FootNotes {
             self.last_page = Some(page);
         }
     }
-}
-
-/// Joins the rest of a note from the next page.
-fn join(a: &mut Blk, b: Blk, hyphens: &mut Hyphens) {
-    let line = Line {
-        page: b.last,
-        x0: b.x0,
-        x1: b.x0,
-        y: 0.0,
-        size: b.size,
-        font: 0,
-        text: b.text(),
-        pieces: b.pieces,
-    };
-    append(a, &line, hyphens);
 }

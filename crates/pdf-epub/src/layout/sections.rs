@@ -1,9 +1,37 @@
 //! Where chapters start, and which sections (printed contents, index) stay out of the book.
 
 use super::blocks::heading_line;
-use super::{ends_sentence, family, norm, ChapterSource, Facts, Learned, Line, Removed, Why};
+use super::{
+    ends_sentence, family, marker, norm, ChapterSource, Facts, Learned, Line, Removed, Style, Why,
+};
 use crate::Document;
 use std::collections::BTreeMap;
+
+/// What a section is, which decides how its lines are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Role {
+    #[default]
+    Prose,
+    /// Notes of the whole book.
+    Notes,
+    Index,
+    /// A bibliography and the like.
+    OtherBackMatter,
+}
+
+impl Role {
+    fn of(title: &str) -> Self {
+        if is_index(title) {
+            Role::Index
+        } else if is_notes(title) {
+            Role::Notes
+        } else if is_back_matter(title) {
+            Role::OtherBackMatter
+        } else {
+            Role::Prose
+        }
+    }
+}
 
 /// A planned chapter or, with `sub`, a heading that belongs into the contents.
 #[derive(Debug, Clone)]
@@ -14,10 +42,23 @@ pub(super) struct Start {
     /// Baseline of its first line; 0 = top of the page.
     pub y: f32,
     pub sub: bool,
+    /// Settled at the end of [`plan`].
+    pub role: Role,
 }
 
-/// A chapter title the outline left out must be larger than the text by this factor.
-const LARGE_TITLE: f32 = 1.18;
+impl Start {
+    fn chapter(title: String, page: usize, y: f32) -> Self {
+        Start {
+            title,
+            depth: 0,
+            page,
+            y,
+            sub: false,
+            role: Role::default(),
+        }
+    }
+}
+
 /// Entries a page needs before it is a printed contents page.
 const MIN_ENTRIES: usize = 4;
 /// Share of printed contents entries that must be found in the text to trust them.
@@ -29,7 +70,7 @@ fn is_contents(title: &str) -> bool {
     matches!(norm(title).as_str(), "contents" | "tableofcontents")
 }
 
-pub(super) fn is_index(title: &str) -> bool {
+fn is_index(title: &str) -> bool {
     let t = norm(title);
     matches!(
         t.as_str(),
@@ -42,26 +83,32 @@ pub(super) fn is_index(title: &str) -> bool {
     )
 }
 
-pub(super) fn is_notes(title: &str) -> bool {
+fn is_notes(title: &str) -> bool {
     matches!(
         norm(title).as_str(),
         "notes" | "endnotes" | "notesandreferences" | "chapternotes" | "notesandsources"
     )
 }
 
-/// Sections whose small type is no foot note.
-pub(super) fn is_back_matter(title: &str) -> bool {
-    let t = title.to_lowercase();
-    [
-        "notes",
-        "index",
-        "reading",
-        "bibliograph",
-        "references",
-        "sources",
-    ]
-    .iter()
-    .any(|w| t.contains(w))
+/// Sections whose small type is no foot note, by a whole word of the title.
+fn is_back_matter(title: &str) -> bool {
+    title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphabetic())
+        .any(|w| {
+            matches!(
+                w,
+                "notes"
+                    | "endnotes"
+                    | "footnotes"
+                    | "index"
+                    | "indexes"
+                    | "reading"
+                    | "readings"
+                    | "references"
+                    | "sources"
+            ) || w.starts_with("bibliograph")
+        })
 }
 
 fn trailing_number(text: &str) -> Option<i64> {
@@ -267,11 +314,10 @@ fn chapter_top(lines: &[Line], at: usize, learned: &Learned) -> f32 {
 }
 
 fn without_number(title: &str) -> &str {
-    let rest = title.trim_start_matches(|c: char| c.is_ascii_digit());
-    if rest.len() < title.len() && rest.starts_with(['.', ')', ' ', ':']) {
-        rest.trim_start_matches(['.', ')', ' ', ':'])
-    } else {
-        title
+    let ends = ['.', ')', ' ', ':'];
+    match marker::leading_number(title) {
+        Some(n) if !n.opened && n.rest.starts_with(ends) => n.rest.trim_start_matches(ends),
+        _ => title,
     }
 }
 
@@ -308,7 +354,7 @@ fn from_outline(
         .unwrap_or(top);
     let mut out: Vec<Start> = Vec::new();
     // The style of the printed chapter titles, to find chapters the outline leaves out.
-    let mut title_styles: BTreeMap<(i32, usize), usize> = BTreeMap::new();
+    let mut title_styles: BTreeMap<Style, usize> = BTreeMap::new();
     for (e, title, page) in &usable {
         let lines = &pages[*page];
         let found = find_title(lines, title).or_else(|| find_title(lines, without_number(title)));
@@ -324,13 +370,9 @@ fn from_outline(
             // The number over a title may be set larger than the title.
             let l = lines
                 .iter()
-                .find(|o| {
-                    o.y > l.y && o.size > LARGE_TITLE * learned.body && norm(&l.text).len() <= 3
-                })
+                .find(|o| o.y > l.y && o.size > learned.large() && norm(&l.text).len() <= 3)
                 .unwrap_or(l);
-            *title_styles
-                .entry(((l.size * 10.0).round() as i32, l.font))
-                .or_default() += 1;
+            *title_styles.entry(l.style()).or_default() += 1;
         }
         let shared = usable
             .iter()
@@ -349,15 +391,13 @@ fn from_outline(
             page: *page,
             y,
             sub,
+            role: Role::default(),
         });
     }
     let style = super::learn::mode(&title_styles).filter(|s| title_styles[s] >= 3);
     for (n, page) in pages.iter().enumerate() {
         let taken = usable.iter().any(|u| u.2 == n);
-        let of_style = |l: &&Line| {
-            Some(((l.size * 10.0).round() as i32, l.font)) == style
-                && l.size > LARGE_TITLE * learned.body
-        };
+        let of_style = |l: &&Line| Some(l.style()) == style && l.size > learned.large();
         let lines: Vec<&str> = page
             .iter()
             .take_while(of_style)
@@ -369,13 +409,7 @@ fn from_outline(
                 "“{title}” (page {}) is missing there and was added as a chapter",
                 n + 1
             ));
-            out.push(Start {
-                title,
-                depth: 0,
-                page: n,
-                y: 0.0,
-                sub: false,
-            });
+            out.push(Start::chapter(title, n, 0.0));
         }
     }
     out
@@ -407,13 +441,11 @@ fn from_contents(
             });
         if let Some((page, i)) = hit {
             from = (page, pages[page][i].y);
-            out.push(Start {
-                title: without_number(&e.title).to_owned(),
-                depth: 0,
+            out.push(Start::chapter(
+                without_number(&e.title).to_owned(),
                 page,
-                y: chapter_top(&pages[page], i, learned),
-                sub: false,
-            });
+                chapter_top(&pages[page], i, learned),
+            ));
         } else {
             missed.push(format!(
                 "“{}” in the printed contents is not a title in the text",
@@ -431,13 +463,11 @@ fn from_contents(
 
 /// The largest heading style that usually opens a page.
 fn from_style(doc: &Document, pages: &[Vec<Line>], learned: &Learned) -> Vec<Start> {
-    type Style = (i32, usize);
-    let style = |l: &Line| -> Style { ((l.size * 10.0).round() as i32, l.font) };
     let mut seen: BTreeMap<Style, (usize, usize)> = BTreeMap::new();
     for page in pages {
         let mut last: Option<Style> = None;
         for (i, l) in page.iter().enumerate() {
-            let s = style(l);
+            let s = l.style();
             if heading_line(l, learned, doc) && last != Some(s) {
                 let n = seen.entry(s).or_default();
                 n.0 += 1;
@@ -456,7 +486,7 @@ fn from_style(doc: &Document, pages: &[Vec<Line>], learned: &Learned) -> Vec<Sta
     };
     // A heading that comes again and again names a part of a list, not a chapter.
     let mut times: BTreeMap<String, usize> = BTreeMap::new();
-    for l in pages.iter().flatten().filter(|l| style(l) == best) {
+    for l in pages.iter().flatten().filter(|l| l.style() == best) {
         *times.entry(norm(&l.text)).or_default() += 1;
     }
     let mut out: Vec<Start> = Vec::new();
@@ -466,7 +496,7 @@ fn from_style(doc: &Document, pages: &[Vec<Line>], learned: &Learned) -> Vec<Sta
             let run = page[i..]
                 .iter()
                 .take(4)
-                .take_while(|l| style(l) == best && heading_line(l, learned, doc))
+                .take_while(|l| l.style() == best && heading_line(l, learned, doc))
                 .count();
             if run > 0 {
                 let mut title: Vec<&str> =
@@ -476,19 +506,13 @@ fn from_style(doc: &Document, pages: &[Vec<Line>], learned: &Learned) -> Vec<Sta
                     let words = page[i + run..]
                         .iter()
                         .take(3)
-                        .take_while(|l| l.size >= LARGE_TITLE * learned.body);
+                        .take_while(|l| l.size >= learned.large());
                     title.extend(words.map(|l| l.text.as_str()));
                 }
                 let title = title.join(" ");
                 let common = times.get(&norm(&title)).is_some_and(|n| *n >= MIN_ENTRIES);
                 if !norm(&title).is_empty() && !common {
-                    out.push(Start {
-                        title,
-                        depth: 0,
-                        page: n,
-                        y: chapter_top(page, i, learned),
-                        sub: false,
-                    });
+                    out.push(Start::chapter(title, n, chapter_top(page, i, learned)));
                 }
             }
             i += run.max(1);
@@ -513,13 +537,11 @@ fn add_named_sections(
             let other_style =
                 l.size > 1.1 * learned.body || family(&doc.fonts, l.font) != learned.family;
             if named && !known && !ends_sentence(&l.text) && (other_style || i == 0) {
-                starts.push(Start {
-                    title: l.text.clone(),
-                    depth: 0,
-                    page: n,
-                    y: chapter_top(page, i, learned),
-                    sub: false,
-                });
+                starts.push(Start::chapter(
+                    l.text.clone(),
+                    n,
+                    chapter_top(page, i, learned),
+                ));
             }
         }
     }
@@ -610,7 +632,10 @@ pub(super) fn plan(
         if is_contents(&starts[i].title) {
             take_section(pages, &starts, i, Why::Contents, facts);
             keep[i] = false;
-        } else if !keep_index && is_index(&starts[i].title) {
+            continue;
+        }
+        let mut role = Role::of(&starts[i].title);
+        if role == Role::Index && !keep_index {
             let (is_one, odd) = index_form(pages, &starts, i);
             if is_one {
                 for n in odd {
@@ -627,8 +652,10 @@ pub(super) fn plan(
                     starts[i].title,
                     starts[i].page + 1
                 ));
+                role = Role::Prose;
             }
         }
+        starts[i].role = role;
     }
     let mut i = 0;
     starts.retain(|_| {
@@ -636,4 +663,40 @@ pub(super) fn plan(
         keep[i - 1]
     });
     starts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roles_follow_whole_words_of_the_title() {
+        for title in [
+            "Sources",
+            "Bibliography",
+            "Select Bibliographies",
+            "REFERENCES",
+            "Notes to Chapter 1",
+            "Footnotes",
+            "Cross-References",
+            "Further Reading",
+            "Index of Places",
+        ] {
+            assert_eq!(Role::of(title), Role::OtherBackMatter, "{title}");
+        }
+        for title in ["Human Resources", "Preferences", "Spreading Out", "One"] {
+            assert_eq!(Role::of(title), Role::Prose, "{title}");
+        }
+        assert_eq!(Role::of("Notes and Sources"), Role::Notes);
+        assert_eq!(Role::of("Subject Index"), Role::Index);
+    }
+
+    #[test]
+    fn title_numbers_need_a_delimiter() {
+        assert_eq!(without_number("12: The End"), "The End");
+        assert_eq!(without_number("1984. A Year"), "A Year");
+        for title in ["3rd Street", "(1) One", "12", "* One"] {
+            assert_eq!(without_number(title), title);
+        }
+    }
 }
