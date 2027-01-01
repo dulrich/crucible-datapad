@@ -19,12 +19,29 @@ const COLUMN_REPEATS: usize = 3;
 const SAME_X: f32 = 1.5;
 /// Neighbours whose sizes differ by this factor are not one line (drop caps, giant numerals).
 const SIZE_BREAK: f32 = 1.8;
-/// A raised run longer than this is small text beside large text, not a note mark.
+/// A superscript is smaller than this share of the type beside it.
+const SMALLER: f32 = 0.85;
+/// A raised run longer than this is small text beside large text, not a superscript.
 const LONGEST_MARK: usize = 6;
 /// Nor is type of nearly the size of the text.
 const MARK_SIZE: f32 = 0.9;
 
-type Row<'a> = Vec<&'a Char>;
+/// A character of the page and what the layout knows about it.
+#[derive(Clone, Copy)]
+struct Glyph<'a> {
+    char: &'a Char,
+    superscript: bool,
+}
+
+impl std::ops::Deref for Glyph<'_> {
+    type Target = Char;
+
+    fn deref(&self) -> &Char {
+        self.char
+    }
+}
+
+type Row<'a> = Vec<Glyph<'a>>;
 
 fn em_gap(a: &Char, b: &Char) -> f32 {
     (b.x0 - a.x1) / a.size.max(b.size).max(0.1)
@@ -39,20 +56,113 @@ fn style_of(c: &Char) -> Style {
     Style::new(c.size, c.font)
 }
 
+// ---- superscripts
+
+/// Characters that are clearly smaller than a neighbour on their line and raised above its
+/// baseline, and those that continue such a run.
+fn raised(chars: &[Char]) -> Vec<bool> {
+    let usable = |c: &Char| c.upright && !c.c.is_whitespace() && c.size > 0.0;
+    let mut by_y: Vec<usize> = (0..chars.len()).filter(|&i| usable(&chars[i])).collect();
+    by_y.sort_by(|&a, &b| chars[a].y.total_cmp(&chars[b].y));
+    let largest = by_y.iter().map(|&i| chars[i].size).fold(0.0f32, f32::max);
+    let gap = |a: &Char, b: &Char| (b.x0 - a.x1).max(a.x0 - b.x1).max(0.0);
+
+    let mut found = Vec::new();
+    for &i in &by_y {
+        let c = &chars[i];
+        let first = by_y.partition_point(|&j| chars[j].y <= c.y);
+        let (mut beside, mut on_top) = (false, false);
+        for &j in by_y[first..]
+            .iter()
+            .take_while(|&&j| chars[j].y - c.y < largest)
+        {
+            let n = &chars[j];
+            let raise = n.y - c.y;
+            if c.size >= SMALLER * n.size || raise <= 0.12 * n.size || raise >= n.size {
+                continue;
+            }
+            let overlap = c.x1.min(n.x1) - c.x0.max(n.x0);
+            if overlap > 0.3 * (c.x1 - c.x0) {
+                // A small line above a large one, not a mark beside it.
+                on_top = true;
+                break;
+            }
+            beside |= gap(c, n) <= n.size;
+        }
+        if beside && !on_top {
+            found.push(i);
+        }
+    }
+    let mut raised = vec![false; chars.len()];
+    for &i in &found {
+        raised[i] = true;
+    }
+
+    // Later marks of a run ("123") are too far from the word; follow the run instead.
+    while let Some(i) = found.pop() {
+        let (y, size, x0, x1) = (chars[i].y, chars[i].size, chars[i].x0, chars[i].x1);
+        let first = by_y.partition_point(|&j| chars[j].y < y - 0.05 * size);
+        for &j in by_y[first..]
+            .iter()
+            .take_while(|&&j| chars[j].y <= y + 0.05 * size)
+        {
+            let n = &chars[j];
+            if !raised[j]
+                && (n.size - size).abs() <= 0.05 * size
+                && (n.x0 - x1).max(x0 - n.x1) <= 0.3 * size
+            {
+                raised[j] = true;
+                found.push(j);
+            }
+        }
+    }
+    raised
+}
+
+/// The characters of a page, each with the one decision whether it is a superscript: raised, in
+/// a short run, and smaller than the text of the book.
+fn classify(chars: &[Char], body: f32) -> Row<'_> {
+    let raised = raised(chars);
+    let mut out: Row = Vec::with_capacity(chars.len());
+    while let Some(c) = chars.get(out.len()) {
+        let i = out.len();
+        // Words on one baseline, with their spaces, are one run.
+        let mut j = i + 1;
+        while raised[i]
+            && j < chars.len()
+            && (raised[j] || chars[j].c.is_whitespace())
+            && (chars[j].y - c.y).abs() < 1.0
+            && em_gap(&chars[j - 1], &chars[j]).abs() < 1.5
+        {
+            j += 1;
+        }
+        let letters = chars[i..j].iter().filter(|c| !c.c.is_whitespace()).count();
+        let mark = letters <= LONGEST_MARK && c.size < MARK_SIZE * body;
+        out.extend((i..j).map(|k| Glyph {
+            char: &chars[k],
+            superscript: mark && raised[k],
+        }));
+    }
+    out
+}
+
+// ---- rows and words
+
 /// Gaps between neighbouring letters that have no space glyph between them.
-fn letter_gaps(row: &[&Char]) -> Vec<f32> {
+fn letter_gaps(row: &[Glyph]) -> Vec<f32> {
     row.windows(2)
         .filter(|w| !w[0].c.is_whitespace() && !w[1].c.is_whitespace() && !w[1].superscript)
-        .map(|w| em_gap(w[0], w[1]))
+        .map(|w| em_gap(&w[0], &w[1]))
         .filter(|g| *g < COLUMN_GAP_MIN)
         .collect()
 }
 
 /// Groups a page's visible upright characters by baseline, each group from left to right.
-fn rows(chars: &[Char]) -> Vec<Row<'_>> {
+fn rows<'a>(chars: &[Glyph<'a>]) -> Vec<Row<'a>> {
     let usable = |c: &Char| c.upright && !c.hidden && c.size > 0.0;
-    let mut flat: Vec<&Char> = chars
+    let mut flat: Row = chars
         .iter()
+        .copied()
         .filter(|c| usable(c) && !c.superscript)
         .collect();
     flat.sort_by(|a, b| a.y.total_cmp(&b.y));
@@ -67,7 +177,7 @@ fn rows(chars: &[Char]) -> Vec<Row<'_>> {
             _ => rows.push((c.y, vec![c])),
         }
     }
-    for c in chars.iter().filter(|c| usable(c) && c.superscript) {
+    for c in chars.iter().copied().filter(|c| usable(c) && c.superscript) {
         // The neighbour whose line a raised mark belongs to: below it, and nearest sideways.
         let distance = |row: &Row| {
             row.iter()
@@ -95,40 +205,13 @@ fn rows(chars: &[Char]) -> Vec<Row<'_>> {
     rows.into_iter().map(|(_, r)| r).collect()
 }
 
-/// The reader's superscripts without lines of small text beside a large numeral.
-fn with_sure_marks(chars: &[Char], body: f32) -> Vec<Char> {
-    let mut out = chars.to_vec();
-    let mut i = 0;
-    while i < chars.len() {
-        if !chars[i].superscript {
-            i += 1;
-            continue;
-        }
-        // Words on one baseline, with their spaces, are one run.
-        let mut j = i + 1;
-        while j < chars.len()
-            && (chars[j].superscript || chars[j].c.is_whitespace())
-            && (chars[j].y - chars[i].y).abs() < 1.0
-            && em_gap(&chars[j - 1], &chars[j]).abs() < 1.5
-        {
-            j += 1;
-        }
-        let letters = chars[i..j].iter().filter(|c| !c.c.is_whitespace()).count();
-        if letters > LONGEST_MARK || chars[i].size >= MARK_SIZE * body {
-            out[i..j].iter_mut().for_each(|c| c.superscript = false);
-        }
-        i = j;
-    }
-    out
-}
-
 /// A run of characters without a column gap, with the gap in em before it.
 struct Segment<'a> {
     chars: Row<'a>,
     gap: f32,
 }
 
-fn is_marker(chars: &[&Char]) -> bool {
+fn is_marker(chars: &[Glyph]) -> bool {
     let t: String = chars.iter().map(|c| c.c).collect();
     let t = t.trim();
     t.chars().count() <= 4
@@ -142,10 +225,10 @@ fn is_marker(chars: &[&Char]) -> bool {
 /// Splits a row at every gap that could separate columns.
 fn split(row: Row<'_>) -> Vec<Segment<'_>> {
     let mut out: Vec<Segment> = Vec::new();
-    let mut last: Option<&Char> = None;
+    let mut last: Option<Glyph> = None;
     for c in row {
         let blank = c.c.is_whitespace();
-        let gap = last.map_or(0.0, |l| em_gap(l, c));
+        let gap = last.map_or(0.0, |l| em_gap(&l, &c));
         let resized = last.is_some_and(|l| {
             !c.superscript && !l.superscript && l.size.max(c.size) > SIZE_BREAK * l.size.min(c.size)
         });
@@ -201,11 +284,11 @@ fn dropped(c: char) -> bool {
 
 fn line_of(
     page: usize,
-    row: &[&Char],
+    row: &[Glyph],
     usual: &BTreeMap<Style, f32>,
     fonts: &[Font],
 ) -> Option<Line> {
-    let solid: Vec<&&Char> = row.iter().filter(|c| !c.c.is_whitespace()).collect();
+    let solid: Vec<&Glyph> = row.iter().filter(|c| !c.c.is_whitespace()).collect();
     let (first, last) = (solid.first()?, solid.last()?);
     let gaps = letter_gaps(row);
     let of_line = median(gaps.clone());
@@ -224,7 +307,7 @@ fn line_of(
         of_style.unwrap_or_else(|| of_line.min(0.0))
     };
     let mut pieces: Vec<Piece> = Vec::new();
-    let mut prev: Option<&Char> = None;
+    let mut prev: Option<&Glyph> = None;
     for c in row {
         if c.c.is_whitespace() || dropped(c.c) {
             if c.c.is_whitespace() {
@@ -258,7 +341,7 @@ fn line_of(
             text: c.c.to_string(),
             bold: f.and_then(|f| f.bold) == Some(true),
             italic: f.and_then(|f| f.italic) == Some(true),
-            sup: c.superscript && c.size < 0.85 * style.size(),
+            sup: c.superscript,
             note: None,
         };
         super::push_piece(&mut pieces, piece);
@@ -342,14 +425,13 @@ pub(super) fn read(doc: &Document) -> Vec<Vec<Line>> {
         *sizes.entry(style_of(c).tenths).or_default() += 1;
     }
     let usual_size = super::learn::mode(&sizes).map_or(10.0, |s| s as f32 / 10.0);
-    let chars: Vec<Vec<Char>> = doc
+    let pages: Vec<Vec<Vec<Row>>> = doc
         .pages
         .iter()
-        .map(|p| with_sure_marks(&p.chars, usual_size))
-        .collect();
-    let pages: Vec<Vec<Vec<Row>>> = chars
-        .iter()
-        .map(|c| join_loose(rows(c).into_iter().map(split).collect()))
+        .map(|p| {
+            let glyphs = classify(&p.chars, usual_size);
+            join_loose(rows(&glyphs).into_iter().map(split).collect())
+        })
         .collect();
     let mut by_style: BTreeMap<Style, Vec<f32>> = BTreeMap::new();
     for row in pages.iter().flatten().flatten() {
@@ -380,4 +462,37 @@ pub(super) fn read(doc: &Document) -> Vec<Vec<Line>> {
         attach_drop_caps(p, body);
     }
     out
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
+mod tests {
+    use super::common::{one_font, HELV};
+    use super::*;
+    use crate::pdf::{open, read};
+
+    #[test]
+    fn superscripts_beside_a_word_at_line_start_and_in_runs() {
+        let d = read(
+            &open(one_font(
+                HELV,
+                b"BT /F1 12 Tf 72 700 Td (word) Tj /F1 7 Tf 5 Ts (123) Tj 0 Ts /F1 12 Tf ( next) Tj ET \
+                  BT /F1 7 Tf 72 665 Td (2) Tj ET BT /F1 12 Tf 77 660 Td (Note text) Tj ET \
+                  BT /F1 12 Tf 72 600 Td (Under) Tj /F1 7 Tf -3 Ts (9) Tj ET \
+                  BT /F1 7 Tf 72 534 Td (a small line of its own) Tj ET \
+                  BT /F1 12 Tf 72 520 Td (a large line under it) Tj ET",
+            ))
+            .expect("readable PDF"),
+        );
+        let sup: String = classify(&d.pages[0].chars, 12.0)
+            .iter()
+            .filter(|c| c.superscript)
+            .map(|c| c.c)
+            .collect();
+        assert_eq!(sup, "1232");
+    }
 }

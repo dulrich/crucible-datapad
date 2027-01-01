@@ -108,7 +108,6 @@ pub fn read(pdf: &Pdf) -> Document {
         };
         interpret_page(page, &mut context, &mut out);
         let mut read = out.page;
-        text::mark_superscripts(&mut read.chars);
         read.issues.broken_font_text = BrokenText::count(page, &fonts, &settings);
         read.issues.annotations = annotations(page.raw());
         doc.pages.push(read);

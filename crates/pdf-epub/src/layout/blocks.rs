@@ -426,75 +426,152 @@ impl Builder<'_> {
             rows.iter().for_each(|r| self.add_row(r));
             return;
         }
-        let left = chunk.iter().map(|l| l.x0).fold(f32::MAX, f32::min);
-        let right = chunk.iter().map(|l| l.x1).fold(0.0, f32::max);
-        let inset = left > flow.left + 0.8 * size;
-        let small = size < self.learned.body - 0.05;
-        let quote =
-            inset && !flow.columns && (chunk.len() > 1 || small) && !is_centred(&chunk, flow);
-        let centred = is_centred(&chunk, flow);
-        let base = if quote { left } else { flow.left };
-        let levels = indent_levels(&chunk);
-        let hanging = flow.columns && (levels.len() > 1 || self.role == Role::Index)
-            || chunk.len() > 2
-                && (chunk[0].x0 - left).abs() < 1.0
-                && chunk.iter().filter(|l| l.x0 > left + INDENT * size).count() * 2 > chunk.len();
-        let in_notes = self.role == Role::Notes;
+        let shape = Shape::new(&chunk, flow, self.learned, self.role);
         let mut prev: Option<&Line> = None;
         let mut opened = false;
         for l in &chunk {
             let bullet = without_bullet(l);
-            let item = bullet.is_some() || (!in_notes && self.numbered.contains(&place_key(l)));
-            let indented = l.x0 > base + INDENT * size;
-            let mut kind = if quote { Kind::Quote } else { Kind::Paragraph };
-            let new = if item {
-                kind = Kind::Item;
-                true
-            } else if let Some(p) = prev {
-                let above = self.part.elements.last().and_then(Element::text);
-                let item_above = above.filter(|b| b.kind == Kind::Item);
-                if centred {
-                    false
-                } else if in_notes && indented && item_number(&l.text).is_some() {
-                    true
-                } else if let Some(b) = item_above {
-                    match b.run_on {
-                        Some(x) => (l.x0 - x).abs() > INDENT * size,
-                        None => b.short && l.x0 < b.x0 + 2.0,
-                    }
-                } else if hanging && flow.columns {
-                    starts_hanging(l, left, &levels, size)
-                } else if hanging {
-                    l.x0 < left + INDENT * size || (!opened && l.x0 > p.x0 + INDENT * size)
-                } else {
-                    // Further in than the line above, or one more paragraph of a single line.
-                    let single = opened && (p.x0 - l.x0).abs() < 1.0 && p.x1 < right - 2.0 * size;
-                    let ended = ends_sentence(&p.text)
-                        && !l.text.starts_with(char::is_lowercase)
-                        && p.x1 < flow.right - SHORT_LINE * (flow.right - flow.left);
-                    indented && (l.x0 > p.x0 + INDENT * size || single) || !quote && ended
-                }
-            } else {
-                !(self.fresh && self.continues(l, kind, indented))
-            };
+            let item = bullet.is_some()
+                || (self.role != Role::Notes && self.numbered.contains(&place_key(l)));
+            let kind = if item { Kind::Item } else { shape.kind };
+            let new = item
+                || match prev {
+                    Some(p) => shape.starts(l, p, opened, self.listed(l, &shape)),
+                    None => !(self.fresh && self.continues(l, kind, shape.indented(l))),
+                };
             let line = bullet.as_ref().unwrap_or(l);
             if new {
                 let mut b = new_block(line, kind);
                 b.x0 = l.x0;
                 self.push(b);
             } else if let Some(b) = open_block_mut(&mut self.part.elements) {
-                if centred && prev.is_some() {
+                if shape.layout == Layout::Centred && prev.is_some() {
                     push_piece(&mut b.pieces, Piece::plain("\n"));
                 }
                 append(b, line, &mut self.hyphens);
             }
             if let Some(b) = open_block_mut(&mut self.part.elements) {
-                let edge = if quote { right } else { flow.right };
-                b.short = l.x1 < edge - 1.5 * size;
+                b.short = l.x1 < shape.end - 1.5 * size;
             }
             self.fresh = false;
             opened = new;
             prev = Some(l);
+        }
+    }
+
+    /// Whether a line starts a paragraph, where a list decides it: a numbered note, or a line
+    /// under a list item.
+    fn listed(&self, l: &Line, shape: &Shape) -> Option<bool> {
+        if self.role == Role::Notes && shape.indented(l) && item_number(&l.text).is_some() {
+            return Some(true);
+        }
+        let above = self.part.elements.last().and_then(Element::text);
+        let b = above.filter(|b| b.kind == Kind::Item)?;
+        Some(match b.run_on {
+            Some(x) => (l.x0 - x).abs() > INDENT * shape.size,
+            None => b.short && l.x0 < b.x0 + 2.0,
+        })
+    }
+}
+
+/// How the lines of a chunk show where a paragraph starts.
+#[derive(Debug, PartialEq)]
+enum Layout {
+    /// Centred lines are one paragraph with line breaks.
+    Centred,
+    /// Entries in a column, with their distinct left edges: run-on lines stand further in.
+    Entries(Vec<f32>),
+    /// Most lines stand further in than the first line of their paragraph.
+    Hanging,
+    /// An inset block: only an indent starts a paragraph.
+    Quote,
+    /// An indent, or a short last line above.
+    Prose,
+}
+
+struct Shape {
+    layout: Layout,
+    /// Of the paragraphs.
+    kind: Kind,
+    size: f32,
+    /// Left and right edge of the chunk itself.
+    left: f32,
+    right: f32,
+    /// Left and right edge that its paragraphs are measured against.
+    start: f32,
+    end: f32,
+    /// A finished sentence that ends before this ends its paragraph.
+    short_end: f32,
+}
+
+impl Shape {
+    fn new(chunk: &[Line], flow: &Flow, learned: &Learned, role: Role) -> Self {
+        let size = chunk[0].size;
+        let left = chunk.iter().map(|l| l.x0).fold(f32::MAX, f32::min);
+        let right = chunk.iter().map(|l| l.x1).fold(0.0, f32::max);
+        let centred = is_centred(chunk, flow);
+        let inset = left > flow.left + 0.8 * size;
+        let small = size < learned.body - 0.05;
+        let quote = inset && !flow.columns && (chunk.len() > 1 || small) && !centred;
+        let further_in = chunk.iter().filter(|l| l.x0 > left + INDENT * size).count();
+        let hanging =
+            chunk.len() > 2 && (chunk[0].x0 - left).abs() < 1.0 && further_in * 2 > chunk.len();
+        let levels = indent_levels(chunk);
+        let layout = if centred {
+            Layout::Centred
+        } else if flow.columns && (hanging || levels.len() > 1 || role == Role::Index) {
+            Layout::Entries(levels)
+        } else if hanging {
+            Layout::Hanging
+        } else if quote {
+            Layout::Quote
+        } else {
+            Layout::Prose
+        };
+        let (kind, start, end) = if quote {
+            (Kind::Quote, left, right)
+        } else {
+            (Kind::Paragraph, flow.left, flow.right)
+        };
+        Shape {
+            layout,
+            kind,
+            size,
+            left,
+            right,
+            start,
+            end,
+            short_end: flow.right - SHORT_LINE * (flow.right - flow.left),
+        }
+    }
+
+    fn indented(&self, l: &Line) -> bool {
+        l.x0 > self.start + INDENT * self.size
+    }
+
+    /// Whether `l` starts a paragraph under the line `above`, which started one if `opened`.
+    /// `listed` is what a list says about it.
+    fn starts(&self, l: &Line, above: &Line, opened: bool, listed: Option<bool>) -> bool {
+        let indent = INDENT * self.size;
+        let stepped_in = l.x0 > above.x0 + indent;
+        // Further in than the line above, or one more paragraph of a single line.
+        let by_indent = || {
+            let single =
+                opened && (above.x0 - l.x0).abs() < 1.0 && above.x1 < self.right - 2.0 * self.size;
+            self.indented(l) && (stepped_in || single)
+        };
+        match (&self.layout, listed) {
+            (Layout::Centred, _) => false,
+            (_, Some(new)) => new,
+            (Layout::Entries(levels), _) => starts_hanging(l, self.left, levels, self.size),
+            (Layout::Hanging, _) => l.x0 < self.left + indent || (!opened && stepped_in),
+            (Layout::Quote, _) => by_indent(),
+            (Layout::Prose, _) => {
+                by_indent()
+                    || (ends_sentence(&above.text)
+                        && !l.text.starts_with(char::is_lowercase)
+                        && above.x1 < self.short_end)
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Glyphs to characters, font facts, superscripts, overprints and broken fonts.
+//! Glyphs to characters, font facts, overprints and broken fonts.
 
 use crate::{Char, Font, Page};
 use hayro_cmap::BfString;
@@ -182,7 +182,6 @@ impl Placed {
                 y,
                 size,
                 font: font.index,
-                superscript: false,
                 upright,
                 hidden: self.hidden,
             });
@@ -257,69 +256,6 @@ impl Overprint {
             .entry(key)
             .or_default()
             .push(Kept { x, y, size, chars });
-    }
-}
-
-// ---- superscripts
-
-/// Marks characters that are clearly smaller than a full-size neighbour on their line and
-/// raised above its baseline, and those that continue such a run.
-pub(super) fn mark_superscripts(chars: &mut [Char]) {
-    let usable = |c: &Char| c.upright && !c.c.is_whitespace() && c.size > 0.0;
-    let mut by_y: Vec<usize> = (0..chars.len()).filter(|&i| usable(&chars[i])).collect();
-    by_y.sort_by(|&a, &b| chars[a].y.total_cmp(&chars[b].y));
-    let largest = by_y.iter().map(|&i| chars[i].size).fold(0.0f32, f32::max);
-    let gap = |a: &Char, b: &Char| (b.x0 - a.x1).max(a.x0 - b.x1).max(0.0);
-
-    let mut found = Vec::new();
-    for &i in &by_y {
-        let c = &chars[i];
-        let first = by_y.partition_point(|&j| chars[j].y <= c.y);
-        let (mut beside, mut on_top) = (false, false);
-        for &j in by_y[first..]
-            .iter()
-            .take_while(|&&j| chars[j].y - c.y < largest)
-        {
-            let n = &chars[j];
-            let raise = n.y - c.y;
-            if c.size >= 0.85 * n.size || raise <= 0.12 * n.size || raise >= n.size {
-                continue;
-            }
-            let overlap = c.x1.min(n.x1) - c.x0.max(n.x0);
-            if overlap > 0.3 * (c.x1 - c.x0) {
-                // A small line above a large one, not a mark beside it.
-                on_top = true;
-                break;
-            }
-            beside |= gap(c, n) <= n.size;
-        }
-        if beside && !on_top {
-            found.push(i);
-        }
-    }
-    for &i in &found {
-        chars[i].superscript = true;
-    }
-
-    // Later marks of a run ("123") are too far from the word; follow the run instead.
-    while let Some(i) = found.pop() {
-        let (y, size, x0, x1) = (chars[i].y, chars[i].size, chars[i].x0, chars[i].x1);
-        let first = by_y.partition_point(|&j| chars[j].y < y - 0.05 * size);
-        let next: Vec<usize> = by_y[first..]
-            .iter()
-            .copied()
-            .take_while(|&j| chars[j].y <= y + 0.05 * size)
-            .filter(|&j| {
-                let n = &chars[j];
-                !n.superscript
-                    && (n.size - size).abs() <= 0.05 * size
-                    && (n.x0 - x1).max(x0 - n.x1) <= 0.3 * size
-            })
-            .collect();
-        for j in next {
-            chars[j].superscript = true;
-            found.push(j);
-        }
     }
 }
 

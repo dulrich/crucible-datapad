@@ -106,7 +106,6 @@ pub struct Char {
     /// Drawn size in points.
     pub size: f32,
     pub font: usize,
-    pub superscript: bool,
     /// False when rotated, mirrored, skewed beyond about 6 degrees, or written vertically.
     pub upright: bool,
     /// Drawn with the invisible (or clip-only) text mode.

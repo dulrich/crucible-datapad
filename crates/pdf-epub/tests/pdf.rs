@@ -36,7 +36,7 @@ fn text_position_size_and_the_standard_font() {
     assert!(near(h.x0, 72.0) && near(h.y, 92.0) && near(h.size, 12.0));
     // Helvetica's H is 722/1000 em wide.
     assert!(near(h.x1, 72.0 + 0.722 * 12.0), "{h:?}");
-    assert!(h.upright && !h.hidden && !h.superscript);
+    assert!(h.upright && !h.hidden);
     assert_contiguous(&p.chars);
     assert_eq!(d.fonts[h.font].name, "Helvetica");
     assert_eq!(d.fonts[h.font].italic, Some(false));
@@ -96,25 +96,6 @@ fn ligatures_split_and_a_glyph_without_unicode_is_counted() {
         p.chars[0].x1 - p.chars[0].x0,
         p.chars[1].x1 - p.chars[1].x0
     ));
-}
-
-#[test]
-fn superscripts_beside_a_word_at_line_start_and_in_runs() {
-    let d = doc(one_font(
-        HELV,
-        b"BT /F1 12 Tf 72 700 Td (word) Tj /F1 7 Tf 5 Ts (123) Tj 0 Ts /F1 12 Tf ( next) Tj ET \
-          BT /F1 7 Tf 72 665 Td (2) Tj ET BT /F1 12 Tf 77 660 Td (Note text) Tj ET \
-          BT /F1 12 Tf 72 600 Td (Under) Tj /F1 7 Tf -3 Ts (9) Tj ET \
-          BT /F1 7 Tf 72 534 Td (a small line of its own) Tj ET \
-          BT /F1 12 Tf 72 520 Td (a large line under it) Tj ET",
-    ));
-    let sup: String = d.pages[0]
-        .chars
-        .iter()
-        .filter(|c| c.superscript)
-        .map(|c| c.c)
-        .collect();
-    assert_eq!(sup, "1232");
 }
 
 #[test]
