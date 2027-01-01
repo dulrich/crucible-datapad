@@ -4,11 +4,11 @@ mod common;
 
 use common::{one_font, PdfBuilder, HELV};
 use hayro_font::StandardFont;
-use pdf_epub::pdf::read;
-use pdf_epub::{Char, Document, ImageFormat, PdfError};
+use pdf_epub::pdf::{count_text, open, read};
+use pdf_epub::{Char, Document, ImageFormat, PdfError, TextCount};
 
 fn doc(data: Vec<u8>) -> Document {
-    read(data).expect("readable PDF")
+    read(&open(data).expect("readable PDF"))
 }
 
 fn text(chars: &[Char]) -> String {
@@ -499,6 +499,51 @@ fn a_vertically_flipped_picture_is_stored_as_the_page_shows_it() {
 }
 
 #[test]
+fn text_is_counted_as_a_reader_sees_it() {
+    let mut b = PdfBuilder::new();
+    let font = b.add(HELV);
+    let page = rgb_image(&mut b, "");
+    let clear = grey_image(&mut b, 0);
+    let masked = rgb_image(&mut b, &format!("/SMask {clear} 0 R"));
+    let res = format!(
+        "/Font<</F1 {font} 0 R>>/XObject<</P {page} 0 R/M {masked} 0 R>>/ExtGState<</X<</BM/Multiply>>/H<</ca 0.5>>>>"
+    );
+    let text = "BT /F1 12 Tf 72 700 Td (a word) Tj ET ";
+    let whole = "q 612 0 0 792 0 0 cm /P Do Q ";
+    let seen = TextCount {
+        visible: 5,
+        hidden: 0,
+    };
+    let unseen = TextCount {
+        visible: 0,
+        hidden: 5,
+    };
+    let cases = [
+        (text.to_owned(), seen),
+        (format!("3 Tr {text}{whole}"), unseen),
+        // Under the picture of the page, or on it.
+        (format!("{text}{whole}"), unseen),
+        (format!("{whole}{text}"), seen),
+        // A picture that is small, cut to a small part, or lets the text show through.
+        (format!("{text}q 300 0 0 792 0 0 cm /P Do Q"), seen),
+        (format!("{text}q 0 0 90 90 re W n {whole}Q"), seen),
+        (format!("{text}/X gs {whole}"), seen),
+        (format!("{text}/H gs {whole}"), seen),
+        (format!("{text}q 612 0 0 792 0 0 cm /M Do Q"), seen),
+    ];
+    for (content, _) in &cases {
+        b.page(&res, content.as_bytes(), "");
+    }
+    let pdf = open(b.build()).unwrap();
+    let counts = count_text(&pdf, |_| false);
+    assert_eq!(counts.len(), cases.len());
+    for ((content, want), got) in cases.iter().zip(&counts) {
+        assert_eq!(got, want, "{content}");
+    }
+    assert_eq!(count_text(&pdf, |seen| seen.len() == 2).len(), 2);
+}
+
+#[test]
 fn a_password_and_a_damaged_file() {
     let mut b = PdfBuilder::new();
     b.page("", b"", "");
@@ -508,13 +553,13 @@ fn a_password_and_a_damaged_file() {
     b.trailer = format!(
         "/Encrypt {enc} 0 R/ID[<30313233343536373839616263646566><30313233343536373839616263646566>]"
     );
-    assert_eq!(read(b.build()), Err(PdfError::NeedsPassword));
+    assert_eq!(open(b.build()).err(), Some(PdfError::NeedsPassword));
     assert!(matches!(
-        read(b"not a PDF".to_vec()),
+        open(b"not a PDF".to_vec()),
         Err(PdfError::Unreadable(_))
     ));
     assert!(matches!(
-        read(PdfBuilder::new().build()),
+        open(PdfBuilder::new().build()),
         Err(PdfError::Unreadable(_))
     ));
 }
@@ -543,7 +588,7 @@ fn corpus() {
     assert!(!files.is_empty(), "no PDF in {dir}");
     for path in files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let d = match read(std::fs::read(&path).unwrap()) {
+        let d = match open(std::fs::read(&path).unwrap()).map(|p| read(&p)) {
             Ok(d) => d,
             Err(e) => {
                 println!("{name}: {e}");

@@ -3,7 +3,7 @@
 use crate::compare::{compare, Claims, Declared};
 use crate::layout::{self, Moved, Options, Removed};
 use crate::report::{self, Verdict};
-use crate::{epub, pdf, PdfError};
+use crate::{epub, pdf, PdfError, TextCount};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
@@ -69,8 +69,8 @@ pub fn convert(data: &[u8], request: &Request) -> Result<Outcome, String> {
         pdf_sha256: &pdf_sha,
         tool: request.tool,
     };
-    let doc = match pdf::read(data.to_vec()) {
-        Ok(d) => d,
+    let pdf = match pdf::open(data.to_vec()) {
+        Ok(p) => p,
         Err(e) => {
             let why = match e {
                 PdfError::NeedsPassword => "The PDF needs a password to open.".to_owned(),
@@ -79,7 +79,17 @@ pub fn convert(data: &[u8], request: &Request) -> Result<Outcome, String> {
             return Ok(report::refused(&head, why));
         }
     };
-    if let Some(why) = report::scan_reason(&doc) {
+    // A scan goes before its pictures are decoded, which takes minutes. Counting stops early
+    // only when there is enough text, so a refusal has seen every page.
+    let pages = pdf.pages().len();
+    let counts = pdf::count_text(&pdf, |seen| report::has_enough_text(seen, pages));
+    if let Some(why) = report::scan_reason(&counts) {
+        return Ok(report::refused(&head, why));
+    }
+    let doc = pdf::read(&pdf);
+    // The full read also leaves out doubled glyphs and those off the page.
+    let counts: Vec<TextCount> = doc.pages.iter().map(TextCount::from).collect();
+    if let Some(why) = report::scan_reason(&counts) {
         return Ok(report::refused(&head, why));
     }
     let title = given(request.title).or_else(|| given(doc.title.as_deref()));

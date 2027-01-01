@@ -616,6 +616,22 @@ fn scans_and_passwords_are_refused() {
         o.reasons[0]
     );
 
+    // A scan with a text layer: the same pages are a book once their text is visible.
+    let mut pages = vec![chapter("One", 0), chapter("Two", 500)];
+    let visible = outcome(&pdf(&pages, &one_chapter()));
+    assert_ne!(visible.verdict, Verdict::Refused, "{}", visible.report);
+    for p in &mut pages {
+        p.content.insert_str(0, "3 Tr\n");
+    }
+    let o = outcome(&pdf(&pages, &one_chapter()));
+    assert!(o.verdict == Verdict::Refused && o.epub.is_none());
+    assert!(
+        o.reasons[0].contains(" 0 characters per page, 2 of 2 pages without text.")
+            && o.reasons[0].contains("The invisible text layer behind the page pictures"),
+        "{}",
+        o.reasons[0]
+    );
+
     let mut b = PdfBuilder::new();
     b.page("", b"", "");
     let enc = b.add("<</Filter/Standard/V 1/R 2/P -4/O<92fe0f4454ad4c9644693f33c07cb54f587dce1e2682fe9ecea6107a1ef630dd>/U<902d6c0d6b77adef97ca1c71e49308c613b917b2ad6ef711a0cb410737994360>>>");

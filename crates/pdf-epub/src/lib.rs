@@ -48,7 +48,36 @@ impl Document {
         self.pages
             .iter()
             .flat_map(|p| &p.chars)
-            .any(|c| !c.c.is_whitespace() && !c.hidden && c.c != '\u{fffd}')
+            .any(|c| !c.hidden && TextCount::counts(c.c))
+    }
+}
+
+/// Usable, non-white-space characters of one page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextCount {
+    pub visible: usize,
+    /// Drawn in the invisible text mode or, from [`pdf::count_text`], under a picture of the
+    /// whole page: the text layer of a scan.
+    pub hidden: usize,
+}
+
+impl TextCount {
+    pub(crate) fn counts(c: char) -> bool {
+        !c.is_whitespace() && c != '\u{fffd}'
+    }
+}
+
+impl From<&Page> for TextCount {
+    fn from(page: &Page) -> Self {
+        let mut n = TextCount::default();
+        for c in page.chars.iter().filter(|c| TextCount::counts(c.c)) {
+            *if c.hidden {
+                &mut n.hidden
+            } else {
+                &mut n.visible
+            } += 1;
+        }
+        n
     }
 }
 

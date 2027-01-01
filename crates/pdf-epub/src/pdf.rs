@@ -5,24 +5,28 @@
 //! resources and form XObjects. Text inside Type 3 glyphs and patterns is not inspected, and
 //! content in optional-content groups that are switched off is not read.
 
+mod count;
 mod images;
 mod outline;
 mod text;
 
-use crate::{Document, Page, PdfError};
+use crate::{Document, Page, PdfError, TextCount};
+use count::CountDevice;
 use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::{
     interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, ImageDrawProps,
     InterpreterCache, InterpreterSettings, RenderContent, SoftMask,
 };
 use hayro_syntax::object::{Array, Dict, Name};
-use hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
+use hayro_syntax::page::Page as PdfPage;
+pub use hayro_syntax::Pdf;
+use hayro_syntax::{DecryptionError, LoadPdfError};
 use images::ImageStore;
 use kurbo::{Affine, BezPath, Rect};
 use text::{BrokenText, FontTable, Overprint};
 
-/// Reads a PDF. A file that opens without a password is read, whatever restrictions it carries.
-pub fn read(data: Vec<u8>) -> Result<Document, PdfError> {
+/// Opens a PDF. A file that opens without a password is read, whatever restrictions it carries.
+pub fn open(data: Vec<u8>) -> Result<Pdf, PdfError> {
     let pdf = Pdf::new(data).map_err(|e| match e {
         LoadPdfError::Decryption(DecryptionError::PasswordProtected) => PdfError::NeedsPassword,
         LoadPdfError::Decryption(e) => {
@@ -33,12 +37,51 @@ pub fn read(data: Vec<u8>) -> Result<Document, PdfError> {
     if pdf.pages().is_empty() {
         return Err(PdfError::Unreadable("the PDF has no pages".into()));
     }
+    Ok(pdf)
+}
 
-    let settings = InterpreterSettings {
+fn settings() -> InterpreterSettings {
+    InterpreterSettings {
         render_content: RenderContent::PAGE,
         ..InterpreterSettings::default()
-    };
-    let mut fonts = FontTable::collect(&pdf, &settings);
+    }
+}
+
+/// Page space to page coordinates, and a context that starts there.
+fn context<'a>(
+    pdf: &'a Pdf,
+    page: &PdfPage<'a>,
+    cache: &InterpreterCache<'a>,
+    settings: &InterpreterSettings,
+) -> (Affine, Context<'a>) {
+    let initial = Affine::new(page.initial_transform(true).as_coeffs());
+    let everything = Rect::new(-1e5, -1e5, 1e5, 1e5);
+    let context = Context::new(initial, everything, cache, pdf.xref(), settings.clone());
+    (initial, context)
+}
+
+/// Counts the text of each page, in order, until `enough` says that the pages so far settle it.
+/// Much faster than [`read`]: a scan is known before any of its pictures is decoded.
+pub fn count_text(pdf: &Pdf, enough: impl Fn(&[TextCount]) -> bool) -> Vec<TextCount> {
+    let (settings, cache) = (settings(), InterpreterCache::new());
+    let mut counts = Vec::new();
+    for page in pdf.pages().iter() {
+        let (width, height) = page.render_dimensions();
+        let (_, mut context) = context(pdf, page, &cache, &settings);
+        let mut out = CountDevice::new(width, height);
+        interpret_page(page, &mut context, &mut out);
+        counts.push(out.into_count());
+        if enough(&counts) {
+            break;
+        }
+    }
+    counts
+}
+
+/// Reads an open PDF.
+pub fn read(pdf: &Pdf) -> Document {
+    let settings = settings();
+    let mut fonts = FontTable::collect(pdf, &settings);
     let mut images = ImageStore::default();
     let cache = InterpreterCache::new();
     let mut doc = Document {
@@ -50,15 +93,8 @@ pub fn read(data: Vec<u8>) -> Result<Document, PdfError> {
 
     for page in pdf.pages().iter() {
         let (width, height) = page.render_dimensions();
-        let initial = Affine::new(page.initial_transform(true).as_coeffs());
+        let (initial, mut context) = context(pdf, page, &cache, &settings);
         transforms.push((initial, page.intersected_crop_box().x0));
-        let mut context = Context::new(
-            initial,
-            Rect::new(-1e5, -1e5, 1e5, 1e5),
-            &cache,
-            pdf.xref(),
-            settings.clone(),
-        );
         let mut out = PageDevice {
             page: Page {
                 width,
@@ -78,10 +114,10 @@ pub fn read(data: Vec<u8>) -> Result<Document, PdfError> {
         doc.pages.push(read);
     }
 
-    (doc.outline, doc.outline_cut) = outline::read(&pdf, &transforms);
+    (doc.outline, doc.outline_cut) = outline::read(pdf, &transforms);
     doc.fonts = fonts.into_fonts();
     doc.images = images.into_images();
-    Ok(doc)
+    doc
 }
 
 /// Annotations whose content is not read.

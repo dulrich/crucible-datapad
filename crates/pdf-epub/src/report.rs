@@ -3,7 +3,7 @@
 use crate::compare::{Comparison, Stretch};
 use crate::layout::{ChapterSource, Facts, Why};
 use crate::run::{sha256_hex, Outcome, Request};
-use crate::{Book, Document, PageIssues};
+use crate::{Book, Document, PageIssues, TextCount};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
@@ -87,27 +87,34 @@ fn head(h: &Head, verdict: Verdict, epub_sha256: &str) -> String {
 
 // ---- refusals
 
-/// Why a document without usable text is refused.
-pub fn scan_reason(doc: &Document) -> Option<String> {
-    let counts: Vec<usize> = doc
-        .pages
-        .iter()
-        .map(|p| {
-            p.chars
-                .iter()
-                .filter(|c| !c.hidden && !c.c.is_whitespace() && c.c != '\u{fffd}')
-                .count()
-        })
-        .collect();
-    let total: usize = counts.iter().sum();
-    let empty = counts.iter().filter(|n| **n < EMPTY_PAGE).count();
+/// Why a document without enough visible text is refused.
+pub fn scan_reason(counts: &[TextCount]) -> Option<String> {
     let pages = counts.len();
+    let total: usize = counts.iter().map(|n| n.visible).sum();
+    let hidden: usize = counts.iter().map(|n| n.hidden).sum();
+    let empty = counts.iter().filter(|n| n.visible < EMPTY_PAGE).count();
     (pages == 0 || total < MIN_CHARS_PER_PAGE * pages || empty * 2 > pages).then(|| {
+        let layer = if hidden >= MIN_CHARS_PER_PAGE * pages.max(1) {
+            format!(
+                " The invisible text layer behind the page pictures ({} characters per page) is not used.",
+                hidden / pages.max(1)
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "The PDF is a scan or has too little text: {} characters per page, {empty} of {pages} pages without text. OCR is not supported.",
+            "The PDF is a scan or has too little text: {} characters per page, {empty} of {pages} pages without text. OCR is not supported.{layer}",
             total / pages.max(1)
         )
     })
+}
+
+/// Whether the first pages, `seen`, already have so much text that [`scan_reason`] has nothing to
+/// say about a document of `pages` pages.
+pub fn has_enough_text(seen: &[TextCount], pages: usize) -> bool {
+    let total: usize = seen.iter().map(|n| n.visible).sum();
+    let filled = seen.iter().filter(|n| n.visible >= EMPTY_PAGE).count();
+    total >= MIN_CHARS_PER_PAGE * pages && filled * 2 >= pages
 }
 
 /// Why a converted document is too far from prose to be of use.

@@ -29,7 +29,7 @@ fn document() -> Document {
             s
         })
         .collect();
-    reader::read(pdf(&sheets, &Setup::default())).unwrap()
+    reader::read(&reader::open(pdf(&sheets, &Setup::default())).unwrap())
 }
 
 fn against(paragraphs: &[String], claims: &Claims) -> Comparison {
