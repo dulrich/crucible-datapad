@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "datapad"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "evdev",
  "feeds",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "datapad-feed"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "feeds",
  "image",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "datapad-probe"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "evdev",
  "feeds",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "evdev"
-version = "0.21.1"
+version = "0.22.0"
 
 [[package]]
 name = "fastrand"
@@ -375,7 +375,7 @@ checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
 
 [[package]]
 name = "feeds"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "screen",
  "serde",
@@ -697,7 +697,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "pdf-epub"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "datapad-feed",
  "feeds",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "screen"
-version = "0.21.1"
+version = "0.22.0"
 
 [[package]]
 name = "semver"
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "tunnel"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "blake2",
  "chacha20poly1305",
@@ -1051,7 +1051,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ui"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "feeds",
  "fontdue",
