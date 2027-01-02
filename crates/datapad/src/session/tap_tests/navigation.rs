@@ -1,7 +1,7 @@
 //! Tap tests: the dashboard, the index and item navigation.
 
 use crate::config::AwayMode;
-use crate::net::NetDone;
+use crate::net::{Job, NetDone};
 use crate::sched::{RedrawPolicy, Wave};
 use crate::session::testkit::*;
 use crate::session::{Draw, NetCmd, Req, Session};
@@ -229,7 +229,7 @@ fn works_row_on_the_dashboard_fetches_then_opens() {
     s.queue_tab = QueueId::Works;
     assert_eq!(s.view, View::Dashboard);
     let r = s.on_tap(Some(&Target::ReadingRow("w2".into())), now, wall, no_drain);
-    assert_eq!(r.net, [NetCmd::Fetch("w2".into())]);
+    assert_eq!(r.net, [NetCmd::Job(Job::Fetch("w2".into()))]);
     assert_eq!(s.pending.as_deref(), Some("w2"));
     cache_item(s, "w2");
     let r = s.on_net(NetDone::Fetched {

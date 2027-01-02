@@ -1,7 +1,7 @@
 //! The Shelf (offline) and the online book lists: what is held, what to ask the exporter for, and
 //! the frames. Data is in memory only.
 
-use crate::net::BrowseErr;
+use crate::net::{BrowseErr, Job};
 use crate::sched::Wave;
 use crate::session::{NetCmd, Req, Session};
 use crate::view::View;
@@ -174,7 +174,7 @@ impl Session {
             b.pending = Some(q.clone());
             // An older failure is not the new request's answer.
             b.failed = None;
-            req.net.push(NetCmd::Browse(q));
+            req.net.push(NetCmd::Job(Job::Browse(q)));
         }
     }
 
@@ -267,13 +267,15 @@ impl Session {
         match self.store.load_book(id) {
             Some((book, rev)) => {
                 if rev != entry.rev && self.cfg.reading_base().is_some() {
-                    req.net.push(NetCmd::BookAdd(entry));
+                    req.net
+                        .push(NetCmd::Job(Job::BookOpen(entry.id.clone(), Some(entry))));
                 }
                 self.start_book(book, rev).then_some(Wave::Nav)
             }
             None if self.cfg.reading_base().is_some() => {
                 self.pending_book = Some(entry.id.clone());
-                req.net.push(NetCmd::BookAdd(entry));
+                req.net
+                    .push(NetCmd::Job(Job::BookOpen(entry.id.clone(), Some(entry))));
                 Some(Wave::Nav)
             }
             None => None,

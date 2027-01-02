@@ -2,6 +2,7 @@
 
 use crate::books;
 use crate::logf;
+use crate::net::Job;
 use crate::sched::Wave;
 use crate::session::reading::{BookSrc, Reading};
 use crate::session::{NetCmd, Req, Resume, Session};
@@ -23,13 +24,15 @@ impl Session {
                     .load_index()
                     .is_some_and(|i| i.books.iter().any(|e| e.id == id && e.rev != rev));
                 if (newer || self.store.index_stale()) && self.cfg.reading_base().is_some() {
-                    req.net.push(NetCmd::BookOpen(id.to_string()));
+                    req.net
+                        .push(NetCmd::Job(Job::BookOpen(id.to_string(), None)));
                 }
                 self.start_book(book, rev).then_some(Wave::Nav)
             }
             None if self.cfg.reading_base().is_some() => {
                 self.pending_book = Some(id.to_string());
-                req.net.push(NetCmd::BookOpen(id.to_string()));
+                req.net
+                    .push(NetCmd::Job(Job::BookOpen(id.to_string(), None)));
                 None
             }
             None => {
@@ -198,11 +201,11 @@ impl Session {
         }
         for near in steps {
             if bk.queued.insert((section, near)) {
-                req.net.push(NetCmd::BookImages {
+                req.net.push(NetCmd::Job(Job::BookImages {
                     id: id.clone(),
                     rev: rev.clone(),
                     section,
-                });
+                }));
             }
         }
     }
@@ -247,7 +250,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use crate::net::NetDone;
+    use crate::net::{Job, NetDone};
     use crate::sched::Wave;
     use crate::session::testkit::*;
     use crate::session::{frac_percent, percent, Draw, NetCmd, Req, Session};
@@ -266,7 +269,7 @@ mod tests {
         let tapped =
             |s: &mut Session| s.on_tap(Some(&Target::OpenBook("bk2".into())), now, 0, no_drain);
         let r = tapped(s);
-        assert_eq!(r.net, [NetCmd::BookOpen("bk2".into())]);
+        assert_eq!(r.net, [NetCmd::Job(Job::BookOpen("bk2".into(), None))]);
         assert!(r.draws.is_empty());
         assert_eq!(s.pending_book.as_deref(), Some("bk2"));
         // The job failed with nothing readable: stay on the Bookshelf, no hand-off.
@@ -496,11 +499,11 @@ mod tests {
         let r = open_bk(s, "bk1");
         assert_eq!(
             r.net,
-            [NetCmd::BookImages {
+            [NetCmd::Job(Job::BookImages {
                 id: "bk1".into(),
                 rev: "r1".into(),
                 section: 0
-            }],
+            })],
             "the open section's images are requested"
         );
         let placeholder_pages = s.pages();

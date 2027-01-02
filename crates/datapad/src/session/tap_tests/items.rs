@@ -1,6 +1,6 @@
 //! Tap tests: an open item, next/prev and Back across index pages.
 
-use crate::net::NetDone;
+use crate::net::{Job, NetDone};
 use crate::sched::Wave;
 use crate::session::testkit::*;
 use crate::session::{NetCmd, Req};
@@ -37,7 +37,7 @@ fn item_next_prev_ends_position_and_uncached_neighbour() {
     assert_eq!((item_id(s), r), ("e00", Req::default()));
     // Next neighbour (e02) is not cached: it behaves like tapping its row.
     let r = s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
-    assert_eq!(r.net, [NetCmd::Fetch("e02".into())]);
+    assert_eq!(r.net, [NetCmd::Job(Job::Fetch("e02".into()))]);
     assert_eq!(r.draws, [whole(Wave::Nav, false)]);
     assert_eq!(s.pending.as_deref(), Some("e02"));
     assert_eq!(

@@ -4,6 +4,7 @@ use crate::away;
 use crate::clock;
 use crate::config::AwayMode;
 use crate::logf;
+use crate::net::Job;
 use crate::sched::{Tick, Wave};
 use crate::session::{Draw, NetCmd, Req, Session};
 use crate::view::View;
@@ -33,7 +34,7 @@ impl Session {
     /// Queue a Refresh on the worker and show busy at once (partials of the busy rects only; `busy_partial`
     /// false = none requested, the caller draws the whole dashboard).
     pub(super) fn start_refresh(&mut self, req: &mut Req, busy_partial: bool) {
-        req.net.push(NetCmd::Refresh);
+        req.net.push(NetCmd::Job(Job::Refresh));
         if self.busy {
             return;
         }
@@ -257,7 +258,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use crate::net::NetDone;
+    use crate::net::{Job, NetDone};
     use crate::sched::Wave;
     use crate::session::testkit::*;
     use crate::session::{Draw, Drawn, NetCmd};
@@ -271,17 +272,17 @@ mod tests {
         let mut t = session("refresh");
         let s = &mut t.s;
         let r = s.on_tap(Some(&Target::Refresh), Instant::now(), 0, no_drain);
-        assert_eq!(r.net, [NetCmd::Refresh]);
+        assert_eq!(r.net, [NetCmd::Job(Job::Refresh)]);
         assert_eq!(r.draws, [Draw::Busy]);
         assert!(s.busy);
         let r = s.on_tap(Some(&Target::Refresh), Instant::now(), 0, no_drain);
-        assert_eq!((r.net, r.draws), (vec![NetCmd::Refresh], vec![]));
+        assert_eq!((r.net, r.draws), (vec![NetCmd::Job(Job::Refresh)], vec![]));
         let r = s.on_net(NetDone::Refreshed(Err(
             feeds::wifi::WifiError::OtaNotBlocked(vec!["ota".into()]),
         )));
         assert!(!s.busy);
         assert_eq!(s.wifi_note, "refused");
-        assert_eq!(r.net, [NetCmd::Prefetch(vec![])]);
+        assert_eq!(r.net, [NetCmd::Job(Job::Prefetch(vec![]))]);
         assert_eq!(
             r.draws,
             [Draw::Whole {
@@ -419,7 +420,10 @@ mod tests {
     use ui::{QueueId, Setting};
 
     fn refreshes(r: &crate::session::Req) -> usize {
-        r.net.iter().filter(|c| **c == NetCmd::Refresh).count()
+        r.net
+            .iter()
+            .filter(|c| **c == NetCmd::Job(Job::Refresh))
+            .count()
     }
 
     /// A session past its first tick (refresh started at wall 1000, then completed), on battery.
@@ -521,7 +525,7 @@ mod tests {
         let r = s.on_power_source(true, 1500, 500.0);
         assert_eq!(
             (r.net.clone(), r.draws.clone()),
-            (vec![NetCmd::Refresh], vec![Draw::Busy])
+            (vec![NetCmd::Job(Job::Refresh)], vec![Draw::Busy])
         );
         assert!(s.busy);
         assert_eq!(s.sched.refresh_age(1500), Some(0));
@@ -563,7 +567,7 @@ mod tests {
         assert_eq!(refreshes(&r), 0, "120 s is not older than 120 s");
         on_list(s);
         let r = s.on_tap(Some(&Target::Home), Instant::now(), 1121, no_drain);
-        assert_eq!(r.net, [NetCmd::Refresh]);
+        assert_eq!(r.net, [NetCmd::Job(Job::Refresh)]);
         assert!(s.busy);
         assert_eq!(s.sched.refresh_age(1121), Some(0));
         assert_eq!(
@@ -582,7 +586,7 @@ mod tests {
         open(s, "n1");
         let r = s.on_tap(Some(&Target::Home), Instant::now(), 1121, no_drain);
         assert!(matches!(s.view, View::Dashboard));
-        assert_eq!(r.net, [NetCmd::Refresh]);
+        assert_eq!(r.net, [NetCmd::Job(Job::Refresh)]);
         open(s, "n1");
         s.busy = false;
         let r = s.on_tap(Some(&Target::Home), Instant::now(), 1200, no_drain);

@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::logf;
-use crate::net::{flush, lock, BrowseErr, Job, Net, NetDone, Outbox, Queue, Wifi};
+use crate::net::{flush, lock, Job, Net, NetDone, Outbox, Queue, Wifi};
 
 // ---- worker ----
 
@@ -209,22 +209,8 @@ fn worker_loop<N: Net, W: Wifi>(
         if let Err(e) = r {
             logf!("net: wi-fi: {e}");
             for job in g.queue.drain() {
-                match job {
-                    Job::Refresh => {
-                        g.queue.refresh_done();
-                        done(NetDone::Refreshed(Err(e.clone())));
-                    }
-                    Job::Fetch(id) => done(NetDone::Fetched { id, ok: false }),
-                    Job::BookOpen(id) => done(NetDone::BookOpened { id, ok: false }),
-                    Job::BookAdd(e) => done(NetDone::BookOpened {
-                        id: e.id,
-                        ok: false,
-                    }),
-                    Job::Browse(query) => done(NetDone::BookList {
-                        query,
-                        result: Err(BrowseErr::NoConnection),
-                    }),
-                    Job::Flush | Job::Prefetch(_) | Job::BookImages { .. } => {}
+                if let Some(d) = job.refused(&e) {
+                    done(d);
                 }
             }
         }
@@ -271,14 +257,12 @@ fn run_job<N: Net>(
             let f = net.fetch_item(&id, stop);
             done(NetDone::Fetched { id, ok: f.json });
         }
-        Job::BookOpen(id) => {
+        Job::BookOpen(id, entry) => {
+            if let Some(entry) = entry {
+                net.upsert_book(&entry, stop);
+            }
             let ok = net.open_book(&id, stop);
             done(NetDone::BookOpened { id, ok });
-        }
-        Job::BookAdd(entry) => {
-            net.upsert_book(&entry, stop);
-            let ok = net.open_book(&entry.id, stop);
-            done(NetDone::BookOpened { id: entry.id, ok });
         }
         Job::Browse(query) => {
             let result = net.browse(&query, stop);
@@ -290,11 +274,13 @@ fn run_job<N: Net>(
         }
         Job::Refresh => {
             net.refresh(stop);
+            // Before the result goes out: a Refresh asked for on seeing it must be kept.
+            lock(&sh.inner).queue.refresh_published();
+            done(NetDone::Refreshed(Ok(())));
             if net.refresh_books(stop) {
                 done(NetDone::BookIndex);
             }
             lock(&sh.inner).queue.refresh_done();
-            done(NetDone::Refreshed(Ok(())));
         }
         Job::Prefetch(ids) => {
             let asked = ids.len();

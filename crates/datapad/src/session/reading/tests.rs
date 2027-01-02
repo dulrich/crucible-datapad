@@ -1,5 +1,5 @@
 use crate::books::BookStore;
-use crate::net::NetDone;
+use crate::net::{Job, NetDone};
 use crate::sched::Wave;
 use crate::session::testkit::*;
 use crate::session::Session;
@@ -112,7 +112,7 @@ fn uncached_row_fetches_then_opens_or_abandons() {
     };
     let now = Instant::now();
     let r = s.on_tap(Some(&Target::ReadingRow("b".into())), now, 0, no_drain);
-    assert_eq!(r.net, [NetCmd::Fetch("b".into())]);
+    assert_eq!(r.net, [NetCmd::Job(Job::Fetch("b".into()))]);
     assert_eq!(r.draws, [whole(Wave::Nav, false)]);
     assert_eq!(s.pending.as_deref(), Some("b"));
     // The fetch lands: the item opens with a nav redraw.

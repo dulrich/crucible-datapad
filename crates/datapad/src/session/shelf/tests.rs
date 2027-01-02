@@ -1,7 +1,7 @@
 //! The Shelf and the online lists: requests, answers, notices and opening.
 
 use super::*;
-use crate::net::NetDone;
+use crate::net::{Job, NetDone};
 use crate::session::testkit::*;
 use crate::session::Draw;
 use crate::view::View;
@@ -40,7 +40,7 @@ fn page_of(q: &BookListQuery, total: u32) -> BookList {
 /// The one list request in `req`.
 fn asked(req: &Req) -> BookListQuery {
     match req.net.as_slice() {
-        [NetCmd::Browse(q)] => q.clone(),
+        [NetCmd::Job(Job::Browse(q))] => q.clone(),
         n => panic!("not one list request: {n:?}"),
     }
 }
@@ -101,7 +101,7 @@ fn all_books(s: &mut Session) -> BookListQuery {
     asked(&press(s, Target::Collection(None)))
 }
 
-/// What the worker does for `BookAdd`, then its report.
+/// What the worker does for a browsed `BookOpen`, then its report.
 fn arrive(t_root: &std::path::Path, s: &mut Session, e: &BookIndexEntry) -> Req {
     put_book(
         t_root,
@@ -149,7 +149,10 @@ fn shelf_to_a_book_and_back_keeps_the_rows() {
     assert_eq!(rows[0], "on100");
 
     let req = press(s, Target::OpenBook("on100".into()));
-    assert_eq!(req.net, [NetCmd::BookAdd(entry(100))]);
+    assert_eq!(
+        req.net,
+        [NetCmd::Job(Job::BookOpen(entry(100).id, Some(entry(100))))]
+    );
     assert_eq!(s.pending_book.as_deref(), Some("on100"));
     arrive(&root, s, &entry(100));
     assert_eq!(at(s), (0, 0));
@@ -190,7 +193,10 @@ fn a_stored_copy_of_an_older_rev_opens_at_once_and_is_fetched_behind() {
     let q = all_books(s);
     answer(s, q, TOTAL);
     let req = press(s, Target::OpenBook("on002".into()));
-    assert_eq!(req.net, [NetCmd::BookAdd(entry(2))]);
+    assert_eq!(
+        req.net,
+        [NetCmd::Job(Job::BookOpen(entry(2).id, Some(entry(2))))]
+    );
     assert_eq!(at(s), (0, 0));
 }
 
@@ -270,10 +276,13 @@ fn leaving_and_away_forget_the_request_and_a_wake_asks_again() {
     let r = s.on_power(0);
     assert!(!s.browsing());
     assert_eq!(s.browse.pending, None);
-    assert!(!r.net.iter().any(|c| matches!(c, NetCmd::Browse(_))));
+    assert!(!r
+        .net
+        .iter()
+        .any(|c| matches!(c, NetCmd::Job(Job::Browse(_)))));
     assert!(answer(s, q.clone(), TOTAL).draws.is_empty());
     let r = s.on_power(1);
-    assert!(r.net.contains(&NetCmd::Browse(q)), "{r:?}");
+    assert!(r.net.contains(&NetCmd::Job(Job::Browse(q))), "{r:?}");
     assert!(s.browsing());
 }
 

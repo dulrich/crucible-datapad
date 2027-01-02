@@ -23,7 +23,7 @@ use crate::effects::{self, Effects, FxDone};
 use crate::event_loop::After;
 use crate::light::Light;
 use crate::logf;
-use crate::net::Outbox;
+use crate::net::{Job, Outbox};
 pub use crate::sched::Wave;
 use crate::sched::{RedrawPolicy, Scheduler};
 use crate::state;
@@ -32,7 +32,7 @@ use crate::store::ShelfIds;
 use crate::sysops::SystemOps;
 use crate::view::{is_stale, View};
 use ::feeds::cache::Cache;
-use ::feeds::models::{book_id, BookIndexEntry, BookListQuery};
+use ::feeds::models::book_id;
 use reading::Reading;
 use screen::{Orientation, Rect};
 use std::collections::HashMap;
@@ -51,26 +51,12 @@ pub const STUCK_HINT: &str = "stuck - restart Kindle";
 /// A command for the network worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetCmd {
-    /// Queue a Refresh (logged "refresh: queued" when it was not already queued).
-    Refresh,
-    /// A user-requested item fetch.
-    Fetch(String),
-    /// Prefetch these ids (skipped when empty).
-    Prefetch(Vec<String>),
+    /// Queue this job.
+    Job(Job),
+    /// The outbox changed: flush it if a window is open.
     OutboxChanged,
+    /// Drop the queued prefetch.
     DropPrefetch,
-    /// A user open of an exporter book (stage + swap of its current rev, or the first fetch).
-    BookOpen(String),
-    /// A user open of a browsed book: index entry first, then the `BookOpen` work.
-    BookAdd(BookIndexEntry),
-    /// One page of the exporter's book list.
-    Browse(BookListQuery),
-    /// Fetch the images of `section` (and one ahead) of the complete rev `rev`.
-    BookImages {
-        id: String,
-        rev: String,
-        section: u32,
-    },
 }
 
 /// Where the next layout of the open item or book lands: a text anchor.

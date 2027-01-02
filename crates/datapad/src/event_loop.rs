@@ -155,27 +155,12 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
     net.set_browsing(s.browsing());
     for c in req.net {
         match c {
-            NetCmd::Refresh => {
-                if net.enqueue(Job::Refresh) {
+            NetCmd::Job(job) => {
+                let refresh = job == Job::Refresh;
+                if net.enqueue(job) && refresh {
                     logf!("refresh: queued");
                 }
             }
-            NetCmd::Fetch(id) => {
-                net.enqueue(Job::Fetch(id));
-            }
-            NetCmd::BookOpen(id) => {
-                net.enqueue(Job::BookOpen(id));
-            }
-            NetCmd::BookImages { id, rev, section } => {
-                net.enqueue(Job::BookImages { id, rev, section });
-            }
-            NetCmd::BookAdd(entry) => {
-                net.enqueue(Job::BookAdd(entry));
-            }
-            NetCmd::Browse(query) => {
-                net.enqueue(Job::Browse(query));
-            }
-            NetCmd::Prefetch(ids) => prefetch(net, ids),
             NetCmd::OutboxChanged => net.outbox_changed(),
             NetCmd::DropPrefetch => net.drop_prefetch(),
         }
@@ -259,10 +244,12 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                     // ignored then).
                     let ids = s.visible_rows();
                     let n = ids.len();
-                    prefetch(
-                        net,
-                        net::prefetch_ids(ids, &s.read_set(), n, s.light.away()),
-                    );
+                    net.enqueue(Job::Prefetch(net::prefetch_ids(
+                        ids,
+                        &s.read_set(),
+                        n,
+                        s.light.away(),
+                    )));
                 }
             }
             Draw::Overlay => {
@@ -347,13 +334,6 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
         }
     }
     shown
-}
-
-/// Queue a prefetch of `ids` (already filtered by [`net::prefetch_ids`]).
-fn prefetch(net: &NetHandle, ids: Vec<String>) {
-    if !ids.is_empty() {
-        net.enqueue(Job::Prefetch(ids));
-    }
 }
 
 /// What `run()` does after the restore, as the session ended: the session's typed exit intent.

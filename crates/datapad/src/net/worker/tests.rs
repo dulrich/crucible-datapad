@@ -1,6 +1,6 @@
 use super::*;
 use crate::net::test_support::{bi, ids, tmp};
-use crate::net::{bounded_exit, Fetched};
+use crate::net::{bounded_exit, BrowseErr, Fetched};
 use feeds::models::{BookIndexEntry, BookList, BookListQuery};
 use feeds::wifi::WifiError;
 use std::sync::atomic::AtomicUsize;
@@ -62,9 +62,9 @@ fn worker_runs_book_jobs_and_reports() {
     );
     let t = Duration::from_secs(5);
     h.enqueue(Job::Refresh);
-    assert_eq!(rx.recv_timeout(t), Ok(NetDone::BookIndex));
     assert_eq!(rx.recv_timeout(t), Ok(NetDone::Refreshed(Ok(()))));
-    h.enqueue(Job::BookOpen("good".into()));
+    assert_eq!(rx.recv_timeout(t), Ok(NetDone::BookIndex));
+    h.enqueue(Job::BookOpen("good".into(), None));
     assert_eq!(
         rx.recv_timeout(t),
         Ok(NetDone::BookOpened {
@@ -72,7 +72,7 @@ fn worker_runs_book_jobs_and_reports() {
             ok: true
         })
     );
-    h.enqueue(Job::BookOpen("bad".into()));
+    h.enqueue(Job::BookOpen("bad".into(), None));
     assert_eq!(
         rx.recv_timeout(t),
         Ok(NetDone::BookOpened {
@@ -90,6 +90,68 @@ fn worker_runs_book_jobs_and_reports() {
         ["index", "open good", "open bad", "img good r 3"]
     );
     h.shutdown();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The result goes out before the book lookups; a refresh asked for while they run comes after them.
+#[test]
+fn a_refresh_during_the_book_lookups_is_kept_and_runs_after_them() {
+    struct Lookups(Arc<Mutex<Vec<&'static str>>>, mpsc::Receiver<()>);
+    impl Net for Lookups {
+        fn refresh(&mut self, _: &AtomicBool) {
+            lock(&self.0).push("refresh");
+        }
+        fn needs_fetch(&mut self, _: &str) -> bool {
+            false
+        }
+        fn fetch_item(&mut self, _: &str, _: &AtomicBool) -> Fetched {
+            unreachable!()
+        }
+        fn post_read(&mut self, _: &str, _: bool, _: &AtomicBool) -> Result<u16, String> {
+            Ok(200)
+        }
+        fn refresh_books(&mut self, _: &AtomicBool) -> bool {
+            lock(&self.0).push("lookups");
+            // Bounded, so that a failed assertion does not hang the join.
+            let _ = self.1.recv_timeout(Duration::from_secs(20));
+            lock(&self.0).push("looked up");
+            true
+        }
+    }
+    let d = tmp("lookups");
+    let outbox = Arc::new(Mutex::new(Outbox::empty(&d.join("o.json"))));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (release, gate) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    let mut net = Some(Lookups(Arc::clone(&log), gate));
+    let h = NetHandle::spawn(
+        move || net.take().expect("one window"),
+        FakeWifi::default(),
+        outbox,
+        Duration::from_secs(60),
+        move |d| {
+            let _ = tx.send(d);
+        },
+    );
+    let t = Duration::from_secs(5);
+    assert!(h.enqueue(Job::Refresh));
+    assert_eq!(rx.recv_timeout(t), Ok(NetDone::Refreshed(Ok(()))));
+    let deadline = Instant::now() + t;
+    while lock(&log).len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!h.idle(), "the lookups still run");
+    assert!(h.enqueue(Job::Refresh), "not a duplicate");
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    assert_eq!(*lock(&log), ["refresh", "lookups"], "not started beside it");
+    release.send(()).unwrap();
+    assert_eq!(rx.recv_timeout(t), Ok(NetDone::BookIndex));
+    assert_eq!(rx.recv_timeout(t), Ok(NetDone::Refreshed(Ok(()))));
+    release.send(()).unwrap();
+    assert_eq!(rx.recv_timeout(t), Ok(NetDone::BookIndex));
+    let one = ["refresh", "lookups", "looked up"];
+    assert_eq!(*lock(&log), [one, one].concat());
+    drop(h);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -570,10 +632,13 @@ fn a_refused_window_answers_a_browse_and_a_book_add() {
     let (h, rx) = holding(ListNet::default(), NoWifi, "nolist", Duration::ZERO);
     h.enqueue(Job::Browse(list_at(7)));
     assert_eq!(listed(&rx), (7, Err(BrowseErr::NoConnection)));
-    h.enqueue(Job::BookAdd(BookIndexEntry {
-        id: "b1".into(),
-        ..BookIndexEntry::default()
-    }));
+    h.enqueue(Job::BookOpen(
+        "b1".into(),
+        Some(BookIndexEntry {
+            id: "b1".into(),
+            ..BookIndexEntry::default()
+        }),
+    ));
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(5)),
         Ok(NetDone::BookOpened {
@@ -587,10 +652,13 @@ fn a_refused_window_answers_a_browse_and_a_book_add() {
 fn book_add_stores_the_entry_before_it_opens_the_book() {
     let net = ListNet::default();
     let (h, rx) = holding(net.clone(), FakeWifi::default(), "bookadd", Duration::ZERO);
-    h.enqueue(Job::BookAdd(BookIndexEntry {
-        id: "b1".into(),
-        ..BookIndexEntry::default()
-    }));
+    h.enqueue(Job::BookOpen(
+        "b1".into(),
+        Some(BookIndexEntry {
+            id: "b1".into(),
+            ..BookIndexEntry::default()
+        }),
+    ));
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(5)),
         Ok(NetDone::BookOpened {

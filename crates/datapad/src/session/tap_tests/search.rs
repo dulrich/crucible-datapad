@@ -1,7 +1,7 @@
 //! Tap tests: the search view.
 
 use crate::bookshelf::ShelfResult;
-use crate::net::NetDone;
+use crate::net::{Job, NetDone};
 use crate::sched::Wave;
 use crate::session::testkit::*;
 use crate::session::{Draw, NetCmd, Req, Session};
@@ -220,7 +220,7 @@ fn search_cold_note_fetches_then_opens_with_the_search_origin() {
     let s = &mut t.s;
     type_text(s, "d4");
     let r = press(s, Target::ReadingRow("d4".into()));
-    assert_eq!(r.net, [NetCmd::Fetch("d4".into())]);
+    assert_eq!(r.net, [NetCmd::Job(Job::Fetch("d4".into()))]);
     assert!(matches!(s.view, View::Search { .. }), "stays on search");
     assert_eq!(s.pending.as_deref(), Some("d4"));
     cache_item(s, "d4");
@@ -246,7 +246,7 @@ fn search_cold_book_opens_when_its_job_completes_with_the_search_origin() {
     let s = &mut t.s;
     type_text(s, "converted");
     let r = press(s, Target::OpenBook("bk1".into()));
-    assert_eq!(r.net, [NetCmd::BookOpen("bk1".into())]);
+    assert_eq!(r.net, [NetCmd::Job(Job::BookOpen("bk1".into(), None))]);
     assert!(matches!(s.view, View::Search { .. }));
     put_book(
         &root,

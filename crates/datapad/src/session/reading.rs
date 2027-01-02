@@ -3,6 +3,7 @@
 use crate::books;
 use crate::logf;
 use crate::net;
+use crate::net::Job;
 use crate::sched::Wave;
 use crate::session::{frac_percent, percent, NetCmd, Req, Resume, Session};
 use crate::state::{BookAnchor, NoteAnchor};
@@ -488,13 +489,14 @@ impl Session {
         if let Some((item, heads)) = self.open_read(id, read) {
             if stale {
                 // Shown as cached now; refreshed in the background (no hot swap).
-                req.net.push(NetCmd::Prefetch(vec![id.to_string()]));
+                req.net
+                    .push(NetCmd::Job(Job::Prefetch(vec![id.to_string()])));
             }
             self.open_item(item, heads);
             Some(Wave::Nav)
         } else if self.cfg.reading_base().is_some() {
             self.pending = Some(id.to_string());
-            req.net.push(NetCmd::Fetch(id.to_string()));
+            req.net.push(NetCmd::Job(Job::Fetch(id.to_string())));
             Some(Wave::Nav)
         } else {
             logf!("item {id}: not cached and reading not configured");

@@ -243,7 +243,7 @@ pub fn is_wedge(err: &WifiError) -> bool {
 /// Results for the main loop (sent as `In::Net`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetDone {
-    /// A Refresh finished; `Err` = the window was refused (OTA, lipc, connect timeout).
+    /// A Refresh fetched its feeds (its book lookups follow, see `BookIndex`); `Err` = the window was refused (OTA, lipc, connect timeout).
     Refreshed(Result<(), WifiError>),
     /// A user-requested Fetch finished; `ok` = the item JSON is cached.
     Fetched { id: String, ok: bool },

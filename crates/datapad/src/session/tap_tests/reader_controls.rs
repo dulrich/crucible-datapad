@@ -1,7 +1,7 @@
 //! Tap tests: the reader controls overlay, book steps and the reader exits.
 
 use crate::input::{Dir, Gesture, Recogniser};
-use crate::net::NetDone;
+use crate::net::{Job, NetDone};
 use crate::sched::Wave;
 use crate::session::testkit::*;
 use crate::session::{Draw, NetCmd, Req, Session};
@@ -284,7 +284,7 @@ fn uncached_next_note_follows_the_setting_when_it_opens_and_opens_hidden_when_ab
         s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
         // e02 is not cached: the open is pending, the cause is kept.
         let r = s.on_tap(Some(&Target::NextItem), now, wall, no_drain);
-        assert_eq!(r.net, [NetCmd::Fetch("e02".into())]);
+        assert_eq!(r.net, [NetCmd::Job(Job::Fetch("e02".into()))]);
         assert_eq!(s.pending_nav.as_deref(), Some("e02"));
         cache_item(s, "e02");
         s.on_net(NetDone::Fetched {

@@ -3,7 +3,7 @@
 use crate::clock;
 use crate::logf;
 use crate::net;
-use crate::net::NetDone;
+use crate::net::{Job, NetDone};
 use crate::sched::Wave;
 use crate::session::{Draw, NetCmd, Req, Session, STUCK_HINT, WEDGE_RUN};
 use crate::store::evict_images;
@@ -67,12 +67,12 @@ impl Session {
                 // The files changed: the next reads parse them again, once.
                 self.memo.clear();
                 let ids = self.refresh_done(&r);
-                req.net.push(NetCmd::Prefetch(net::prefetch_ids(
+                req.net.push(NetCmd::Job(Job::Prefetch(net::prefetch_ids(
                     ids,
                     &self.read_set(),
                     self.cfg.prefetch_top,
                     away,
-                )));
+                ))));
                 if !away && matches!(self.view, View::Dashboard | View::Index { .. }) {
                     req.draws.push(whole);
                 }
