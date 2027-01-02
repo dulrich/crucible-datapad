@@ -102,7 +102,7 @@ fn search_keystroke_is_a_partial_of_the_search_rects_not_a_whole_frame() {
     let f = s.frame.as_ref().unwrap();
     assert_eq!(f.dynamic, ui::search_rects(s.orientation).to_vec());
     // Not subject to the page-turn quiet window: a key right after a page turn still types.
-    s.turn_quiet = Some(Instant::now() + std::time::Duration::from_secs(60));
+    s.gate.turn_quiet = Some(Instant::now() + std::time::Duration::from_secs(60));
     let r = press(s, Target::Key('i'));
     assert_eq!(r.draws, [Draw::Search]);
     assert!(matches!(&s.view, View::Search { query, .. } if query == "ti"));
@@ -396,7 +396,7 @@ fn search_query_is_never_written_to_the_state_file() {
 /// loop does: keys apply in order, the first non-key is the barrier (left unapplied, returned
 /// with the targets still queued).
 fn press_batch(s: &mut Session, first: Target, queued: &[Target]) -> (Req, Option<Target>, usize) {
-    use crate::coalesce::{drain_keys, KeyStep};
+    use crate::coalesce::{drain, Step};
     s.render(now_secs());
     let f = s.frame.as_ref().expect("frame");
     let (r, _) = f
@@ -408,24 +408,24 @@ fn press_batch(s: &mut Session, first: Target, queued: &[Target]) -> (Req, Optio
     let target = crate::view::resolve(&s.view, s.frame.as_ref(), s.controls_shown(), g);
     let mut q: std::collections::VecDeque<Target> = queued.iter().cloned().collect();
     let mut barrier = None;
-    let req = s.on_tap_keys(
+    let req = s.on_tap_at(
         target.as_ref(),
+        None,
         Instant::now(),
         now_secs(),
-        no_drain,
-        |_| {
-            let b = drain_keys(
+        |_, first| {
+            drain(
+                first,
                 || q.pop_front(),
                 |t| {
                     if crate::coalesce::is_key(&t) {
-                        KeyStep::Key(t)
+                        Step::Key(t)
                     } else {
-                        KeyStep::Barrier(t)
+                        barrier = Some(t);
+                        Step::Barrier(())
                     }
                 },
-            );
-            barrier = b.barrier;
-            b.keys
+            )
         },
     );
     s.render(now_secs());
@@ -509,7 +509,7 @@ fn result_row_touched_before_the_search_redraw_is_dropped_but_keys_type() {
     type_text(s, "title");
     let row = result_targets(s).first().cloned().expect("a result");
     let before = Instant::now();
-    s.search_quiet = Some(before + std::time::Duration::from_millis(5));
+    s.gate.search_quiet = Some(before + std::time::Duration::from_millis(5));
     let view = s.view.clone();
     let r = s.on_tap(Some(&row), before, 0, no_drain);
     assert_eq!(r, Req::default(), "stale row dropped");

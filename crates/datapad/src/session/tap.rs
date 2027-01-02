@@ -1,14 +1,14 @@
 //! Tap dispatch: the view-specific tap handlers and Settings changes.
 
 use crate::away;
-use crate::coalesce;
+use crate::coalesce::{self, Drained};
 use crate::config::AwayMode;
 use crate::event_loop::After;
 use crate::logf;
 use crate::net;
 use crate::sched::Wave;
 use crate::session::{Draw, NetCmd, Req, Resume, Session};
-use crate::view::{is_stale, Browse, View};
+use crate::view::{Browse, View};
 use feeds::models::BOOK_QUERY_CHARS;
 use std::time::Instant;
 use ui::{QueueId, Setting, Target};
@@ -39,12 +39,12 @@ impl Redraw {
     }
 }
 
-/// A page-turn drain: folds the already-queued turns of the session into `(net delta, turns)`.
-trait Drain: FnOnce(&Session, i32) -> (i32, usize) {}
-impl<F: FnOnce(&Session, i32) -> (i32, usize)> Drain for F {}
+/// The input drain: folds the already-queued taps of the session behind a page turn of this many pages, or behind a search key (0).
+pub(super) trait Drain: FnOnce(&Session, i32) -> Drained {}
+impl<F: FnOnce(&Session, i32) -> Drained> Drain for F {}
 
 /// The tap being dispatched: its target, when the finger came down, the time, the request being
-/// built and the page-turn drain.
+/// built and the input drain.
 struct Tap<'a, D> {
     t: &'a Target,
     t_down: Instant,
@@ -82,23 +82,7 @@ impl Session {
         })
     }
 
-    /// A whole-frame send completed its submission (`submitted`): a pending tab select becomes
-    /// the last sent frame's select; a failed submission, or a whole send with no pending
-    /// select, leaves none.
-    pub fn whole_sent(&mut self, submitted: bool) {
-        let p = self.select_pending.take();
-        self.select_sent = if submitted { p } else { None };
-    }
-
-    /// Another whole-sized send (away, overlay, scheduler tick) replaced the select frame.
-    pub fn whole_replaced(&mut self) {
-        self.select_sent = None;
-    }
-
-    /// A tap or swipe resolved to `target` (touched down at `t_down`). A page turn calls
-    /// `drain(self, first)` to fold the already-queued turns: it returns `(net delta, turns)`.
-    /// The targets every view treats alike go first ([`Session::tap_any`]); the rest dispatch on
-    /// the view, then the target.
+    /// [`Session::on_tap_at`] outside the tab strip, with a page-turn drain answering `(net delta, turns)`.
     #[cfg(test)]
     pub fn on_tap(
         &mut self,
@@ -107,65 +91,33 @@ impl Session {
         now: u64,
         drain: impl FnOnce(&Session, i32) -> (i32, usize),
     ) -> Req {
-        self.on_tap_keys(target, t_down, now, drain, |_| Vec::new())
+        self.on_tap_at(target, None, t_down, now, |s, first| {
+            let (delta, turns) = drain(s, first);
+            Drained {
+                turns,
+                ..Drained::first(delta)
+            }
+        })
     }
 
-    /// [`Session::on_tap`] with a search-key drain: a key handled in the search view calls
-    /// `keys(self)` to fold the already-queued key taps, applied in order behind it.
-    #[cfg(test)]
-    pub fn on_tap_keys(
-        &mut self,
-        target: Option<&Target>,
-        t_down: Instant,
-        now: u64,
-        drain: impl FnOnce(&Session, i32) -> (i32, usize),
-        keys: impl FnOnce(&Session) -> Vec<Target>,
-    ) -> Req {
-        self.on_tap_at(target, None, t_down, now, drain, keys)
-    }
-
-    /// [`Session::on_tap_keys`] with the queue tab cell the touch point lies in (`in_tab`, from
-    /// [`tab_cell_hit`]; `None` for a swipe or a touch outside the strip).
+    /// A tap or swipe resolved to `target` (touched down at `t_down`); `in_tab` is the queue tab cell the touch point lies in (from [`Session::tab_cell_hit`]; `None` for a swipe or a touch outside the strip). A page turn or a search key calls `drain` to fold the already-queued taps behind it. The targets every view treats alike go first ([`Session::tap_any`]); the rest dispatch on the view, then the target.
     pub fn on_tap_at(
         &mut self,
         target: Option<&Target>,
         in_tab: Option<QueueId>,
         t_down: Instant,
         now: u64,
-        drain: impl FnOnce(&Session, i32) -> (i32, usize),
-        keys: impl FnOnce(&Session) -> Vec<Target>,
+        drain: impl FnOnce(&Session, i32) -> Drained,
     ) -> Req {
         let mut req = Req::default();
-        // A touch that went down before a show or hide redraw finished never reaches a target: it
-        // could land on a control that was not on screen when the finger came down. This runs
-        // before `tap_any`; the exit hold is not a tap and never comes here.
-        if is_stale(self.overlay_quiet, t_down) {
-            logf!("tap: dropped (touched during the controls redraw)");
+        // Stale touches never reach a target. This runs before `tap_any`; the exit hold is not a tap and never comes here. In search, keys stay live across search redraws.
+        let in_search =
+            matches!(self.view, View::Search { .. }) && !target.is_some_and(coalesce::is_key);
+        let tab = in_tab
+            .filter(|q| matches!(self.view, View::Dashboard) && target == Some(&Target::Queue(*q)));
+        if !self.gate.admit(t_down, in_search, tab) {
             return req;
         }
-        // A tap touched down before the frame it would hit was sent was aimed at the frame
-        // before: dropped, never re-resolved. In search, keys stay live across search redraws.
-        let search_stale = matches!(self.view, View::Search { .. })
-            && !target.is_some_and(coalesce::is_key)
-            && is_stale(self.search_quiet, t_down);
-        // Exception: a second tap in the tab cell the last sent frame just selected opens its
-        // list (consumed once; a third stale tap gets none).
-        let second = match target {
-            Some(Target::Queue(q)) => {
-                matches!(self.view, View::Dashboard)
-                    && in_tab == Some(*q)
-                    && self.select_sent == Some(*q)
-            }
-            _ => false,
-        };
-        if second && is_stale(self.nav_quiet, t_down) {
-            logf!("tap: second tap on the just-selected tab");
-        } else if is_stale(self.nav_quiet, t_down) || search_stale {
-            logf!("tap: dropped (touched before its frame)");
-            return req;
-        }
-        self.select_sent = None;
-        self.select_pending = None;
         // Any tap abandons a pending uncached open (a row tap below may set a new one).
         let abandoned = self.pending.take();
         self.pending_nav = None;
@@ -192,7 +144,7 @@ impl Session {
                         View::Dashboard => self.tap_dashboard(k),
                         View::Item { .. } => self.tap_item(k),
                         View::Book { .. } => self.tap_book(k),
-                        View::Search { .. } => self.tap_search(k.t, keys),
+                        View::Search { .. } => self.tap_search(k),
                         View::Toc { .. } => self.tap_toc(k),
                         View::Note { .. } => self.tap_note(k),
                         View::Index { .. } | View::Settings { .. } => self.tap_paged(k),
@@ -390,7 +342,7 @@ impl Session {
             self.go(View::Index { queue: *q, page });
         } else {
             self.queue_tab = *q;
-            self.select_pending = Some(*q);
+            self.gate.select(*q);
         }
         Redraw::NAV
     }
@@ -398,14 +350,15 @@ impl Session {
     /// The search view: a key edits the query and a page tap or swipe turns the results page; both
     /// redraw only the search rects (a gray partial, [`Draw::Search`]) and are not subject to the
     /// page-turn quiet window. The rest (Home, Back, Settings) is the view's navigation.
-    fn tap_search(&mut self, t: &Target, keys: impl FnOnce(&Session) -> Vec<Target>) -> Redraw {
+    fn tap_search<D: Drain>(&mut self, k: Tap<'_, D>) -> Redraw {
+        let t = k.t;
         if coalesce::is_key(t) {
             let before = self.search_state();
             self.search_key(t);
             // The queued keys are edits applied in order; one redraw when the query or the page
             // ended different from where the batch started.
-            for k in keys(self) {
-                self.search_key(&k);
+            for key in (k.drain)(self, 0).keys {
+                self.search_key(&key);
             }
             return if self.search_state() != before {
                 Redraw::Search
@@ -474,7 +427,7 @@ impl Session {
                 Redraw::NAV
             }
             Target::PrevPage | Target::NextPage => {
-                if is_stale(self.turn_quiet, k.t_down) {
+                if self.gate.turn_stale(k.t_down) {
                     logf!("page turn: dropped (touched during redraw)");
                     return Redraw::None;
                 }
@@ -615,7 +568,7 @@ impl Session {
             Target::Note(id) => return self.open_note(id),
             _ => {
                 return match coalesce::turn_of(t) {
-                    Some(_) if is_stale(self.turn_quiet, t_down) => {
+                    Some(_) if self.gate.turn_stale(t_down) => {
                         logf!("page turn: dropped (touched during redraw)");
                         Redraw::None
                     }
@@ -732,16 +685,16 @@ impl Session {
             };
         }
         match coalesce::turn_of(t) {
-            Some(_) if is_stale(self.turn_quiet, t_down) => {
+            Some(_) if self.gate.turn_stale(t_down) => {
                 logf!("page turn: dropped (touched during redraw)");
                 Redraw::None
             }
             Some(first) if self.view.turned_page(t, self.pages()).is_some() => {
                 let p0 = self.view.page();
-                let (delta, n) = drain(self, first);
-                let p = coalesce::final_page(p0, delta, self.pages());
-                if n > 1 {
-                    logf!("page turn: coalesced {n} -> page {p}");
+                let d = drain(self, first);
+                let p = coalesce::final_page(p0, d.delta, self.pages());
+                if d.turns > 1 {
+                    logf!("page turn: coalesced {} -> page {p}", d.turns);
                 }
                 if p == p0 {
                     return Redraw::None;

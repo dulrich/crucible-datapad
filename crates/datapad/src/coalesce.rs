@@ -1,28 +1,43 @@
-//! Page-turn coalescing: after a page turn resolves, fold the already-queued page turns into one
-//! net move so a burst of taps/swipes renders once. The folding is pure over a "next queued item"
-//! source and a classifier, so the I/O drain in `event_loop.rs` stays thin.
+//! Input coalescing: fold the already-queued page turns behind a page turn into one net move, and the queued search keys behind a key into one ordered batch, so a burst renders once. The folding is pure over a "next queued item" source and a classifier, so the I/O drain in `event_loop.rs` stays thin.
 
 use ui::Target;
 
-/// What one drained queue item means for the pending page turn.
+/// What one drained queue item means for the pending page turn or run of search keys.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step<T> {
     /// Nothing semantic (no gesture yet, or a touch-down): keep draining.
     Skip,
     /// A page turn of this many pages (+1 next, -1 previous).
     Turn(i32),
+    /// A search key tap, applied in order.
+    Key(Target),
     /// Any other semantic event: stop draining and hand it back, to be processed next.
     Barrier(T),
 }
 
+/// What a drain folded. `T` is the barrier it hands back; `()` when the classifier set it aside itself.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Drained<T> {
+pub struct Drained<T = ()> {
     /// Net page delta including the first turn.
     pub delta: i32,
-    /// Number of page turns folded (including the first).
+    /// Number of taps folded (including the first).
     pub turns: usize,
+    /// The folded keys, in the order tapped (the first, already handled key not included).
+    pub keys: Vec<Target>,
     /// The barrier event that stopped the drain, if any.
     pub barrier: Option<T>,
+}
+
+impl<T> Drained<T> {
+    /// The first tap alone, nothing folded behind it: a page turn of `delta`, or a key (0).
+    pub fn first(delta: i32) -> Self {
+        Drained {
+            delta,
+            turns: 1,
+            keys: Vec::new(),
+            barrier: None,
+        }
+    }
 }
 
 /// Page delta of a target: +1 next, -1 previous.
@@ -34,22 +49,22 @@ pub fn turn_of(t: &Target) -> Option<i32> {
     }
 }
 
-/// Drain `next` (non-blocking: `None` = empty) starting from `first` (the already-resolved turn).
+/// Drain `next` (non-blocking: `None` = empty) behind the already-resolved first tap: a page turn of `first` pages, or a search key (0).
 pub fn drain<S, T>(
     first: i32,
     mut next: impl FnMut() -> Option<S>,
     mut classify: impl FnMut(S) -> Step<T>,
 ) -> Drained<T> {
-    let mut d = Drained {
-        delta: first,
-        turns: 1,
-        barrier: None,
-    };
+    let mut d = Drained::first(first);
     while let Some(item) = next() {
         match classify(item) {
             Step::Skip => {}
             Step::Turn(n) => {
                 d.delta += n;
+                d.turns += 1;
+            }
+            Step::Key(k) => {
+                d.keys.push(k);
                 d.turns += 1;
             }
             Step::Barrier(b) => {
@@ -61,50 +76,9 @@ pub fn drain<S, T>(
     d
 }
 
-/// What one drained queue item means for a pending run of search keys.
-#[derive(Debug, PartialEq, Eq)]
-pub enum KeyStep<T> {
-    /// Nothing semantic (no gesture yet, or a touch-down): keep draining.
-    Skip,
-    /// A search key tap, applied in order.
-    Key(Target),
-    /// Any other semantic event: stop draining and hand it back, to be processed next.
-    Barrier(T),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct KeyBatch<T> {
-    /// The folded keys, in the order tapped (the first, already handled key not included).
-    pub keys: Vec<Target>,
-    /// The barrier event that stopped the drain, if any.
-    pub barrier: Option<T>,
-}
-
 /// Whether a target is a search keyboard key (a letter, backspace or clear).
 pub fn is_key(t: &Target) -> bool {
     matches!(t, Target::Key(_) | Target::KeyBackspace | Target::KeyClear)
-}
-
-/// Drain `next` (non-blocking: `None` = empty), collecting key taps in order until a barrier.
-pub fn drain_keys<S, T>(
-    mut next: impl FnMut() -> Option<S>,
-    mut classify: impl FnMut(S) -> KeyStep<T>,
-) -> KeyBatch<T> {
-    let mut b = KeyBatch {
-        keys: Vec::new(),
-        barrier: None,
-    };
-    while let Some(item) = next() {
-        match classify(item) {
-            KeyStep::Skip => {}
-            KeyStep::Key(k) => b.keys.push(k),
-            KeyStep::Barrier(x) => {
-                b.barrier = Some(x);
-                break;
-            }
-        }
-    }
-    b
 }
 
 /// The page to show after applying `delta` to `page`, clamped to `[0, pages-1]`.
@@ -253,17 +227,18 @@ mod tests {
     }
 
     /// Run the key classifier over a queue (same fake frame; a key is the middle band).
-    fn run_keys(q: &mut VecDeque<Item>) -> KeyBatch<String> {
+    fn run_keys(q: &mut VecDeque<Item>) -> Drained<String> {
         let mut rec = Recogniser::new(1072, 1448, 160, Orientation::Portrait);
         let mut t = 0u64;
-        drain_keys(
+        drain(
+            0,
             || q.pop_front(),
             |it| match it {
-                Item::Power => KeyStep::Barrier("power".to_string()),
+                Item::Power => Step::Barrier("power".to_string()),
                 Item::Raw(e) => {
                     t += 10;
                     match rec.event(e, t) {
-                        None | Some(Gesture::Down(..)) => KeyStep::Skip,
+                        None | Some(Gesture::Down(..)) => Step::Skip,
                         Some(Gesture::Tap(x, y)) => {
                             let k = match (x, y) {
                                 (500, 700) => Some(Target::Key('a')),
@@ -271,12 +246,12 @@ mod tests {
                                 _ => hit(x, y),
                             };
                             match k.filter(is_key) {
-                                Some(k) => KeyStep::Key(k),
-                                None => KeyStep::Barrier(format!("tap {x},{y}")),
+                                Some(k) => Step::Key(k),
+                                None => Step::Barrier(format!("tap {x},{y}")),
                             }
                         }
-                        Some(Gesture::Swipe(_)) => KeyStep::Barrier("swipe".to_string()),
-                        Some(Gesture::Exit) => KeyStep::Barrier("exit".to_string()),
+                        Some(Gesture::Swipe(_)) => Step::Barrier("swipe".to_string()),
+                        Some(Gesture::Exit) => Step::Barrier("exit".to_string()),
                     }
                 }
             },

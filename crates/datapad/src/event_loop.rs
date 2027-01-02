@@ -1,7 +1,7 @@
 //! The session loop: input threads, the thin event loop (receive, coalesce, heartbeat, timers,
 //! dispatch to [`Session`] handlers) and the one applier of their draw requests.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -30,12 +30,12 @@ use crate::suspend::{Idle, Suspender};
 use crate::sysops::{self, RealOps};
 use crate::uevent;
 use crate::usb;
-use crate::view::{drain_step, is_stale, key_step, resolve, DownClock, View};
+use crate::view::{drain_step, resolve, DownClock, View};
 use evdev::{decode_event, RawEvent, EVENT_SIZE};
 
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
 
-/// One session-loop event: what the input threads send, and what the page-turn drain sets aside
+/// One session-loop event: what the input threads send, and what the input drain sets aside
 /// (a drained touch is held as the gesture it completed).
 enum Event {
     Touch(RawEvent),
@@ -134,7 +134,7 @@ impl ShelfStart for ShelfThread {
 /// A power press made before the last power-caused whole-frame redraw (away entry or exit) finished
 /// is stale and dropped; presses during any other redraw are honored.
 fn fresh_power(s: &Session, at: Instant) -> bool {
-    let stale = is_stale(s.power_quiet, at);
+    let stale = s.gate.power_stale(at);
     if stale {
         logf!("power key: dropped (pressed during redraw)");
     }
@@ -170,7 +170,8 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
     }
     let mut shown = Shown::default();
     for d in req.draws {
-        match d {
+        // What was drawn, its submission and its completion: each instant taken here in the arm, stamped once below.
+        let report = match d {
             Draw::Busy => {
                 s.render(now_secs());
                 if let Some(f) = &s.frame {
@@ -180,6 +181,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                     disp.update(&f.surface, status, Waveform::Gl16, UpdateMode::Partial);
                     disp.update(&f.surface, button, Waveform::Du, UpdateMode::Partial);
                 }
+                None
             }
             Draw::Away {
                 hhmm,
@@ -195,10 +197,9 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                     t = disp.whole_critical(&f, w, m);
                 }
                 s.highlighted = None;
-                s.whole_replaced();
-                if t.complete.is_some() {
+                let done = t.complete.map(|_| Instant::now());
+                if done.is_some() {
                     s.away_pending = None;
-                    s.drawn(Drawn::Away { by_press }, Instant::now());
                 } else {
                     logf!("display: away draw incomplete; suspend held, retrying");
                     s.away_pending = Some(Draw::Away {
@@ -207,6 +208,7 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         by_press,
                     });
                 }
+                Some((Drawn::Away { by_press }, t.submitted, done))
             }
             Draw::Whole {
                 wave,
@@ -220,22 +222,14 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         Wave::Nav => s.policy.nav(),
                         Wave::Fixed(w, m) => (w, m),
                     };
-                    // A page turn stamps `turn_quiet`: it waits under either policy.
+                    // A page turn stamps its completion: it waits under either policy.
                     shown.timing = if turned {
                         disp.whole_critical(f, w, m)
                     } else {
                         disp.whole(f, w, m)
                     };
                 }
-                // Every whole-frame send (page turns too) stamps `nav_quiet` at its submission.
-                if let Some(t) = shown.timing.submitted {
-                    s.nav_quiet = Some(t);
-                }
-                s.whole_sent(shown.timing.submitted.is_some());
-                s.drawn(Drawn::Whole, Instant::now());
-                if turned {
-                    s.turn_quiet = Some(Instant::now());
-                }
+                let done = Instant::now();
                 s.sched.drawn_full();
                 s.policy.drawn_full();
                 s.highlighted = None;
@@ -251,12 +245,15 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         s.light.away(),
                     )));
                 }
+                let what = if turned { Drawn::Turn } else { Drawn::Whole };
+                Some((what, shown.timing.submitted, Some(done)))
             }
             Draw::Overlay => {
                 // Waveform and region: the `page_turn` partial (`RedrawPolicy::overlay`) over the
                 // bounding box of the pixels that changed (the strip and the panel), never a
                 // whole-page full refresh, so showing or hiding does not flash the page.
                 let before = s.frame.as_ref().map(|f| f.surface.clone());
+                let mut submitted = None;
                 s.render(now_secs());
                 if let Some(f) = &s.frame {
                     let (w, m) = s.policy.overlay();
@@ -266,23 +263,20 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         .and_then(|b| display::diff_rect(b, &f.surface))
                         .or_else(|| before.is_none().then(|| Rect::new(0, 0, fw, fh)));
                     if let Some(r) = rect {
-                        // Stamps `overlay_quiet`: waits under either policy.
+                        // Stamps its completion: waits under either policy.
                         shown.timing = disp.update_critical(&f.surface, r, w, m);
-                        if let Some(t) = shown.timing.submitted {
-                            s.nav_quiet = Some(t);
-                        }
+                        submitted = shown.timing.submitted;
                     }
                 }
                 s.highlighted = None;
-                s.whole_replaced();
-                s.drawn(Drawn::Whole, Instant::now());
-                s.overlay_quiet = Some(Instant::now());
+                Some((Drawn::Overlay, submitted, Some(Instant::now())))
             }
             Draw::Search => {
                 // The query row and the results area only. The results are antialiased gray text,
                 // so a gray partial (GL16, as the status line), never the 2-level DU.
                 s.render(now_secs());
                 shown.rendered = Some(Instant::now());
+                let mut submitted = None;
                 if let Some(f) = &s.frame {
                     // One update over both rects (they are stacked, 8 px apart): two updates
                     // each waited ~0.5 s for the panel, so a key took twice as long.
@@ -294,11 +288,10 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         let r = Rect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32);
                         shown.timing =
                             disp.update(&f.surface, r, Waveform::Gl16, UpdateMode::Partial);
-                        if let Some(t) = shown.timing.submitted {
-                            s.search_quiet = Some(t);
-                        }
+                        submitted = shown.timing.submitted;
                     }
                 }
+                Some((Drawn::Search, submitted, None))
             }
             Draw::Highlight(x, y) => {
                 if let Some(f) = s.frame.as_mut() {
@@ -309,10 +302,11 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         s.highlighted = Some(r);
                     }
                 }
+                None
             }
             Draw::Tick { wave, dynamic } => {
                 s.render(now_secs());
-                if let Some(f) = &s.frame {
+                s.frame.as_ref().and_then(|f| {
                     let (w, m) = match wave {
                         Wave::Nav => s.policy.nav(),
                         Wave::Fixed(w, m) => (w, m),
@@ -321,15 +315,18 @@ fn apply(s: &mut Session, disp: &mut Display, net: &NetHandle, req: Req) -> Show
                         for r in &f.dynamic {
                             disp.update(&f.surface, *r, w, m);
                         }
+                        None
                     } else {
-                        // The scheduler's whole draw (how a power wake lands) stamps `nav_quiet`.
-                        if let Some(t) = disp.whole(f, w, m).submitted {
-                            s.nav_quiet = Some(t);
-                        }
-                        s.whole_replaced();
-                        s.drawn(Drawn::Tick, Instant::now());
+                        let t = disp.whole(f, w, m);
+                        Some((Drawn::Tick, t.submitted, Some(Instant::now())))
                     }
-                }
+                })
+            }
+        };
+        if let Some((what, submitted, done)) = report {
+            s.gate.sent(what, submitted);
+            if let Some(at) = done {
+                s.gate.drawn(what, at);
             }
         }
     }
@@ -548,7 +545,7 @@ fn run_loop(live: Live) -> (i32, After) {
     let mut last_beat = Instant::now();
     let mut last_tick: Option<Instant> = None;
     let mut input_alive = true;
-    // Set aside by the page-turn drain, processed before the next receive.
+    // Set aside by the input drain, processed before the next receive.
     let mut held: Option<(Instant, Event)> = None;
     let mut sleeper = Suspender::new(s.suspend_enabled());
     // The suspend point drains the display at most once per latest submission while away.
@@ -698,96 +695,49 @@ fn run_loop(live: Live) -> (i32, After) {
                 let target = resolve(&s.view, s.frame.as_ref(), s.controls_shown(), g);
                 let orientation = s.orientation;
                 // Touches and presses the drain consumes still count as input (idle reset).
-                // Shared by the page-turn and key drains, of which only one runs.
-                let drained_input: Cell<Option<Instant>> = Cell::new(None);
-                let held_c: Cell<Option<(Instant, Event)>> = Cell::new(None);
-                let rec_c = RefCell::new(&mut rec);
-                // Gestures the page-turn drain merged into this one (turns beyond the first).
-                let coalesced = Cell::new(0usize);
-                // The last search key the key drain folded in (its release instant).
-                let last_key: Cell<Option<Instant>> = Cell::new(None);
+                let mut drained_input: Option<Instant> = None;
+                // Taps the drain merged into this one (beyond the first).
+                let mut coalesced = 0usize;
+                // The last search key the drain folded in (its release instant).
+                let mut last_key: Option<Instant> = None;
                 let handler_start = Instant::now();
                 let in_tab = match g {
                     Gesture::Tap(..) => Session::tab_cell_hit(s.frame.as_ref(), x, y),
                     _ => None,
                 };
-                let req = s.on_tap_at(
-                    target.as_ref(),
-                    in_tab,
-                    t_down,
-                    now,
-                    |s, first| {
-                        let dr = coalesce::drain(
-                            first,
-                            || rx.try_recv().ok(),
-                            |(at, item)| match item {
-                                Event::Touch(ev) => {
-                                    drained_input.set(Some(at));
-                                    let mut r = rec_c.borrow_mut();
-                                    let g = r.event(ev, ms(at));
-                                    let step = drain_step(
-                                        &s.view,
-                                        s.frame.as_ref(),
-                                        s.controls_shown(),
-                                        s.turn_quiet,
-                                        g,
-                                        at,
-                                        |g| (at, Event::Gesture(g)),
-                                    );
-                                    let held = matches!(step, coalesce::Step::Barrier(_));
-                                    drained(g.as_ref(), at, r.is_down(), held);
-                                    step
-                                }
-                                Event::Power => {
-                                    drained_input.set(Some(at));
-                                    coalesce::Step::Barrier((at, Event::Power))
-                                }
-                                other => coalesce::Step::Barrier((at, other)),
-                            },
-                        );
-                        held_c.set(dr.barrier);
-                        coalesced.set(dr.turns.saturating_sub(1));
-                        (dr.delta, dr.turns)
-                    },
-                    |s| {
-                        let kb = coalesce::drain_keys(
-                            || rx.try_recv().ok(),
-                            |(at, item)| match item {
-                                Event::Touch(ev) => {
-                                    drained_input.set(Some(at));
-                                    let mut r = rec_c.borrow_mut();
-                                    let g = r.event(ev, ms(at));
-                                    let step = key_step(
-                                        &s.view,
-                                        s.frame.as_ref(),
-                                        s.controls_shown(),
-                                        g,
-                                        |g| (at, Event::Gesture(g)),
-                                    );
-                                    let held = matches!(step, coalesce::KeyStep::Barrier(_));
-                                    drained(g.as_ref(), at, r.is_down(), held);
-                                    if matches!(step, coalesce::KeyStep::Key(_)) {
-                                        last_key.set(Some(at));
-                                    }
-                                    step
-                                }
-                                Event::Power => {
-                                    drained_input.set(Some(at));
-                                    coalesce::KeyStep::Barrier((at, Event::Power))
-                                }
-                                other => coalesce::KeyStep::Barrier((at, other)),
-                            },
-                        );
-                        held_c.set(kb.barrier);
-                        coalesced.set(kb.keys.len());
-                        kb.keys
-                    },
-                );
-                let (drained_input, coalesced, last_key) =
-                    (drained_input.get(), coalesced.get(), last_key.get());
-                if let Some(h) = held_c.take() {
-                    held = Some(h);
-                }
+                let req = s.on_tap_at(target.as_ref(), in_tab, t_down, now, |s, first| {
+                    let d = coalesce::drain(
+                        first,
+                        || rx.try_recv().ok(),
+                        |(at, item)| {
+                            if matches!(item, Event::Touch(_) | Event::Power) {
+                                drained_input = Some(at);
+                            }
+                            let Event::Touch(ev) = item else {
+                                held = Some((at, item));
+                                return coalesce::Step::Barrier(());
+                            };
+                            let g = rec.event(ev, ms(at));
+                            let step = drain_step(
+                                &s.view,
+                                s.frame.as_ref(),
+                                s.controls_shown(),
+                                s.gate.turn_quiet(),
+                                g,
+                                at,
+                                |g| held = Some((at, Event::Gesture(g))),
+                            );
+                            let barrier = matches!(step, coalesce::Step::Barrier(()));
+                            drained(g.as_ref(), at, rec.is_down(), barrier);
+                            if matches!(step, coalesce::Step::Key(_)) {
+                                last_key = Some(at);
+                            }
+                            step
+                        },
+                    );
+                    coalesced = d.turns - 1;
+                    d
+                });
                 if let Some(at) = drained_input {
                     s.note_input(secs(at));
                 }

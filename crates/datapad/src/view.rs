@@ -360,8 +360,7 @@ pub fn is_stale(quiet: Option<Instant>, at: Instant) -> bool {
     quiet.is_some_and(|q| at < q)
 }
 
-/// What one gesture drained behind a page turn means: a fresh page turn folds in, a stale one is
-/// skipped, any other semantic gesture is a barrier handed back as `hold(g)`.
+/// What one gesture drained behind a page turn or a search key means. A search view folds keys (never stale: the keyboard does not move), every other view folds page turns (a stale one is skipped); a down is skipped and any other semantic gesture is a barrier handed back as `hold(g)`.
 pub fn drain_step<T>(
     view: &View,
     frame: Option<&Frame>,
@@ -371,41 +370,24 @@ pub fn drain_step<T>(
     at: Instant,
     hold: impl FnOnce(Gesture) -> T,
 ) -> coalesce::Step<T> {
-    match g {
-        None | Some(Gesture::Down(..)) => coalesce::Step::Skip,
-        Some(g @ Gesture::Exit) => coalesce::Step::Barrier(hold(g)),
-        Some(g) => match resolve(view, frame, shown, g)
-            .as_ref()
-            .and_then(coalesce::turn_of)
-        {
+    let g = match g {
+        None | Some(Gesture::Down(..)) => return coalesce::Step::Skip,
+        Some(g) => g,
+    };
+    let in_search = matches!(view, View::Search { .. });
+    match resolve(view, frame, shown, g) {
+        Some(t) if in_search && coalesce::is_key(&t) => coalesce::Step::Key(t),
+        Some(t) if !in_search => match coalesce::turn_of(&t) {
             Some(_) if is_stale(quiet, at) => coalesce::Step::Skip,
             Some(n) => coalesce::Step::Turn(n),
             None => coalesce::Step::Barrier(hold(g)),
         },
-    }
-}
-
-/// What one gesture drained behind a search key means: another key folds in (in order), a down
-/// is skipped, any other semantic gesture is a barrier handed back as `hold(g)`.
-pub fn key_step<T>(
-    view: &View,
-    frame: Option<&Frame>,
-    shown: bool,
-    g: Option<Gesture>,
-    hold: impl FnOnce(Gesture) -> T,
-) -> coalesce::KeyStep<T> {
-    match g {
-        None | Some(Gesture::Down(..)) => coalesce::KeyStep::Skip,
-        Some(g @ (Gesture::Exit | Gesture::Swipe(_))) => coalesce::KeyStep::Barrier(hold(g)),
-        Some(g) => match resolve(view, frame, shown, g) {
-            Some(t) if coalesce::is_key(&t) => coalesce::KeyStep::Key(t),
-            _ => coalesce::KeyStep::Barrier(hold(g)),
-        },
+        _ => coalesce::Step::Barrier(hold(g)),
     }
 }
 
 /// The touch-down instant of the current contact, whichever receive path saw its `Down` (the main
-/// loop, either drain, or while away). A tap or swipe is judged by its own contact's down: the
+/// loop, the drain, or while away). A tap or swipe is judged by its own contact's down: the
 /// release takes it, so a later contact never inherits it; with none recorded, the release's own
 /// instant stands in.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

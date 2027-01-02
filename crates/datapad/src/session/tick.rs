@@ -8,7 +8,6 @@ use crate::net::Job;
 use crate::sched::{Tick, Wave};
 use crate::session::{Draw, NetCmd, Req, Session};
 use crate::view::View;
-use std::time::Instant;
 
 /// How often the open section's images are re-read while some are missing (wall seconds).
 const IMAGE_RECHECK_SECS: u64 = 5;
@@ -18,17 +17,6 @@ pub const POWERED_REFRESH_SECS: u64 = 300;
 
 /// A plug, or Home onto the dashboard on power, refreshes only when the last refresh is older than this.
 pub const HOME_REFRESH_AGE_SECS: u64 = 120;
-
-/// What kind of draw finished, for [`Session::drawn`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Drawn {
-    /// The away screen; `by_press`: a power press caused it (not the idle timer).
-    Away { by_press: bool },
-    /// A whole-frame or overlay draw outside the scheduler's tick.
-    Whole,
-    /// The scheduler tick's whole-frame draw (where the away-exit redraw lands).
-    Tick,
-}
 
 impl Session {
     /// Queue a Refresh on the worker and show busy at once (partials of the busy rects only; `busy_partial`
@@ -44,26 +32,6 @@ impl Session {
         }
     }
 
-    /// The one power-quiet stamper: a draw of kind `what` finished at `at`. Only a power press's
-    /// draw stamps `power_quiet`: the away screen when a press drew it (the idle timer's never
-    /// does, or the first wake press, made during that draw, would be dropped as stale), and every
-    /// whole-frame draw of an away-exit run up to and including the tick, which ends the run.
-    pub fn drawn(&mut self, what: Drawn, at: Instant) {
-        match what {
-            Drawn::Away { by_press } => {
-                if by_press {
-                    self.power_quiet = Some(at);
-                }
-            }
-            Drawn::Whole | Drawn::Tick => {
-                if self.power_run {
-                    self.power_quiet = Some(at);
-                    self.power_run = !matches!(what, Drawn::Tick);
-                }
-            }
-        }
-    }
-
     /// A power-key press: toggle away (light, prefetch) and draw the away screen on entry.
     pub fn on_power(&mut self, now: u64) -> Req {
         self.toggle_away(now, true)
@@ -71,7 +39,7 @@ impl Session {
 
     /// The one away toggle, for a power press and for the idle timer (entering): light, prefetch drop,
     /// away content and `power_run` bookkeeping cannot drift between them. `by_press` is the cause of
-    /// the away draw (see [`Session::drawn`]).
+    /// the away draw (see [`TouchGate::drawn`](crate::session::TouchGate::drawn)).
     fn toggle_away(&mut self, now: u64, by_press: bool) -> Req {
         let mut req = Req::default();
         let step = self.light.power(self.fx.as_mut());
@@ -79,7 +47,7 @@ impl Session {
             req.net.push(NetCmd::DropPrefetch);
         }
         if step.draw_away {
-            self.power_run = false;
+            self.gate.power_run = false;
             let mode = self.effective_mode();
             let sel = away::load_content(
                 mode,
@@ -107,7 +75,7 @@ impl Session {
             self.controls = false;
             // The scheduler's first tick out of the pause is the single full redraw.
             self.sched.screen_changed();
-            self.power_run = true;
+            self.gate.power_run = true;
         }
         self.sync_browse(&mut req);
         req
@@ -326,7 +294,7 @@ mod tests {
             ..Fake::default()
         });
         s.on_power(0);
-        s.power_quiet = Some(Instant::now()); // the away draw, as `apply` sets it
+        s.gate.power_quiet = Some(Instant::now()); // the away draw, as `apply` sets it
         let mut z = Suspender::new(true);
         let t0 = Instant::now();
         z.track(s.light.away(), t0, 0, s.battery);
@@ -335,7 +303,10 @@ mod tests {
         assert!(!z.step(s.ops.as_mut(), IDLE, seen, &|| 0, &|| {}));
         assert!(z.step(s.ops.as_mut(), IDLE, seen + DRIVER_MARGIN, &|| 0, &|| {}));
         let press = Instant::now();
-        assert!(!is_stale(s.power_quiet, press), "the wake press is fresh");
+        assert!(
+            !is_stale(s.gate.power_quiet, press),
+            "the wake press is fresh"
+        );
         s.on_power(0);
         assert!(!s.light.away(), "one press exits away");
         z.track(s.light.away(), press, 0, s.battery);
@@ -349,9 +320,12 @@ mod tests {
         let press = Instant::now();
         let r = s.on_net(NetDone::Refreshed(Ok(())));
         assert!(matches!(r.draws.as_slice(), [Draw::Whole { .. }]));
-        s.drawn(Drawn::Whole, Instant::now());
-        s.drawn(Drawn::Tick, Instant::now());
-        assert!(!is_stale(s.power_quiet, press), "not a power-caused redraw");
+        s.gate.drawn(Drawn::Whole, Instant::now());
+        s.gate.drawn(Drawn::Tick, Instant::now());
+        assert!(
+            !is_stale(s.gate.power_quiet, press),
+            "not a power-caused redraw"
+        );
         s.on_power(0);
         assert!(s.light.away(), "one toggle");
     }
@@ -364,28 +338,28 @@ mod tests {
         let before = Instant::now();
         s.on_power(0);
         assert!(s.light.away());
-        s.drawn(Drawn::Away { by_press: true }, Instant::now());
-        assert!(is_stale(s.power_quiet, before));
+        s.gate.drawn(Drawn::Away { by_press: true }, Instant::now());
+        assert!(is_stale(s.gate.power_quiet, before));
         // Away exit: the redraw is a later tick; a refresh result may be drawn first.
-        s.power_quiet = None;
+        s.gate.power_quiet = None;
         s.on_power(0);
         assert!(!s.light.away());
         let queued = Instant::now();
-        s.drawn(Drawn::Whole, Instant::now()); // refresh result applied before the tick
+        s.gate.drawn(Drawn::Whole, Instant::now()); // refresh result applied before the tick
         assert!(
-            is_stale(s.power_quiet, queued),
+            is_stale(s.gate.power_quiet, queued),
             "queued behind the result redraw"
         );
         let queued = Instant::now();
-        s.drawn(Drawn::Tick, Instant::now()); // the exit redraw itself
+        s.gate.drawn(Drawn::Tick, Instant::now()); // the exit redraw itself
         assert!(
-            is_stale(s.power_quiet, queued),
+            is_stale(s.gate.power_quiet, queued),
             "queued behind the exit redraw"
         );
         // The run is over: later redraws no longer stamp.
-        let stamp = s.power_quiet;
-        s.drawn(Drawn::Tick, Instant::now());
-        assert_eq!(s.power_quiet, stamp);
+        let stamp = s.gate.power_quiet;
+        s.gate.drawn(Drawn::Tick, Instant::now());
+        assert_eq!(s.gate.power_quiet, stamp);
     }
 
     #[test]
@@ -398,11 +372,11 @@ mod tests {
         s.on_power(0);
         assert!(!s.light.away());
         // The wake's whole tick, as `apply` stamps it.
-        s.nav_quiet = Some(touched + std::time::Duration::from_millis(5));
-        let quiet = s.power_quiet;
+        s.gate.nav_quiet = Some(touched + std::time::Duration::from_millis(5));
+        let quiet = s.gate.power_quiet;
         let r = s.on_tap(Some(&Target::Settings), touched, 0, no_drain);
         assert_eq!(r, crate::session::Req::default(), "dropped");
-        assert_eq!(s.power_quiet, quiet, "power debounce untouched");
+        assert_eq!(s.gate.power_quiet, quiet, "power debounce untouched");
         assert!(!matches!(s.view, crate::view::View::Settings { .. }));
         let r = s.on_tap(
             Some(&Target::Settings),
@@ -715,7 +689,7 @@ mod tests {
             panic!("away draws");
         };
         assert_eq!((ha, *pa, *pb), (hb, false, true));
-        assert_eq!(a.s.power_run, b.s.power_run);
+        assert_eq!(a.s.gate.power_run, b.s.gate.power_run);
         assert_eq!(a.s.light.away(), b.s.light.away());
     }
 
@@ -798,15 +772,15 @@ mod tests {
         let Draw::Away { by_press, .. } = r.draws[0] else {
             panic!("away draw");
         };
-        s.drawn(Drawn::Away { by_press }, Instant::now());
-        assert_eq!(s.power_quiet, None);
+        s.gate.drawn(Drawn::Away { by_press }, Instant::now());
+        assert_eq!(s.gate.power_quiet, None);
         let press = Instant::now();
-        assert!(!is_stale(s.power_quiet, press));
+        assert!(!is_stale(s.gate.power_quiet, press));
         s.on_power(1601);
         assert!(!s.light.away(), "one press wakes");
         // A press-caused away draw still stamps.
-        s.drawn(Drawn::Away { by_press: true }, Instant::now());
-        assert!(is_stale(s.power_quiet, before));
+        s.gate.drawn(Drawn::Away { by_press: true }, Instant::now());
+        assert!(is_stale(s.gate.power_quiet, before));
     }
 
     #[test]

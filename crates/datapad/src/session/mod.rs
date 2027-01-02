@@ -4,6 +4,7 @@
 
 mod book;
 mod feeds;
+mod gate;
 mod net_done;
 mod reading;
 mod shelf;
@@ -30,16 +31,16 @@ use crate::state;
 use crate::state::{Prefs, State};
 use crate::store::ShelfIds;
 use crate::sysops::SystemOps;
-use crate::view::{is_stale, View};
+use crate::view::View;
 use ::feeds::cache::Cache;
 use ::feeds::models::book_id;
+pub use gate::{Drawn, TouchGate};
 use reading::Reading;
 use screen::{Orientation, Rect};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-pub use tick::Drawn;
 use ui::{AwayContent, Fonts, Frame, QueueId, Target};
 
 /// Consecutive wedge-kind failed windows before the status line turns into a restart hint.
@@ -85,7 +86,7 @@ pub enum Draw {
     /// Render, then partials of the busy rects only (status GL16, refresh segment DU).
     Busy,
     /// The away screen with this clock, GC16 full; clears the highlight.
-    /// `by_press`: a power press caused it (only that draw stamps `power_quiet`, see [`Session::drawn`]; the idle timer's does not,
+    /// `by_press`: a power press caused it (only that draw stamps `power_quiet`, see [`TouchGate::drawn`]; the idle timer's does not,
     /// or the first wake press would be dropped as stale).
     Away {
         hhmm: String,
@@ -102,7 +103,7 @@ pub enum Draw {
     /// Flash the touch-down highlight of the target under this logical point.
     Highlight(i32, i32),
     /// A show or hide of the reader controls: render, then a partial of only the pixels that
-    /// differ (no whole-page flash), then the touch quiet window (see `Session::overlay_quiet`).
+    /// differ (no whole-page flash), then the touch quiet window (see `TouchGate::overlay_quiet`).
     Overlay,
     /// A search keystroke or results page: render, then a gray partial of only the search rects
     /// (the query row and the results area), no whole-frame flash.
@@ -175,24 +176,8 @@ pub struct Session {
     pub policy: RedrawPolicy,
     /// The flashed touch-down highlight, until a redraw replaces or clears it.
     pub highlighted: Option<Rect>,
-    /// A page turn redraw blocks the loop; page input touched down before it finished is stale
-    /// (hammering the zone) and dropped rather than queued into more turns.
-    pub turn_quiet: Option<Instant>,
-    /// A show or hide redraw blocks the loop; any touch that went down before it finished is
-    /// dropped before it is resolved (it could land on a control that was not there when the
-    /// finger came down). The exit hold never consults it.
-    pub overlay_quiet: Option<Instant>,
-    /// The successful submission of the last whole-frame send (navigation, page turns, the
-    /// scheduler's whole tick, overlays): a tap touched down before it is dropped (it was aimed at
-    /// the frame before). The exit hold never consults it.
-    pub nav_quiet: Option<Instant>,
-    /// Queue tab a dashboard tap selected whose whole frame is not yet sent, and the tab whose
-    /// selecting frame was the last whole send: a stale second tap in that tab's cell opens it.
-    pub select_pending: Option<QueueId>,
-    pub select_sent: Option<QueueId>,
-    /// The successful submission of the last search redraw: in the search view a non-key tap
-    /// touched down before it is dropped (keys stay live: the keyboard does not move).
-    pub search_quiet: Option<Instant>,
+    /// What a touch or power press is stale against, and the tab-select pair.
+    pub gate: TouchGate,
     /// An away draw whose own wait did not complete: retried by the loop (one per iteration);
     /// suspend and the away stamps wait for it.
     pub away_pending: Option<Draw>,
@@ -204,13 +189,6 @@ pub struct Session {
     /// The id of an uncached prev/next open waiting on its fetch: the deferred open follows the
     /// after-nav setting (a list tap or a cancelled fetch clears it, then the open starts hidden).
     pending_nav: Option<String>,
-    /// A whole-frame redraw that a power press caused blocks the loop; power presses made before it
-    /// finished queue up and would replay as a burst of away toggles, so they are dropped instead.
-    /// Other whole-frame redraws (refresh results, ticks, navigation) do not stamp it.
-    pub power_quiet: Option<Instant>,
-    /// Away exit asked for a redraw (the scheduler's next tick, not a draw the handler returns): the
-    /// whole-frame draws up to and including that tick's count as power-caused.
-    pub power_run: bool,
     /// Away rotation index (persisted in `state.json`).
     pub away_next: u32,
     /// The quote cursor and Mixed estimator (persisted in `state.json`), advanced with `away_next`.
@@ -302,18 +280,11 @@ impl Session {
             books_note: None,
             books_err_logged: false,
             highlighted: None,
-            turn_quiet: None,
-            overlay_quiet: None,
-            nav_quiet: None,
-            select_pending: None,
-            select_sent: None,
-            search_quiet: None,
+            gate: TouchGate::default(),
             away_pending: None,
             controls: false,
             search: feeds::Search::default(),
             pending_nav: None,
-            power_quiet: None,
-            power_run: false,
             away_next: state.away_next,
             rotation: state.rotation.clone(),
             away_mode: state.away_mode,
@@ -623,11 +594,9 @@ impl Session {
             )
         });
         // A touch-down the stale-tap rule would drop never highlights.
-        let before = is_stale(self.nav_quiet, at)
-            || (!key
-                && matches!(self.view, View::Search { .. })
-                && is_stale(self.search_quiet, at));
-        if plain && !before && (key || !is_stale(self.turn_quiet, at)) {
+        let in_search = !key && matches!(self.view, View::Search { .. });
+        let before = self.gate.frame_stale(at, in_search);
+        if plain && !before && (key || !self.gate.turn_stale(at)) {
             req.draws.push(Draw::Highlight(x, y));
         }
         req

@@ -1,10 +1,11 @@
 //! Tap tests: the dashboard, the index and item navigation.
 
+use crate::coalesce::Drained;
 use crate::config::AwayMode;
 use crate::net::{Job, NetDone};
 use crate::sched::{RedrawPolicy, Wave};
 use crate::session::testkit::*;
-use crate::session::{Draw, NetCmd, Req, Session};
+use crate::session::{Draw, Drawn, NetCmd, Req, Session};
 use crate::state::State;
 use crate::view::View;
 use feeds::cache::now_secs;
@@ -110,7 +111,7 @@ fn page_turn_cadence_coalescing_and_stale_drop() {
     let r = s.on_tap(Some(&Target::NextPage), now, 0, |_, _| unreachable!());
     assert!(r.draws.is_empty());
     // Touched down before the last turn's redraw finished: dropped.
-    s.turn_quiet = Some(now + std::time::Duration::from_secs(1));
+    s.gate.turn_quiet = Some(now + std::time::Duration::from_secs(1));
     let r = s.on_tap(Some(&Target::PrevPage), now, 0, |_, _| unreachable!());
     assert!(r.draws.is_empty());
     assert_eq!(
@@ -121,7 +122,7 @@ fn page_turn_cadence_coalescing_and_stale_drop() {
         }
     );
     assert!(s.on_down(5, 5, now).draws.is_empty(), "stale highlight");
-    s.turn_quiet = None;
+    s.gate.turn_quiet = None;
     assert_eq!(s.on_down(5, 5, now).draws, [Draw::Highlight(5, 5)]);
 }
 
@@ -406,7 +407,7 @@ fn settings_back_touched_before_the_settings_frame_is_dropped() {
     let settings = s.view.clone();
     let before = Instant::now();
     // The Settings frame's send, as `apply` stamps it.
-    s.nav_quiet = Some(before + std::time::Duration::from_millis(5));
+    s.gate.nav_quiet = Some(before + std::time::Duration::from_millis(5));
     let r = s.on_tap(Some(&Target::Back), before, 0, no_drain);
     assert_eq!(r, Req::default(), "dropped: nothing drawn or requested");
     assert_eq!(s.view, settings);
@@ -436,7 +437,7 @@ fn row_tap_held_behind_a_list_page_turn_is_dropped() {
     let r = s.on_tap(Some(&Target::NextPage), before, 0, no_drain);
     assert_eq!(r.draws.len(), 1);
     // The turn's send stamps `nav_quiet` (and, on completion, `turn_quiet`).
-    s.nav_quiet = Some(before + std::time::Duration::from_millis(5));
+    s.gate.nav_quiet = Some(before + std::time::Duration::from_millis(5));
     let page1 = s.view.clone();
     let r = s.on_tap(Some(&row), before, 0, no_drain);
     assert_eq!(r, Req::default(), "held row tap dropped");
@@ -471,7 +472,7 @@ fn tap_cell(s: &mut Session, q: QueueId, topmost: bool, target: Target, at: Inst
     s.render(now_secs());
     let (x, y) = cell(s, q, topmost);
     let hit = Session::tab_cell_hit(s.frame.as_ref(), x, y);
-    s.on_tap_at(Some(&target), hit, at, 0, no_drain, |_| Vec::new())
+    s.on_tap_at(Some(&target), hit, at, 0, |_, d| Drained::first(d))
 }
 
 fn select_sent(s: &mut Session, q: QueueId, t: Instant) {
@@ -479,8 +480,8 @@ fn select_sent(s: &mut Session, q: QueueId, t: Instant) {
     let r = tap_cell(s, q, true, Target::Queue(q), t);
     assert_eq!(r.draws, [whole(Wave::Nav, false)]);
     assert_eq!(s.queue_tab, q);
-    s.nav_quiet = Some(t + std::time::Duration::from_millis(5));
-    s.whole_sent(true);
+    let sent = t + std::time::Duration::from_millis(5);
+    s.gate.sent(Drawn::Whole, Some(sent));
 }
 
 #[test]
@@ -504,7 +505,7 @@ fn stale_second_tap_in_the_just_selected_tab_cell_opens_the_list() {
         // Consumed: a third stale tap gets no exception.
         s.view = View::Dashboard;
         s.queue_tab = q;
-        s.nav_quiet = Some(t0 + std::time::Duration::from_millis(50));
+        s.gate.nav_quiet = Some(t0 + std::time::Duration::from_millis(50));
         let r = tap_cell(s, q, true, Target::Queue(q), stale);
         assert_eq!(r, Req::default());
         assert_eq!(s.view, View::Dashboard);
@@ -570,14 +571,14 @@ fn stale_taps_that_do_not_qualify_stay_dropped() {
     select_sent(s, QueueId::Today, t0);
     s.render(now_secs());
     let row = result_targets(s).first().cloned().expect("a row");
-    let r = s.on_tap_at(Some(&row), None, stale, 0, no_drain, |_| Vec::new());
+    let r = s.on_tap_at(Some(&row), None, stale, 0, |_, d| Drained::first(d));
     assert_eq!(r, Req::default());
     // A swipe-like tap (no cell).
     let mut t = session("second-swipe");
     let s = &mut t.s;
     select_sent(s, q, t0);
-    let r = s.on_tap_at(Some(&Target::Queue(q)), None, stale, 0, no_drain, |_| {
-        Vec::new()
+    let r = s.on_tap_at(Some(&Target::Queue(q)), None, stale, 0, |_, d| {
+        Drained::first(d)
     });
     assert_eq!(r, Req::default());
 }
@@ -592,22 +593,23 @@ fn failed_submission_or_a_replacing_whole_send_clears_the_exception() {
     let s = &mut t.s;
     cache_index(s, 3, |_| Some("today"));
     tap_cell(s, q, true, Target::Queue(q), t0);
-    s.nav_quiet = Some(t0 + std::time::Duration::from_millis(5));
-    s.whole_sent(false);
+    s.gate.nav_quiet = Some(t0 + std::time::Duration::from_millis(5));
+    s.gate.sent(Drawn::Whole, None);
     let r = tap_cell(s, q, true, Target::Queue(q), stale);
     assert_eq!(r, Req::default());
     // A whole tick (or any other send) replaced the select frame.
     let mut t = session("second-replaced");
     let s = &mut t.s;
     select_sent(s, q, t0);
-    s.whole_replaced();
+    s.gate.sent(Drawn::Tick, None);
     let r = tap_cell(s, q, true, Target::Queue(q), stale);
     assert_eq!(r, Req::default());
     // A whole send with no pending select clears it too.
     let mut t = session("second-nopending");
     let s = &mut t.s;
     select_sent(s, q, t0);
-    s.whole_sent(true);
+    let sent = t0 + std::time::Duration::from_millis(5);
+    s.gate.sent(Drawn::Whole, Some(sent));
     let r = tap_cell(s, q, true, Target::Queue(q), stale);
     assert_eq!(r, Req::default());
 }

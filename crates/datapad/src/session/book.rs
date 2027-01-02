@@ -1,10 +1,12 @@
 //! Book open, section change, page turns across sections, and image fetch hints.
 
 use crate::books;
+use crate::coalesce::Drained;
 use crate::logf;
 use crate::net::Job;
 use crate::sched::Wave;
 use crate::session::reading::{BookSrc, PageImages, Reading};
+use crate::session::tap::Drain;
 use crate::session::{NetCmd, Req, Resume, Session};
 use crate::view;
 use crate::view::{BookTurn, View};
@@ -114,11 +116,7 @@ impl Session {
     /// A page turn inside a book, with the queued turns folded in by `drain`. A batch crosses at
     /// most one section boundary, laying the neighbour out on demand (see [`view::book_turn`]).
     /// `None` = nothing moved (the drain is not run when the turn is impossible).
-    pub(super) fn book_turn(
-        &mut self,
-        first: i32,
-        drain: impl FnOnce(&Session, i32) -> (i32, usize),
-    ) -> Option<Wave> {
+    pub(super) fn book_turn(&mut self, first: i32, drain: impl Drain) -> Option<Wave> {
         let View::Book { section, page, .. } = &self.view else {
             return None;
         };
@@ -134,7 +132,7 @@ impl Session {
         if !possible {
             return None;
         }
-        let (delta, turns) = drain(self, first);
+        let Drained { delta, turns, .. } = drain(self, first);
         let dest = view::book_turn(page, delta, pages, has_prev, has_next);
         if turns > 1 {
             logf!("page turn: coalesced {turns} -> {dest:?}");

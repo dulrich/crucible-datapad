@@ -184,7 +184,7 @@ fn stale_touch_never_lands_on_a_newly_shown_control_and_the_hold_still_exits() {
     // ... then a show redraw (a tap by another finger, say) finishes and stamps its quiet window.
     s.on_tap(Some(&Target::ShowControls), Instant::now(), wall, no_drain);
     s.render(wall);
-    s.overlay_quiet = Some(Instant::now());
+    s.gate.overlay_quiet = Some(Instant::now());
     // ... and the release arrives after it: the tap resolves against the NEW frame to Light(2).
     let tap = rec_up(&mut rec, 40).expect("a tap");
     assert_eq!(tap, Gesture::Tap(lx, ly));
@@ -205,7 +205,7 @@ fn stale_touch_never_lands_on_a_newly_shown_control_and_the_hold_still_exits() {
     // The exit hold in the top-left zone fires whatever the quiet window says, shown or hidden.
     for shown in [true, false] {
         s.controls = shown;
-        s.overlay_quiet = Some(Instant::now() + std::time::Duration::from_secs(60));
+        s.gate.overlay_quiet = Some(Instant::now() + std::time::Duration::from_secs(60));
         let mut rec = Recogniser::new(g.0, g.1, ui::EXIT_SIZE, s.orientation);
         rec_down(&mut rec, 50, 50, 0);
         assert_eq!(rec.poll(crate::input::HOLD_MS), Some(Gesture::Exit));
