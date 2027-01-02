@@ -6,6 +6,8 @@
 mod browse;
 mod library;
 pub mod opf;
+mod probe;
+mod scan;
 pub mod xhtml;
 pub mod xml;
 pub mod zip;
@@ -18,9 +20,9 @@ use feeds::models::{
 use std::collections::HashMap;
 use std::path::Path;
 
-pub use library::{
-    probe_books, Books, Catalog, Counts, Entry, FailedFile, Library, Meta, Served, BOOKS_POLL,
-};
+pub use library::{Books, Catalog, Counts, Library, Served, BOOKS_POLL};
+pub use probe::probe_books;
+pub use scan::{Entry, FailedFile, Meta};
 
 /// Section bound in flow text chars. Measured on the host (`ui::ItemLayout::new`, portrait,
 /// preset 1, release): a 40,000-char section lays out in about the time of a 60,000-char

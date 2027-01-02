@@ -1,7 +1,8 @@
 //! Browsing the [`Catalog`]: collections, the sorted and filtered list, the lookup by id. Sort
 //! keys and both orders are built with the catalog; a request walks the list at most once.
 
-use super::library::{Catalog, Entry};
+use super::library::Catalog;
+use super::scan::Entry;
 use feeds::models::{
     fold_text, BookCollection, BookCollections, BookIndex, BookIndexEntry, BookLetter, BookList,
     BookListQuery, BookSort,

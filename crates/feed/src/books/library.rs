@@ -1,14 +1,15 @@
-//! The library state: a recursive scan of the books dir publishes an immutable [`Catalog`];
-//! requests read the published one and never wait for a scan.
+//! The library state: each scan of the books dir ([`super::scan`]) publishes an immutable
+//! [`Catalog`]; requests read the published one and never wait for a scan.
 
-use super::browse::{clean, Orders, SortText, AUTHOR_CHARS, TITLE_CHARS};
-use super::{book_rev, opf, parse_book, parse_zip, stem_of, zip, BOOKS_BYTES};
+use super::browse::Orders;
+use super::scan::{scan, Entry, FailedFile, Known, Meta};
+use super::{book_rev, parse_zip, zip, BOOKS_BYTES};
 use crate::bundle::encode_pgm;
-use crate::util::{stamp, ByteLru, Stamp, Weigh};
-use feeds::models::{library_book_id, library_collection, BookIndexEntry, Collection, COLLECTIONS};
+use crate::util::{stamp, ByteLru, Weigh};
+use feeds::models::{Collection, COLLECTIONS};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{self, ErrorKind};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -16,8 +17,6 @@ use std::time::{Duration, Instant};
 /// How often the books dir is rescanned without a wake (one listing of the full library alone
 /// costs seconds).
 pub const BOOKS_POLL: Duration = Duration::from_secs(300);
-/// Top-level folder left out of the library (the files books were converted from).
-const ORIGINALS: &str = "originals";
 
 /// A parsed book as served: pre-serialized manifest and sections.
 #[derive(Debug)]
@@ -31,72 +30,6 @@ pub struct Served {
 impl Weigh for Arc<Served> {
     fn weight(&self) -> usize {
         self.bytes
-    }
-}
-
-/// What the scan reads from one EPUB.
-#[derive(Debug, Clone, Default)]
-pub struct Meta {
-    pub title: Option<String>,
-    pub author: Option<String>,
-    /// [`opf::Opf::author_file_as`].
-    pub author_file_as: Option<String>,
-    pub rev: String,
-}
-
-impl Meta {
-    fn read(path: &Path) -> Result<Meta, String> {
-        let zip = zip::Zip::open(path)?;
-        let (_, o) = opf::Opf::read(&zip)?;
-        Ok(Meta {
-            title: o.title,
-            author: o.author,
-            author_file_as: o.author_file_as,
-            rev: book_rev(zip.digest()),
-        })
-    }
-}
-
-/// A readable book file.
-#[derive(Debug)]
-pub struct Entry {
-    pub meta: BookIndexEntry,
-    /// `meta`'s title and author as they are sorted and matched.
-    pub(super) sort: SortText,
-    pub path: PathBuf,
-    /// The file state the entry was read from: the freshness check, not part of the rev.
-    stamp: Stamp,
-}
-
-/// A file whose archive or OPF could not be read; not tried again until its stamp changes.
-#[derive(Debug)]
-pub struct FailedFile {
-    pub path: PathBuf,
-    pub collection: Collection,
-    pub error: String,
-    stamp: Stamp,
-}
-
-/// One scanned file, shared between successive scans.
-#[derive(Debug, Clone)]
-enum Known {
-    Book(Arc<Entry>),
-    Failed(Arc<FailedFile>),
-}
-
-impl Known {
-    fn path(&self) -> &Path {
-        match self {
-            Known::Book(e) => &e.path,
-            Known::Failed(f) => &f.path,
-        }
-    }
-
-    fn stamp(&self) -> Stamp {
-        match self {
-            Known::Book(e) => e.stamp,
-            Known::Failed(f) => f.stamp,
-        }
     }
 }
 
@@ -217,46 +150,6 @@ struct Scanner {
     duplicates: HashSet<PathBuf>,
 }
 
-/// A directory listing. `failed` are paths that exist but could not be read.
-#[derive(Default)]
-struct Listing {
-    dirs: Vec<PathBuf>,
-    files: Vec<(PathBuf, Stamp)>,
-    failed: Vec<(PathBuf, io::Error)>,
-}
-
-/// Lists one directory, all or nothing. Vanished entries, symlinked directories and special
-/// files are left out.
-fn list_dir(rd: std::fs::ReadDir) -> io::Result<Listing> {
-    let mut l = Listing::default();
-    for e in rd {
-        let e = e?;
-        let path = e.path();
-        match e.file_type() {
-            Ok(t) if t.is_dir() => {
-                l.dirs.push(path);
-                continue;
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        }
-        if !path
-            .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("epub"))
-        {
-            continue;
-        }
-        match std::fs::metadata(&path).and_then(|m| Ok((m.is_file(), m.len(), m.modified()?))) {
-            Ok((true, len, mtime)) => l.files.push((path, (len, mtime))),
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => l.failed.push((path, e)),
-        }
-    }
-    Ok(l)
-}
-
 /// The locks guard plain data that is only ever replaced whole: a poisoned one is still valid.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -308,75 +201,27 @@ impl Library {
         let mut sc = lock(&self.scanner);
         let ready = matches!(self.books(), Books::Ready(_));
 
-        let originals = self.dir.join(ORIGINALS);
-        let mut all = Listing::default();
-        let mut dir = self.dir.clone();
-        let mut rd = match std::fs::read_dir(&dir) {
-            Ok(rd) => Ok(rd),
+        let found = match scan(&self.dir, &sc.known, ready, read) {
+            Ok(found) => found,
             Err(e) => return self.unavailable(&e),
         };
-        loop {
-            match rd.and_then(list_dir) {
-                Ok(l) => {
-                    all.dirs.extend(l.dirs);
-                    all.files.extend(l.files);
-                    all.failed.extend(l.failed);
-                }
-                // the root broke off partway: keep the previous library, if there is one
-                Err(e) if dir == self.dir && (!ready || e.kind() == ErrorKind::NotFound) => {
-                    return self.unavailable(&e);
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => all.failed.push((dir.clone(), e)),
-            }
-            if dir == self.dir {
-                all.dirs.retain(|d| *d != originals);
-            }
-            let Some(next) = all.dirs.pop() else { break };
-            rd = std::fs::read_dir(&next);
-            dir = next;
-        }
-
-        let mut known: Vec<Known> = Vec::with_capacity(all.files.len());
-        let mut unlisted = HashSet::new();
-        for (path, e) in all.failed {
-            if !sc.unlisted.contains(&path) {
+        for (path, e) in &found.unlisted {
+            if !sc.unlisted.contains(path) {
                 eprintln!(
                     "datapad-feed: books: {}: {e} (its known books are kept)",
                     path.display()
                 );
             }
-            // path order is by component, so everything under `path` is one run
-            let from = sc.known.partition_point(|k| k.path() < path.as_path());
-            let under = sc.known[from..].iter();
-            known.extend(under.take_while(|k| k.path().starts_with(&path)).cloned());
-            unlisted.insert(path);
         }
-
-        all.files.sort_unstable();
-        let before: HashMap<&Path, &Known> = sc.known.iter().map(|k| (k.path(), k)).collect();
-        let mut changed = !ready;
-        for (path, stamp) in all.files {
-            match before.get(path.as_path()) {
-                Some(k) if k.stamp() == stamp => known.push((*k).clone()),
-                _ => {
-                    if let Some(k) = self.read_file(path, stamp, read) {
-                        known.push(k);
-                        changed = true;
-                    }
-                }
-            }
+        for f in &found.unreadable {
+            eprintln!("datapad-feed: books: {}: {}", f.path.display(), f.error);
         }
-        // without a new file state `known` is a subset of what was known
-        changed |= known.len() != sc.known.len();
-        drop(before);
-        sc.unlisted = unlisted;
-        if !changed {
+        sc.unlisted = found.unlisted.into_iter().map(|(path, _)| path).collect();
+        if !found.changed {
             return false;
         }
 
-        known.sort_unstable_by(|a, b| a.path().cmp(b.path()));
-        let catalog = Arc::new(Catalog::build(&known));
+        let catalog = Arc::new(Catalog::build(&found.known));
         for (dup, first) in catalog.duplicates() {
             if !sc.duplicates.contains(&dup.path) {
                 eprintln!(
@@ -391,55 +236,11 @@ impl Library {
             .iter()
             .map(|(dup, _)| dup.path.clone())
             .collect();
-        sc.known = known;
+        sc.known = found.known;
         self.publish(Books::Ready(catalog.clone()));
         lock(&self.lru).retain(|(id, rev)| catalog.get(id).is_some_and(|e| e.meta.rev == *rev));
         eprintln!("datapad-feed: {}", catalog.summary(started.elapsed()));
         true
-    }
-
-    /// Reads a new file state; `None` if the file vanished since the listing.
-    fn read_file(
-        &self,
-        path: PathBuf,
-        stamp: Stamp,
-        read: &dyn Fn(&Path) -> Result<Meta, String>,
-    ) -> Option<Known> {
-        let rel = path.strip_prefix(&self.dir).unwrap_or(&path);
-        let rel = rel.to_string_lossy();
-        let collection = library_collection(&rel);
-        match read(&path) {
-            Ok(m) => {
-                let stem = stem_of(&path);
-                let title = m.title.and_then(|t| clean(&t, TITLE_CHARS));
-                let title = title.or_else(|| clean(&stem, TITLE_CHARS));
-                let meta = BookIndexEntry {
-                    id: library_book_id(&rel),
-                    title: title.unwrap_or_default(),
-                    author: m.author.and_then(|a| clean(&a, AUTHOR_CHARS)),
-                    stem,
-                    rev: m.rev,
-                    collection,
-                };
-                let file_as = m.author_file_as.and_then(|a| clean(&a, AUTHOR_CHARS));
-                Some(Known::Book(Arc::new(Entry {
-                    sort: SortText::new(&meta, file_as.as_deref()),
-                    meta,
-                    path,
-                    stamp,
-                })))
-            }
-            Err(_) if matches!(path.try_exists(), Ok(false)) => None,
-            Err(error) => {
-                eprintln!("datapad-feed: books: {}: {error}", path.display());
-                Some(Known::Failed(Arc::new(FailedFile {
-                    path,
-                    collection,
-                    error,
-                    stamp,
-                })))
-            }
-        }
     }
 
     /// Publishes [`Books::Unavailable`], logged on the transition; returns whether it is one.
@@ -553,72 +354,10 @@ impl Library {
     }
 }
 
-/// `probe-books`: per-book counts and diagnostics, the duplicate and the failed files, then totals.
-pub fn probe_books(dir: &Path) -> Result<String, String> {
-    let lib = Library::new(dir.to_path_buf());
-    lib.refresh();
-    let Books::Ready(catalog) = lib.books() else {
-        return Err(format!("books dir {} is unavailable", dir.display()));
-    };
-    let mut out = String::from("stem\tsections\tchars\timages\ttoc\tnote_refs\tnotes\tunresolved_toc\tunresolved_notes\terrors\n");
-    let mut tot = [0usize; 8];
-    let mut failed = catalog.failures().len();
-    for e in catalog.books() {
-        match parse_book(&e.path, &e.meta.id, &e.meta.rev) {
-            Ok(p) => {
-                let row = [
-                    p.sections.len(),
-                    p.book.chars as usize,
-                    p.images.len(),
-                    p.book.toc.len(),
-                    p.stats.note_refs,
-                    p.book.notes.len(),
-                    p.stats.unresolved_toc,
-                    p.stats.unresolved_notes,
-                ];
-                for (t, v) in tot.iter_mut().zip(row) {
-                    *t += v;
-                }
-                let cells: Vec<String> = row.iter().map(ToString::to_string).collect();
-                out.push_str(&format!(
-                    "{}\t{}\t{}\n",
-                    e.meta.stem,
-                    cells.join("\t"),
-                    p.stats.errors.len()
-                ));
-                for err in p.stats.errors.iter().take(3) {
-                    out.push_str(&format!("  error: {err}\n"));
-                }
-            }
-            Err(err) => {
-                failed += 1;
-                out.push_str(&format!("{}\tparse failed: {err}\n", e.meta.stem));
-            }
-        }
-    }
-    for (dup, first) in catalog.duplicates() {
-        out.push_str(&format!(
-            "duplicate\t{}\tserved: {}\n",
-            dup.path.display(),
-            first.path.display()
-        ));
-    }
-    for f in catalog.failures() {
-        out.push_str(&format!("failed\t{}\t{}\n", f.path.display(), f.error));
-    }
-    let cells: Vec<String> = tot.iter().map(ToString::to_string).collect();
-    out.push_str(&format!(
-        "total {} books ({failed} failed, {} duplicates)\t{}\n",
-        catalog.books().len(),
-        catalog.duplicates().len(),
-        cells.join("\t")
-    ));
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::books::stem_of;
     use crate::http::Server;
     use std::cell::RefCell;
 
