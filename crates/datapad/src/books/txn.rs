@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use feeds::cache::write_atomic;
-use feeds::models::{valid_item_id, Book, BookSection};
+use feeds::models::{valid_item_id, Book, BookFile, BookPath, BookSection};
 
 use super::gate::{in_use, lru_lock, step};
 use super::{dir_bytes, valid_rev, BookStore, Get, GetErr, BOOKS_CAP, MAX_SECTIONS};
@@ -126,7 +126,8 @@ impl BookStore {
     }
 
     fn fill_staging(&self, id: &str, rev: &str, stage: &Path, get: Get, stop: &AtomicBool) -> Txn {
-        let fetch = |get: Get, path: String| -> Result<Vec<u8>, Txn> {
+        let fetch = |get: Get, file: BookFile| -> Result<Vec<u8>, Txn> {
+            let path = BookPath { id, rev, file }.route();
             if stop.load(Ordering::SeqCst) {
                 return Err(Txn::Failed("cancelled".into()));
             }
@@ -136,7 +137,7 @@ impl BookStore {
                 GetErr::Other(s) => Txn::Failed(format!("{path}: {s}")),
             })
         };
-        let body = match fetch(get, format!("books/{id}/{rev}/book.json")) {
+        let body = match fetch(get, BookFile::Manifest) {
             Ok(b) => b,
             Err(t) => return t,
         };
@@ -146,19 +147,20 @@ impl BookStore {
         if book.id != id || book.rev != rev || book.sections.len() > MAX_SECTIONS {
             return Txn::Failed("book.json: id/rev mismatch".into());
         }
-        if let Err(e) = step(|| std::fs::write(stage.join("book.json"), &body)) {
+        if let Err(e) = step(|| std::fs::write(stage.join(BookFile::Manifest.to_string()), &body)) {
             return Txn::Failed(e);
         }
-        for n in 0..book.sections.len() {
-            let body = match fetch(get, format!("books/{id}/{rev}/{n}.json")) {
+        for n in (0u32..).take(book.sections.len()) {
+            let file = BookFile::Section(n);
+            let body = match fetch(get, file) {
                 Ok(b) => b,
                 Err(t) => return t,
             };
             match serde_json::from_slice::<BookSection>(&body) {
-                Ok(s) if s.index as usize == n => {}
-                _ => return Txn::Failed(format!("{n}.json: malformed")),
+                Ok(s) if s.index == n => {}
+                _ => return Txn::Failed(format!("{file}: malformed")),
             }
-            if let Err(e) = step(|| std::fs::write(stage.join(format!("{n}.json")), &body)) {
+            if let Err(e) = step(|| std::fs::write(stage.join(file.to_string()), &body)) {
                 return Txn::Failed(e);
             }
         }

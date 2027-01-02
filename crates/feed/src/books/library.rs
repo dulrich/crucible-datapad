@@ -5,7 +5,7 @@ use super::browse::{clean, Orders, SortText, AUTHOR_CHARS, TITLE_CHARS};
 use super::{book_rev, opf, parse_book, parse_zip, stem_of, zip, BOOKS_BYTES};
 use crate::bundle::encode_pgm;
 use crate::util::{stamp, ByteLru, Stamp, Weigh};
-use feeds::models::{library_book_id, library_collection, BookIndexEntry, COLLECTIONS};
+use feeds::models::{library_book_id, library_collection, BookIndexEntry, Collection, COLLECTIONS};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind};
@@ -72,7 +72,7 @@ pub struct Entry {
 #[derive(Debug)]
 pub struct FailedFile {
     pub path: PathBuf,
-    pub collection: &'static str,
+    pub collection: Collection,
     pub error: String,
     stamp: Stamp,
 }
@@ -157,14 +157,18 @@ impl Catalog {
         &self.failures
     }
 
-    /// Per collection, in [`COLLECTIONS`] order.
-    pub fn counts(&self) -> [(&'static str, Counts); COLLECTIONS.len()] {
-        let mut out = COLLECTIONS.map(|c| (c, Counts::default()));
-        let mut add = |name: &str, field: fn(&mut Counts) -> &mut usize| {
-            if let Some((_, c)) = out.iter_mut().find(|(n, _)| *n == name) {
-                c.files += 1;
-                *field(c) += 1;
-            }
+    /// Per collection: every one of [`COLLECTIONS`] in that order, then any other that has files.
+    pub fn counts(&self) -> Vec<(Collection, Counts)> {
+        let mut out = COLLECTIONS.map(|c| (c, Counts::default())).to_vec();
+        let mut add = |name: &Collection, field: fn(&mut Counts) -> &mut usize| {
+            let at = out.iter().position(|(n, _)| n == name);
+            let at = at.unwrap_or_else(|| {
+                out.push((name.clone(), Counts::default()));
+                out.len() - 1
+            });
+            let c = &mut out[at].1;
+            c.files += 1;
+            *field(c) += 1;
         };
         for e in &self.books {
             add(&e.meta.collection, |c| &mut c.served);
@@ -173,7 +177,7 @@ impl Catalog {
             add(&e.meta.collection, |c| &mut c.duplicates);
         }
         for f in &self.failures {
-            add(f.collection, |c| &mut c.failures);
+            add(&f.collection, |c| &mut c.failures);
         }
         out
     }
@@ -415,7 +419,7 @@ impl Library {
                     author: m.author.and_then(|a| clean(&a, AUTHOR_CHARS)),
                     stem,
                     rev: m.rev,
-                    collection: collection.into(),
+                    collection,
                 };
                 let file_as = m.author_file_as.and_then(|a| clean(&a, AUTHOR_CHARS));
                 Some(Known::Book(Arc::new(Entry {

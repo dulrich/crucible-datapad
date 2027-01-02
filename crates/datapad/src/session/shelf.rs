@@ -5,7 +5,7 @@ use crate::net::BrowseErr;
 use crate::sched::Wave;
 use crate::session::{NetCmd, Req, Session};
 use crate::view::View;
-use feeds::models::{BookList, BookListQuery, BookSort, BOOK_LIST_MAX};
+use feeds::models::{BookList, BookListQuery, BookSort, Collection, BOOK_LIST_MAX};
 use ui::{BrowseBody, BrowseInput, BrowseRow, Frame};
 
 /// What the session holds for the online lists.
@@ -31,7 +31,7 @@ impl Browsing {
 }
 
 /// A Browse view of `collection` / `q` from its start, sorted by author.
-pub(super) fn browse_view(collection: Option<String>, q: String, from: View) -> View {
+pub(super) fn browse_view(collection: Option<Collection>, q: String, from: View) -> View {
     View::Browse {
         collection,
         sort: BookSort::Author,

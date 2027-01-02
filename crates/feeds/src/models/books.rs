@@ -1,5 +1,7 @@
 use super::Block;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
+use std::fmt;
+use std::ops::Deref;
 use std::path::Path;
 
 /// The standard FNV-1a 64 offset basis.
@@ -15,15 +17,94 @@ pub fn fnv1a(seed: u64, data: &[u8]) -> u64 {
     h
 }
 
-/// The library's collections; each is a top-level folder of the books dir.
-pub const COLLECTIONS: [&str; 6] = [
-    "standard-ebooks",
-    "kindle",
-    "classics",
-    "series",
-    "biblioteca",
-    "unsorted",
+/// A collection of the library, on the wire and on disk its name. It reads as that name
+/// (`Deref`, `Display`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "String")]
+pub enum Collection {
+    StandardEbooks,
+    Kindle,
+    Classics,
+    Series,
+    Biblioteca,
+    Unsorted,
+    /// A name this build does not know, kept as it is. Empty (the default) in an index stored by
+    /// an older release.
+    Other(String),
+}
+
+/// The known collections, in display order; each is a top-level folder of the books dir.
+pub const COLLECTIONS: [Collection; 6] = [
+    Collection::StandardEbooks,
+    Collection::Kindle,
+    Collection::Classics,
+    Collection::Series,
+    Collection::Biblioteca,
+    Collection::Unsorted,
 ];
+
+impl Collection {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Collection::StandardEbooks => "standard-ebooks",
+            Collection::Kindle => "kindle",
+            Collection::Classics => "classics",
+            Collection::Series => "series",
+            Collection::Biblioteca => "biblioteca",
+            Collection::Unsorted => "unsorted",
+            Collection::Other(name) => name,
+        }
+    }
+
+    /// The one of [`COLLECTIONS`] called `name`.
+    pub fn known(name: &str) -> Option<Collection> {
+        COLLECTIONS.into_iter().find(|c| c.as_str() == name)
+    }
+}
+
+impl Default for Collection {
+    fn default() -> Self {
+        Collection::Other(String::new())
+    }
+}
+
+impl Deref for Collection {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for Collection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl From<String> for Collection {
+    fn from(name: String) -> Self {
+        Collection::known(&name).unwrap_or(Collection::Other(name))
+    }
+}
+
+impl From<&str> for Collection {
+    fn from(name: &str) -> Self {
+        name.to_string().into()
+    }
+}
+
+impl PartialEq<&str> for Collection {
+    fn eq(&self, name: &&str) -> bool {
+        self.as_str() == *name
+    }
+}
+
+impl Serialize for Collection {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self)
+    }
+}
 
 fn short_hash(s: &str) -> String {
     format!("{:016x}", fnv1a(FNV_OFFSET, s.as_bytes()))[..12].to_string()
@@ -37,11 +118,9 @@ pub fn book_id(stem: &str) -> String {
 }
 
 /// The collection folder `rel` lies in, if any, and the path components below it.
-fn split_collection(rel: &str) -> (Option<&'static str>, Vec<&str>) {
+fn split_collection(rel: &str) -> (Option<Collection>, Vec<&str>) {
     let mut parts: Vec<&str> = rel.split('/').collect();
-    let named = COLLECTIONS
-        .into_iter()
-        .find(|c| parts.len() > 1 && parts[0] == *c);
+    let named = Collection::known(parts[0]).filter(|_| parts.len() > 1);
     if named.is_some() {
         parts.remove(0);
     }
@@ -72,12 +151,101 @@ pub fn library_book_id(rel: &str) -> String {
 /// Collection of the library file at `rel`: its top-level folder when that is one of
 /// [`COLLECTIONS`]; else by shape: Calibre-shaped is `biblioteca`, another directory `series`,
 /// a loose file `unsorted`.
-pub fn library_collection(rel: &str) -> &'static str {
+pub fn library_collection(rel: &str) -> Collection {
     match split_collection(rel) {
         (Some(c), _) => c,
-        (None, parts) if calibre_shaped(&parts) => "biblioteca",
-        (None, parts) if parts.len() > 1 => "series",
-        _ => "unsorted",
+        (None, parts) if calibre_shaped(&parts) => Collection::Biblioteca,
+        (None, parts) if parts.len() > 1 => Collection::Series,
+        _ => Collection::Unsorted,
+    }
+}
+
+// ---- the rev-pinned routes ----
+
+/// Check of the ids and revs in a route: 1-32 lowercase hex digits.
+pub fn valid_hex(s: &str) -> bool {
+    (1..=32).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A file of one book rev: `book.json`, `<n>.json` or `img/<n>.pgm` (its `Display` form).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookFile {
+    /// A [`Book`].
+    Manifest,
+    /// A [`BookSection`].
+    Section(u32),
+    Image(u32),
+}
+
+impl BookFile {
+    fn parse(s: &str) -> Option<BookFile> {
+        if s == "book.json" {
+            return Some(BookFile::Manifest);
+        }
+        match s.strip_prefix("img/") {
+            Some(n) => path_number(n.strip_suffix(".pgm")?).map(BookFile::Image),
+            None => path_number(s.strip_suffix(".json")?).map(BookFile::Section),
+        }
+    }
+}
+
+impl fmt::Display for BookFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BookFile::Manifest => f.write_str("book.json"),
+            BookFile::Section(n) => write!(f, "{n}.json"),
+            BookFile::Image(n) => write!(f, "img/{n}.pgm"),
+        }
+    }
+}
+
+/// A number in a path: ASCII digits only (no sign, no leading zero but `0`), as a `u32`. The
+/// list query has its own, laxer grammar ([`QueryParams`]).
+fn path_number(d: &str) -> Option<u32> {
+    let ok =
+        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) && (d == "0" || !d.starts_with('0'));
+    ok.then(|| d.parse().ok()).flatten()
+}
+
+/// `<id>/<rev>/<file>` (its `Display` form), the path of a file under `books/` and the `src` of
+/// an image block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BookPath<'a> {
+    pub id: &'a str,
+    pub rev: &'a str,
+    pub file: BookFile,
+}
+
+impl<'a> BookPath<'a> {
+    /// `None` unless id and rev are [`valid_hex`] and the rest is exactly one [`BookFile`]
+    /// (traversal, encodings and extra segments are not).
+    pub fn parse(path: &'a str) -> Option<BookPath<'a>> {
+        let (id, rest) = path.split_once('/')?;
+        let (rev, file) = rest.split_once('/')?;
+        if !valid_hex(id) || !valid_hex(rev) {
+            return None;
+        }
+        let file = BookFile::parse(file)?;
+        Some(BookPath { id, rev, file })
+    }
+
+    /// The file `path` names, only if it lies in exactly this book and rev.
+    pub fn file_in(id: &str, rev: &str, path: &str) -> Option<BookFile> {
+        let rest = path.strip_prefix(id)?.strip_prefix('/')?;
+        BookFile::parse(rest.strip_prefix(rev)?.strip_prefix('/')?)
+    }
+
+    /// The request path, relative to the exporter root.
+    pub fn route(&self) -> String {
+        format!("books/{self}")
+    }
+}
+
+impl fmt::Display for BookPath<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}/{}", self.id, self.rev, self.file)
     }
 }
 
@@ -104,11 +272,10 @@ pub struct BookIndexEntry {
     pub author: Option<String>,
     /// EPUB file stem (Kindle `title_ASIN`), the join key to the device's `cc.db`.
     pub stem: String,
-    /// Revision of the file's content; every `/books/<id>/<rev>/…` route is pinned to it.
+    /// Revision of the file's content; every [`BookPath`] is pinned to it.
     pub rev: String,
-    /// One of [`COLLECTIONS`]; empty in an index stored by an older release.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub collection: String,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    pub collection: Collection,
 }
 
 /// Most rows in one [`BookList`]; a larger `limit` is clamped to it.
@@ -127,7 +294,7 @@ pub struct BookCollections {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookCollection {
-    pub name: String,
+    pub name: Collection,
     pub books: u32,
 }
 
@@ -178,7 +345,7 @@ impl BookSort {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookListQuery {
     /// One of [`COLLECTIONS`]; `None` = all.
-    pub collection: Option<String>,
+    pub collection: Option<Collection>,
     pub sort: BookSort,
     pub offset: u32,
     /// 1 to [`BOOK_LIST_MAX`].
@@ -219,6 +386,56 @@ impl BookListQuery {
         }
         p
     }
+
+    /// Reads the parameters [`BookListQuery::path`] writes, each of them optional; `Err` says
+    /// what is wrong (a 400).
+    pub fn parse(p: &QueryParams) -> Result<BookListQuery, &'static str> {
+        let collection = match p.get("collection") {
+            None => None,
+            Some(c) => Some(Collection::known(c).ok_or("unknown collection")?),
+        };
+        let sort = match p.get("sort") {
+            None => BookSort::default(),
+            Some(s) => BookSort::parse(s).ok_or("unknown sort")?,
+        };
+        let limit = p.number("limit", BOOK_LIST_MAX)?.min(BOOK_LIST_MAX);
+        if limit == 0 {
+            return Err("limit is 0");
+        }
+        let q = p.get("q").unwrap_or_default().to_string();
+        if q.chars().count() > BOOK_QUERY_CHARS {
+            return Err("q is too long");
+        }
+        Ok(BookListQuery {
+            collection,
+            sort,
+            offset: p.number("offset", 0)?,
+            limit,
+            q,
+        })
+    }
+}
+
+/// The percent-decoded `(name, value)` parameters of a query, in request order.
+pub struct QueryParams(pub Vec<(String, String)>);
+
+impl QueryParams {
+    /// The first parameter called `name`.
+    fn get(&self, name: &str) -> Option<&str> {
+        let found = self.0.iter().find(|(k, _)| k == name);
+        found.map(|(_, v)| v.as_str())
+    }
+
+    /// Decimal digits only, leading zeros allowed; a number past `u32` saturates.
+    fn number(&self, name: &str, default: u32) -> Result<u32, &'static str> {
+        match self.get(name) {
+            None => Ok(default),
+            Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
+                Ok(v.parse().unwrap_or(u32::MAX))
+            }
+            Some(_) => Err("malformed number"),
+        }
+    }
 }
 
 /// Request path of [`BookCollections`], relative to the exporter root.
@@ -229,6 +446,21 @@ pub const BOOK_COLLECTIONS_PATH: &str = "books/collections.json";
 pub fn book_lookup_path(ids: &[&str]) -> String {
     let ids: Vec<String> = ids.iter().map(|id| encode_query(id)).collect();
     format!("books/lookup.json?ids={}", ids.join(","))
+}
+
+/// The ids of a [`book_lookup_path`] query; `Err` says what is wrong (a 400).
+pub fn parse_book_lookup(p: &QueryParams) -> Result<Vec<&str>, &'static str> {
+    let ids: Vec<&str> = match p.get("ids") {
+        None | Some("") => return Err("no ids"),
+        Some(v) => v.split(',').collect(),
+    };
+    if ids.len() > BOOK_LOOKUP_MAX {
+        return Err("too many ids");
+    }
+    if !ids.iter().all(|id| valid_hex(id)) {
+        return Err("invalid id");
+    }
+    Ok(ids)
 }
 
 /// Percent-encodes every byte outside the RFC 3986 unreserved set.
@@ -295,7 +527,7 @@ pub struct Anchor {
     pub char: u32,
 }
 
-/// `GET /books/<id>/<rev>/book.json`.
+/// [`BookFile::Manifest`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Book {
     pub id: String,
@@ -303,7 +535,7 @@ pub struct Book {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
-    /// One entry per `/books/<id>/<rev>/<n>.json`, in reading order.
+    /// One entry per [`BookFile::Section`], in reading order.
     #[serde(default)]
     pub sections: Vec<SectionInfo>,
     #[serde(default)]
@@ -340,7 +572,7 @@ pub struct Note {
     pub blocks: Vec<Block>,
 }
 
-/// `GET /books/<id>/<rev>/<n>.json`. Image `src` is `<id>/<rev>/img/<k>.pgm`.
+/// [`BookFile::Section`]. Image `src` is the [`BookPath`] of a [`BookFile::Image`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BookSection {
     pub index: u32,
@@ -394,6 +626,114 @@ mod tests {
         ] {
             assert_eq!(library_collection(rel), want, "{rel}");
         }
+    }
+
+    #[test]
+    fn a_collection_of_any_name_loads_and_is_stored_as_it_was() {
+        for c in COLLECTIONS {
+            assert_eq!(Collection::from(c.as_str()), c);
+            assert!(!matches!(c, Collection::Other(_)));
+        }
+        let json = r#"{"collections":[{"name":"kindle","books":2},{"name":"Mangas","books":1},{"name":"","books":0}]}"#;
+        let got: BookCollections = serde_json::from_str(json).unwrap();
+        let names: Vec<&Collection> = got.collections.iter().map(|c| &c.name).collect();
+        let want = [
+            Collection::Kindle,
+            Collection::Other("Mangas".into()),
+            Collection::default(),
+        ];
+        assert_eq!(names, want.iter().collect::<Vec<_>>());
+        assert_eq!(serde_json::to_string(&got).unwrap(), json);
+        let json =
+            r#"{"books":[{"id":"a1","title":"T","stem":"s","rev":"r","collection":"Mangas"}]}"#;
+        let got: BookIndex = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&got).unwrap(), json);
+    }
+
+    #[test]
+    fn book_paths_round_trip() {
+        let (id, rev) = ("b0f905b85978", "0123456789abcdef");
+        for (file, name) in [
+            (BookFile::Manifest, "book.json"),
+            (BookFile::Section(0), "0.json"),
+            (BookFile::Section(120), "120.json"),
+            (BookFile::Image(0), "img/0.pgm"),
+            (BookFile::Image(u32::MAX), "img/4294967295.pgm"),
+        ] {
+            let path = BookPath { id, rev, file };
+            let text = path.to_string();
+            assert_eq!(text, format!("{id}/{rev}/{name}"));
+            assert_eq!(path.route(), format!("books/{text}"));
+            assert_eq!(BookPath::parse(&text), Some(path));
+            assert_eq!(BookPath::file_in(id, rev, &text), Some(file));
+            assert_eq!(BookPath::file_in(id, "0123", &text), None);
+        }
+    }
+
+    #[test]
+    fn malformed_book_paths_are_rejected() {
+        let long = format!("{}/1/book.json", "a".repeat(33));
+        for path in [
+            // numbers
+            "a1/b2/00.json",
+            "a1/b2/01.json",
+            "a1/b2/+1.json",
+            "a1/b2/.json",
+            "a1/b2/4294967296.json",
+            "a1/b2/img/07.pgm",
+            "a1/b2/img/x.pgm",
+            "a1/b2/img/1.json",
+            "a1/b2/1.pgm",
+            // ids and revs
+            "A1/b2/book.json",
+            "g1/b2/book.json",
+            "a1/r2/book.json",
+            "../b2/book.json",
+            "/b2/book.json",
+            "a1//book.json",
+            &long,
+            // segments
+            "",
+            "a1",
+            "a1/b2",
+            "a1/b2/",
+            "a1/book.json",
+            "a1/b2/c3/book.json",
+            "a1/b2/book.json/",
+            "a1/b2/1.json/x",
+            "a1/b2/img/1.pgm/x",
+            "a1/b2/img/../1.pgm",
+            "/a1/b2/book.json",
+        ] {
+            assert_eq!(BookPath::parse(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_list_query_reports_its_first_error_in_a_fixed_order() {
+        let long = "x".repeat(BOOK_QUERY_CHARS + 1);
+        let mut params: Vec<(String, String)> = [
+            ("offset", "x"),
+            ("q", &long),
+            ("limit", "0"),
+            ("sort", "rev"),
+            ("collection", "originals"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()))
+        .into();
+        for want in [
+            "unknown collection",
+            "unknown sort",
+            "limit is 0",
+            "q is too long",
+            "malformed number",
+        ] {
+            let p = QueryParams(params.clone());
+            assert_eq!(BookListQuery::parse(&p), Err(want));
+            params.pop();
+        }
+        let p = QueryParams(params);
+        assert_eq!(BookListQuery::parse(&p), Ok(BookListQuery::default()));
     }
 
     #[test]

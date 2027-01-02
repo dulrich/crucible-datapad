@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use feeds::models::{BookIndex, BookIndexEntry};
+use feeds::models::{book_id, BookIndex, BookIndexEntry};
 
 /// One Bookshelf row (WP-5 maps it into ui rows).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,18 +27,18 @@ pub(crate) fn stem(path: &str) -> &str {
 }
 
 /// Join the `cc.db` rows to the exporter index by exact (byte) file stem. A matched row carries the
-/// book id (the first row per book claims it); unmatched rows keep `book: None`. A `biblioteca`
-/// entry never matches (its id is not a stem id: a stock document of the same name is another
-/// book). Index entries with no row are listed with `path: None`. Order: datapad last-read desc
-/// (books with an entry first, `last_read` is book id -> epoch secs), then `p_lastAccess` desc,
-/// then title.
+/// book id (the first row per book claims it); unmatched rows keep `book: None`. An entry whose id
+/// is not its stem's ([`book_id`]), a Calibre-shaped path in any collection, never matches: a stock
+/// document of the same name is another book. Index entries with no row are listed with
+/// `path: None`. Order: datapad last-read desc (books with an entry first, `last_read` is book id
+/// -> epoch secs), then `p_lastAccess` desc, then title.
 pub fn join(
     cc: &[ui::BookEntry],
     index: &BookIndex,
     last_read: &HashMap<String, u64>,
 ) -> Vec<ShelfRow> {
     let mut by_stem: HashMap<&str, &BookIndexEntry> = HashMap::new();
-    for e in index.books.iter().filter(|e| e.collection != "biblioteca") {
+    for e in index.books.iter().filter(|e| e.id == book_id(&e.stem)) {
         by_stem.entry(e.stem.as_str()).or_insert(e);
     }
     let mut claimed: HashSet<&str> = HashSet::new();
@@ -86,6 +86,7 @@ pub fn join(
 mod tests {
     use super::*;
     use crate::books::test_support::idx;
+    use feeds::models::{library_book_id, library_collection};
 
     fn hex(s: &str) -> String {
         s.bytes().map(|b| format!("{b:02x}")).collect()
@@ -121,11 +122,12 @@ mod tests {
             .collect();
         let refs: Vec<(&str, &str, i64, u8)> =
             paths.iter().map(|p| (p.as_str(), "t", 1, 5)).collect();
+        let mut want = stems.map(book_id);
         let index = idx(&[
-            ("i1", "One", stems[0], "r"),
-            ("i2", "Two", stems[1], "r"),
-            ("i3", "Three", stems[2], "r"),
-            ("i4", "Four", stems[3], "r"),
+            (&want[0], "One", stems[0], "r"),
+            (&want[1], "Two", stems[1], "r"),
+            (&want[2], "Three", stems[2], "r"),
+            (&want[3], "Four", stems[3], "r"),
         ]);
         let out = join(&cc(&refs), &index, &HashMap::new());
         assert_eq!(out.len(), 4, "no duplicates: {out:?}");
@@ -134,7 +136,8 @@ mod tests {
         }
         let mut ids: Vec<_> = out.iter().filter_map(|r| r.book.clone()).collect();
         ids.sort();
-        assert_eq!(ids, ["i1", "i2", "i3", "i4"]);
+        want.sort();
+        assert_eq!(ids, want);
         assert_eq!(stem("/a/b/c.d.kfx"), "c.d");
         assert_eq!(stem("/a/.hid"), ".hid");
         assert_eq!(stem("/a/noext"), "noext");
@@ -156,6 +159,33 @@ mod tests {
         );
     }
 
+    /// The join of the stock document `Same_B1` with the library file at `rel`: `(title, has a
+    /// book, has a path)` per row.
+    fn same_stem(rel: &str) -> Vec<(String, bool, bool)> {
+        let c = cc(&[("/mnt/us/documents/Same_B1.kfx", "Stock", 1, 0)]);
+        let mut index = idx(&[(&library_book_id(rel), "Library", "Same_B1", "r")]);
+        index.books[0].collection = library_collection(rel);
+        join(&c, &index, &HashMap::new())
+            .into_iter()
+            .map(|r| (r.title, r.book.is_some(), r.path.is_some()))
+            .collect()
+    }
+
+    #[test]
+    fn a_loose_biblioteca_file_joins_by_its_stem() {
+        let got = same_stem("biblioteca/Same_B1.epub");
+        assert_eq!(got, [("Stock".to_string(), true, true)]);
+    }
+
+    #[test]
+    fn a_calibre_shaped_file_joins_in_no_collection() {
+        for dir in ["", "biblioteca/", "classics/", "kindle/"] {
+            let got = same_stem(&format!("{dir}Ana/Uno (1)/Same_B1.epub"));
+            let want = [("Stock", false, true), ("Library", true, false)];
+            assert_eq!(got, want.map(|(t, b, p)| (t.to_string(), b, p)), "{dir}");
+        }
+    }
+
     #[test]
     fn join_index_only_cc_only_and_order() {
         let c = cc(&[
@@ -163,8 +193,12 @@ mod tests {
             ("/mnt/us/documents/Both_B2.kfx", "Both", 10, 20),
             ("/mnt/us/documents/Zed_B3.kfx", "Zed", 90, 30),
         ]);
-        let index = idx(&[("b", "Both", "Both_B2", "r"), ("o", "Only", "Only_B9", "r")]);
-        let lr = HashMap::from([("b".to_string(), 1000u64)]);
+        let both = book_id("Both_B2");
+        let index = idx(&[
+            (&both, "Both", "Both_B2", "r"),
+            ("o", "Only", "Only_B9", "r"),
+        ]);
+        let lr = HashMap::from([(both, 1000u64)]);
         let out = join(&c, &index, &lr);
         let titles: Vec<&str> = out.iter().map(|r| r.title.as_str()).collect();
         // read first; then last_access desc (Zed 90, Stock 50); index-only (none) last.

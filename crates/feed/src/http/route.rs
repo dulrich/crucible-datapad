@@ -1,8 +1,7 @@
 //! Request-line routing: path -> [`Route`], and the small JSON response helpers.
 
 use super::Response;
-use crate::books::valid_hex;
-use feeds::models::{parse_away_src, parse_image_src, valid_item_id, Orientation};
+use feeds::models::{parse_away_src, parse_image_src, valid_item_id, BookPath, Orientation};
 
 pub(super) const JSON: &str = "application/json";
 pub(super) const PGM: &str = "image/x-portable-graymap";
@@ -49,9 +48,7 @@ pub(super) enum BookRoute<'a> {
     Collections(&'a str),
     List(&'a str),
     Lookup(&'a str),
-    Manifest(&'a str, &'a str),
-    Section(&'a str, &'a str, u32),
-    Image(&'a str, &'a str, u32),
+    File(BookPath<'a>),
 }
 
 /// `/away/*` routes.
@@ -104,34 +101,13 @@ impl<'a> Route<'a> {
     }
 }
 
-/// `<n>` + `ext`: ASCII digits only (no sign, no leading zero but `0`), as a `u32`.
-pub(super) fn route_num(s: &str, ext: &str) -> Option<u32> {
-    let d = s.strip_suffix(ext)?;
-    let ok =
-        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) && (d == "0" || !d.starts_with('0'));
-    ok.then(|| d.parse().ok()).flatten()
-}
-
-/// `/books/` routes: `collections.json`, `list.json`, `lookup.json`, `<id>/<rev>/book.json`, `<id>/<rev>/<n>.json`,
-/// `<id>/<rev>/img/<n>.pgm`; ids and revs are lowercase hex, anything else (traversal,
-/// encodings, extra segments) is `None`.
-pub(super) fn parse_book_route<'a>(rest: &'a str, query: &'a str) -> Option<BookRoute<'a>> {
+/// `/books/` routes: `collections.json`, `list.json`, `lookup.json`, else a [`BookPath`].
+fn parse_book_route<'a>(rest: &'a str, query: &'a str) -> Option<BookRoute<'a>> {
     match rest {
-        "collections.json" => return Some(BookRoute::Collections(query)),
-        "list.json" => return Some(BookRoute::List(query)),
-        "lookup.json" => return Some(BookRoute::Lookup(query)),
-        _ => {}
-    }
-    let seg: Vec<&str> = rest.split('/').collect();
-    let (id, rev) = match seg.as_slice() {
-        [id, rev, ..] if valid_hex(id) && valid_hex(rev) => (*id, *rev),
-        _ => return None,
-    };
-    match seg[2..] {
-        ["book.json"] => Some(BookRoute::Manifest(id, rev)),
-        [n] => route_num(n, ".json").map(|n| BookRoute::Section(id, rev, n)),
-        ["img", n] => route_num(n, ".pgm").map(|n| BookRoute::Image(id, rev, n)),
-        _ => None,
+        "collections.json" => Some(BookRoute::Collections(query)),
+        "list.json" => Some(BookRoute::List(query)),
+        "lookup.json" => Some(BookRoute::Lookup(query)),
+        _ => BookPath::parse(rest).map(BookRoute::File),
     }
 }
 

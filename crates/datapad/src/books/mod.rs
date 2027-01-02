@@ -43,8 +43,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use feeds::cache::{now_secs, write_atomic};
 use feeds::models::{
-    book_lookup_path, valid_item_id, BlockKind, Book, BookCollections, BookIndex, BookIndexEntry,
-    BookSection, BOOK_COLLECTIONS_PATH, BOOK_LOOKUP_MAX,
+    book_lookup_path, valid_item_id, BlockKind, Book, BookCollections, BookFile, BookIndex,
+    BookIndexEntry, BookPath, BookSection, BOOK_COLLECTIONS_PATH, BOOK_LOOKUP_MAX,
 };
 
 use crate::logf;
@@ -80,13 +80,10 @@ pub type Get<'a> = &'a mut dyn FnMut(&str) -> Result<Vec<u8>, GetErr>;
 
 /// `<id>/<rev>/img/<k>.pgm` -> `k`, only for exactly this book's id and rev.
 pub fn image_index(id: &str, rev: &str, src: &str) -> Option<u32> {
-    let rest = src.strip_prefix(id)?.strip_prefix('/')?;
-    let rest = rest.strip_prefix(rev)?.strip_prefix("/img/")?;
-    let n = rest.strip_suffix(".pgm")?;
-    if n.is_empty() || n.len() > 6 || !n.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+    match BookPath::file_in(id, rev, src)? {
+        BookFile::Image(k) => Some(k),
+        BookFile::Manifest | BookFile::Section(_) => None,
     }
-    n.parse().ok()
 }
 
 /// Valid `(src, k)` image pairs of a section (foreign srcs are logged and skipped).
@@ -111,6 +108,7 @@ fn section_images(id: &str, rev: &str, sec: &BookSection) -> Vec<(String, u32)> 
     v
 }
 
+/// Safe as a directory name; the exporter's revs are hex, which is narrower.
 fn valid_rev(rev: &str) -> bool {
     valid_item_id(rev)
 }
@@ -180,6 +178,11 @@ impl BookStore {
         self.book_dir(id).join(rev)
     }
 
+    /// `file` in the complete rev dir; the store mirrors the exporter's paths.
+    fn file_path(&self, id: &str, rev: &str, file: BookFile) -> PathBuf {
+        self.root.join(BookPath { id, rev, file }.to_string())
+    }
+
     fn staging_dir(&self, id: &str, rev: &str) -> PathBuf {
         self.book_dir(id).join(format!(".staging-{rev}"))
     }
@@ -209,7 +212,7 @@ impl BookStore {
             return None;
         }
         let rev = self.current_rev(id)?;
-        let s = std::fs::read_to_string(self.rev_dir(id, &rev).join("book.json")).ok()?;
+        let s = std::fs::read_to_string(self.file_path(id, &rev, BookFile::Manifest)).ok()?;
         let b: Book = serde_json::from_str(&s).ok()?;
         (b.id == id && b.rev == rev).then_some((b, rev))
     }
@@ -219,7 +222,7 @@ impl BookStore {
         if !valid_item_id(id) || !valid_rev(rev) {
             return None;
         }
-        let s = std::fs::read_to_string(self.rev_dir(id, rev).join(format!("{n}.json"))).ok()?;
+        let s = std::fs::read_to_string(self.file_path(id, rev, BookFile::Section(n))).ok()?;
         let sec: BookSection = serde_json::from_str(&s).ok()?;
         (sec.index == n).then_some(sec)
     }
@@ -233,8 +236,7 @@ impl BookStore {
         section_images(id, rev, &sec)
             .into_iter()
             .filter_map(|(src, k)| {
-                let p = self.rev_dir(id, rev).join(format!("img/{k}.pgm"));
-                let bytes = std::fs::read(p).ok()?;
+                let bytes = std::fs::read(self.file_path(id, rev, BookFile::Image(k))).ok()?;
                 ui::parse_pgm(&bytes)?;
                 Some((src, bytes))
             })
@@ -246,7 +248,7 @@ impl BookStore {
         valid_item_id(id)
             && valid_rev(rev)
             && self.current_rev(id).as_deref() == Some(rev)
-            && self.rev_dir(id, rev).join("book.json").is_file()
+            && self.file_path(id, rev, BookFile::Manifest).is_file()
     }
 
     /// Record a use of `id` for the LRU (the main loop's call); logs the `lru.json` write's duration.
@@ -447,14 +449,15 @@ impl BookStore {
                 continue;
             };
             for (src, k) in section_images(id, rev, &sec) {
-                let path = self.rev_dir(id, rev).join(format!("img/{k}.pgm"));
+                let file = BookFile::Image(k);
+                let path = self.file_path(id, rev, file);
                 if path.is_file() {
                     continue;
                 }
                 if stop.load(Ordering::SeqCst) {
                     return false;
                 }
-                let body = match get(&format!("books/{src}")) {
+                let body = match get(&BookPath { id, rev, file }.route()) {
                     Ok(b) if ui::parse_pgm(&b).is_some() => b,
                     Ok(_) => {
                         logf!("books: image {src}: not a PGM");

@@ -102,7 +102,7 @@ impl Catalog {
             collections: counts
                 .filter(|(_, c)| c.served > 0)
                 .map(|(name, c)| BookCollection {
-                    name: name.into(),
+                    name,
                     books: c.served as u32,
                 })
                 .collect(),
@@ -165,7 +165,8 @@ mod tests {
     use crate::books::{Books, Library, Meta};
     use crate::http::Server;
     use feeds::models::{
-        book_lookup_path, BOOK_COLLECTIONS_PATH, BOOK_LIST_MAX, BOOK_LOOKUP_MAX, COLLECTIONS,
+        book_lookup_path, Collection, BOOK_COLLECTIONS_PATH, BOOK_LIST_MAX, BOOK_LOOKUP_MAX,
+        COLLECTIONS,
     };
     use std::path::Path;
 
@@ -232,7 +233,7 @@ mod tests {
         let authors = ["Ana Pérez", "", "Óscar Ruiz", "zed", "\"Q\"", "Łem"];
         (0..200)
             .map(|i| {
-                let c = COLLECTIONS[i % 2];
+                let c = &COLLECTIONS[i % 2];
                 let (t, a) = (titles[i % titles.len()], authors[i % authors.len()]);
                 row(&format!("{c}/b{i}.epub"), &format!("{t} {}", i % 9), a)
             })
@@ -296,7 +297,7 @@ mod tests {
         for sort in [BookSort::Author, BookSort::Title] {
             for (collection, q) in [(None, ""), (Some("kindle"), ""), (Some("kindle"), "e")] {
                 let mut query = BookListQuery {
-                    collection: collection.map(str::to_string),
+                    collection: collection.map(Collection::from),
                     sort,
                     limit: 7,
                     q: q.into(),
@@ -314,7 +315,7 @@ mod tests {
                 let ids: HashSet<&str> = all.iter().map(|b| b.id.as_str()).collect();
                 assert_eq!(ids.len(), all.len(), "a repeated row");
                 let wanted = |b: &BookIndexEntry| {
-                    collection.is_none_or(|c| c == b.collection)
+                    collection.is_none_or(|c| b.collection == c)
                         && (fold_text(&b.title).contains(q)
                             || fold_text(b.author.as_deref().unwrap_or("")).contains(q))
                 };
@@ -367,6 +368,17 @@ mod tests {
         let ids: Vec<&str> = got.books.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, [k2, u]);
         assert_eq!(got.books[1].collection, "unsorted");
+    }
+
+    #[test]
+    fn list_numbers_may_have_leading_zeros() {
+        let rows = ["a", "b", "c", "d"].map(|t| row(&format!("{t}.epub"), t, ""));
+        let (mut s, _) = serve("zeros", &rows);
+        let (status, body) = get(&mut s, "books/list.json?offset=01&limit=0002");
+        assert_eq!(status, 200);
+        let page: BookList = serde_json::from_slice(&body).unwrap();
+        let titles: Vec<&str> = page.books.iter().map(|b| b.title.as_str()).collect();
+        assert_eq!((page.offset, page.total, titles), (1, 4, vec!["b", "c"]));
     }
 
     #[test]

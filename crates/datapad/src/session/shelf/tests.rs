@@ -129,7 +129,7 @@ fn shelf_to_a_book_and_back_keeps_the_rows() {
     std::fs::write(root.join("collections.json"), cached.to_string()).unwrap();
     s.queue_tab = QueueId::Bookshelf;
     tap(s, Target::Queue(QueueId::Bookshelf));
-    let classics = Some("classics".to_string());
+    let classics = Some("classics".into());
     let q = asked(&press(s, Target::Collection(classics.clone())));
     assert_eq!((q.offset, q.limit, q.collection.clone()), (0, 64, classics));
     assert!(s.browsing());

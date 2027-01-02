@@ -80,7 +80,7 @@ pub enum View {
     /// `offset` is the list offset of the top row, `letters` shows the letter page instead of the
     /// rows, and `from` is where `list` returns (the Shelf, or the search it came from).
     Browse {
-        collection: Option<String>,
+        collection: Option<feeds::models::Collection>,
         sort: BookSort,
         q: String,
         offset: u32,

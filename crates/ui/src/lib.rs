@@ -203,7 +203,7 @@ pub enum Target {
     /// The Shelf's `On this Kindle` row.
     LocalBooks,
     /// A Shelf row: a collection of the exporter's books (`None` = all).
-    Collection(Option<String>),
+    Collection(Option<feeds::models::Collection>),
     /// The online list's order segment: 0 author, 1 title.
     Sort(u8),
     /// The online list's `A–Z` button: show or hide the letter page.

@@ -7,7 +7,7 @@ use super::*;
 use crate::controls::{outline_button, seg_control};
 use crate::strip::{strip_heading, top_strip, Slot, Strip, StripLeft};
 use crate::{QueueId, TOP_STRIP_H};
-use feeds::models::BookCollection;
+use feeds::models::{BookCollection, Collection};
 
 /// Side margin of the control row, the letter page and the notice target.
 const SIDE: i32 = 36;
@@ -21,15 +21,15 @@ const LETTER_H: i32 = 100;
 const LETTER_GAP: i32 = 12;
 
 /// The shown name of a collection (an unknown one as it is).
-pub fn collection_label(name: &str) -> &str {
-    match name {
-        "standard-ebooks" => "Standard Ebooks",
-        "kindle" => "Kindle",
-        "classics" => "Classics",
-        "series" => "Series",
-        "biblioteca" => "Biblioteca",
-        "unsorted" => "Unsorted",
-        other => other,
+pub fn collection_label(c: &Collection) -> &str {
+    match c {
+        Collection::StandardEbooks => "Standard Ebooks",
+        Collection::Kindle => "Kindle",
+        Collection::Classics => "Classics",
+        Collection::Series => "Series",
+        Collection::Biblioteca => "Biblioteca",
+        Collection::Unsorted => "Unsorted",
+        Collection::Other(name) => name,
     }
 }
 

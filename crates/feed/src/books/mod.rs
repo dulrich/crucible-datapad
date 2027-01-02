@@ -12,7 +12,9 @@ pub mod zip;
 
 use crate::bundle::{output_dims, probe_bytes, EncodeOpts, ENCODER_VERSION};
 use crate::util::{fnv1a, FNV_OFFSET};
-use feeds::models::{Anchor, Block, BlockKind, Book, BookSection, Note, SectionInfo, TocEntry};
+use feeds::models::{
+    Anchor, Block, BlockKind, Book, BookFile, BookPath, BookSection, Note, SectionInfo, TocEntry,
+};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -44,13 +46,6 @@ pub fn book_rev(digest: u64) -> String {
     h = fnv1a(h, BOOKS_FORMAT.as_bytes());
     h = fnv1a(h, ENCODER_VERSION.as_bytes());
     format!("{h:016x}")
-}
-
-/// Route-segment check for ids and revs: 1-32 lowercase hex digits.
-pub fn valid_hex(s: &str) -> bool {
-    (1..=32).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Parse diagnostics (probe-books, the corpus gate).
@@ -191,7 +186,8 @@ fn place_image(
         images.push(member);
         images.len() - 1
     });
-    b.src = Some(format!("{id}/{rev}/img/{n}.pgm"));
+    let file = BookFile::Image(n as u32);
+    b.src = Some(BookPath { id, rev, file }.to_string());
     (b.w, b.h) = (Some(w), Some(h));
     true
 }
