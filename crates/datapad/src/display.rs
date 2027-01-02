@@ -38,6 +38,17 @@ pub struct Timing {
     pub fence: Duration,
 }
 
+/// Whether a submission waits on its own marker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// Under `all`, or when the update is `Full` (which makes it critical).
+    Routine,
+    /// Under either policy; a whole-frame draw also drains everything unresolved before its present.
+    Critical,
+    /// Under neither policy: the touch-down highlight.
+    Never,
+}
+
 /// Positive-area overlap (touching edges do not intersect).
 fn intersects(a: Rect, b: Rect) -> bool {
     let (ax1, ay1) = (a.x as i64 + a.w as i64, a.y as i64 + a.h as i64);
@@ -138,7 +149,7 @@ impl<S: Screen> Display<S> {
         wf: Waveform,
         mode: UpdateMode,
     ) -> Timing {
-        self.submit(surface, rect, wf, mode, false)
+        self.submit(surface, rect, wf, mode, Wait::Routine)
     }
 
     /// A critical update (first paint, away, overlay, page turn): always waits on its own marker.
@@ -149,19 +160,24 @@ impl<S: Screen> Display<S> {
         wf: Waveform,
         mode: UpdateMode,
     ) -> Timing {
-        self.submit(surface, rect, wf, mode, true)
+        self.submit(surface, rect, wf, mode, Wait::Critical)
     }
 
+    /// The one submit path: fence the intersecting in-flight updates, present, send, then wait as `own` says.
     fn submit(
         &mut self,
         surface: &screen::Surface,
         rect: Rect,
         wf: Waveform,
         mode: UpdateMode,
-        critical: bool,
+        own: Wait,
     ) -> Timing {
-        let critical = critical || mode == UpdateMode::Full;
-        let wait = critical || self.policy == WaitPolicy::All;
+        let critical = match own {
+            Wait::Routine => mode == UpdateMode::Full,
+            Wait::Critical => true,
+            Wait::Never => false,
+        };
+        let wait = critical || (own == Wait::Routine && self.policy == WaitPolicy::All);
         let mut t = Timing::default();
         let phys = self.physical(rect);
         // A critical whole-frame draw drains every unresolved entry before its present.
@@ -192,7 +208,14 @@ impl<S: Screen> Display<S> {
                 self.unresolved.retain(|e| e.marker != m);
             }
             Ok(None) => {}
-            Err(e) => logf!("display update {rect:?} {wf:?}: {e}"),
+            Err(e) => {
+                let what = if own == Wait::Never {
+                    "flash"
+                } else {
+                    "update"
+                };
+                logf!("display {what} {rect:?} {wf:?}: {e}");
+            }
         }
         t
     }
@@ -200,22 +223,8 @@ impl<S: Screen> Display<S> {
     /// Present and submit without waiting on the marker (the touch-down highlight). Fences
     /// intersecting in-flight updates first; returns the fence wait time.
     pub fn flash(&mut self, surface: &screen::Surface, rect: Rect, wf: Waveform) -> Duration {
-        let phys = self.physical(rect);
-        let fence = self.fence(phys, false);
-        let m = self.next_marker();
-        let r = self
-            .fb
-            .present(surface, rect)
-            .and_then(|_| self.fb.send_update(rect, wf, UpdateMode::Partial, m));
-        match r {
-            Ok(_) => self.unresolved.push(InFlight {
-                marker: m,
-                rect: phys,
-                wf,
-            }),
-            Err(e) => logf!("display flash {rect:?} {wf:?}: {e}"),
-        }
-        fence
+        self.submit(surface, rect, wf, UpdateMode::Partial, Wait::Never)
+            .fence
     }
 
     /// The whole frame in one update.

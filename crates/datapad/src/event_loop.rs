@@ -1,9 +1,9 @@
 //! The session loop: input threads, the thin event loop (receive, coalesce, heartbeat, timers,
 //! dispatch to [`Session`] handlers) and the one applier of their draw requests.
 
-use std::cell::Cell;
 use std::fs::File;
 use std::io::Read;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -364,10 +364,8 @@ fn usb_line(msg: &str) {
 /// How long the USB exit waits for the net worker before it gives up and exits anyway.
 const USB_JOIN_BOUND: Duration = Duration::from_secs(3);
 
-/// The USB hand-back: marker first (from then on nothing under `/mnt/us` is written, in either
-/// process), then a bounded net shutdown that never leaves a window's Wi-Fi on; the caller returns the
-/// normal exit code so `run()` restores and `finish()`es.
-fn usb_hand_back(s: &mut Session, net: &mut NetHandle) -> i32 {
+/// The USB hand-back's own order, after the display drain of [`Live::end`]: the effects close, the state save, the marker (from then on nothing under `/mnt/us` is written, in either process), then a bounded net shutdown that never leaves a window's Wi-Fi on. Every other exit saves the state before the effects close, writes no marker and joins the net worker unbounded.
+fn usb_hand_back(s: &mut Session, net: &mut NetHandle) {
     // The light worker stops before the marker and the restore (it writes nothing under `/mnt/us`).
     s.fx.close();
     // The open item's page goes into state.json before the marker (nothing writes after it).
@@ -383,16 +381,18 @@ fn usb_hand_back(s: &mut Session, net: &mut NetHandle) -> i32 {
         s.ops.as_mut(),
         &usb_line,
     );
-    0
 }
 
-/// Every normal exit path drains the display first (before `on_exit`, the effects close, the USB
-/// marker and the net drop), so `logf!` is still allowed here.
-fn exit_drain(disp: &mut Display) {
-    let n = disp.drain(display::WAIT);
-    if n > 0 {
-        logf!("display: exit drain expired, {n} unresolved");
-    }
+/// Why the loop ended; [`Live::end`] runs the steps of each.
+enum End {
+    /// The corner hold, `Exit Datapad` or a signal.
+    Leave,
+    /// A USB link edge under `usb.mode` `handback`.
+    UsbPlug,
+    /// The dashboard's USB button.
+    UsbButton,
+    /// A stock-reader book (raw path).
+    Book(String),
 }
 
 /// The device session: [`setup`], then [`run_loop`] until an exit path returns.
@@ -402,14 +402,57 @@ pub fn session(cfg: Config, disp: Display, state: State, light_ok: bool) -> (i32
 
 /// What [`setup`] hands the loop: the session, its display, the net worker (dropped, cancel +
 /// join so Wi-Fi is restored, on every return from the loop, before run() calls finish()), the
-/// event receiver, the recogniser and the session's start instant.
+/// event receiver, the recogniser and the session's start instant. Fields drop in this order: the net worker is joined before the display and the session go.
 struct Live {
-    s: Session,
-    disp: Display,
-    net: NetHandle,
     rx: mpsc::Receiver<(Instant, Event)>,
+    net: NetHandle,
+    disp: Display,
+    s: Session,
     rec: Recogniser,
     t0: Instant,
+    /// Each contact's touch-down instant, whichever receive path saw its down.
+    clock: DownClock,
+    last_beat: Instant,
+    last_tick: Option<Instant>,
+    input_alive: bool,
+    /// Set aside by the input drain, processed before the next receive.
+    held: Option<(Instant, Event)>,
+    sleeper: Suspender,
+    /// The suspend point drains the display at most once per latest submission while away.
+    drained_at: Option<u32>,
+}
+
+impl Live {
+    /// The shutdown order of every exit: the display drain first, then the state save and the effects close (the USB hand-back keeps its own order, [`usb_hand_back`]); `run()` restores after it. The net worker is joined when `self` drops, on a book open before the last log line.
+    fn end(mut self, how: End) -> (i32, After) {
+        // Before the USB marker, so `logf!` is still allowed here.
+        let n = self.disp.drain(display::WAIT);
+        if n > 0 {
+            logf!("display: exit drain expired, {n} unresolved");
+        }
+        let after = match how {
+            End::Leave => After::None,
+            End::Book(path) => After::OpenBook(path),
+            End::UsbPlug => {
+                usb_hand_back(&mut self.s, &mut self.net);
+                return (0, After::None);
+            }
+            End::UsbButton => {
+                usb_line("usb button: hand-back and relaunch");
+                usb_hand_back(&mut self.s, &mut self.net);
+                return (0, After::UsbRelaunch);
+            }
+        };
+        self.s.on_exit();
+        self.s.fx.close();
+        if let Some(path) = after.book() {
+            // The open happens in run() after finish(); the net worker joins here first.
+            logf!("bookshelf: ending the session to open {path}; joining the net worker");
+            drop(self.net);
+            logf!("bookshelf: net worker joined");
+        }
+        (0, after)
+    }
 }
 
 /// Start the input, power key, uevent, net, effects and shelf sources, build the session and draw
@@ -507,75 +550,114 @@ fn setup(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> Live {
         logf!("first paint (cached): {} ms", t0.elapsed().as_millis());
     }
     Live {
+        sleeper: Suspender::new(s.suspend_enabled()),
         s,
         disp,
         net,
         rx,
         rec,
         t0,
+        clock: DownClock::default(),
+        last_beat: Instant::now(),
+        last_tick: None,
+        input_alive: true,
+        held: None,
+        drained_at: None,
     }
 }
 
-/// The event loop: one event per iteration (a held one first, else a receive), one dispatch over
-/// it, then the highlight clear, the heartbeat, the tick and the suspend point.
-fn run_loop(live: Live) -> (i32, After) {
-    let Live {
-        mut s,
-        mut disp,
-        mut net,
-        rx,
-        mut rec,
-        t0,
-    } = live;
-    let ms = |t: Instant| t.duration_since(t0).as_millis() as u64;
-    let secs = |t: Instant| t.duration_since(t0).as_secs_f64();
-    // Each contact's touch-down instant, whichever receive path saw its down.
-    let clock: Cell<DownClock> = Cell::new(DownClock::default());
-    let feed = |g: Option<&Gesture>, at: Instant, contact: bool| {
-        let mut c = clock.get();
-        let d = c.feed(g, at, contact);
-        clock.set(c);
-        d
-    };
-    let drained = |g: Option<&Gesture>, at: Instant, contact: bool, held: bool| {
-        let mut c = clock.get();
-        c.drained(g, at, contact, held);
-        clock.set(c);
-    };
-    let mut last_beat = Instant::now();
-    let mut last_tick: Option<Instant> = None;
-    let mut input_alive = true;
-    // Set aside by the input drain, processed before the next receive.
-    let mut held: Option<(Instant, Event)> = None;
-    let mut sleeper = Suspender::new(s.suspend_enabled());
-    // The suspend point drains the display at most once per latest submission while away.
-    let mut drained_at: Option<u32> = None;
+/// The event loop: turns until a signal or a turn ends it, then the one shutdown.
+fn run_loop(mut live: Live) -> (i32, After) {
     loop {
         if STOP.load(Ordering::SeqCst) {
             logf!("signal received, exiting");
-            exit_drain(&mut disp);
-            s.on_exit();
-            s.fx.close();
-            return (0, After::None);
+            return live.end(End::Leave);
         }
-        let timeout = if rec.is_down() {
+        if let ControlFlow::Break(how) = live.turn() {
+            return live.end(how);
+        }
+    }
+}
+
+/// What one event came to.
+struct Seen {
+    /// The instant of the touch or gesture, else the start of the turn.
+    ev_at: Instant,
+    /// The turn's wall clock.
+    now: u64,
+    gesture: Option<Gesture>,
+    /// The touch-down instant of a tap or swipe.
+    g_down: Option<Instant>,
+    /// A fresh power press was handled.
+    power: bool,
+}
+
+/// Milliseconds from the session start, the recogniser's clock.
+fn ms(t0: Instant, t: Instant) -> u64 {
+    t.duration_since(t0).as_millis() as u64
+}
+
+impl Live {
+    /// One turn: one event (a held one first, else a receive), one dispatch over it, then the
+    /// highlight clear, the heartbeat, the tick and the suspend point.
+    fn turn(&mut self) -> ControlFlow<End> {
+        let start = Instant::now();
+        let (ev, timed_out) = self.receive();
+        let seen = self.on_event(ev, start)?;
+        self.on_gesture(&seen)?;
+        if let Some(r) = self.s.highlighted.filter(|_| !self.rec.is_down()) {
+            // No redraw replaced the highlight (drag, or a tap that changed nothing): clear it.
+            if let Some(f) = &self.s.frame {
+                let (w, m) = self.s.policy.highlight_clear();
+                self.disp.update(&f.surface, r, w, m);
+            }
+            self.s.highlighted = None;
+        }
+        let acted = seen.gesture.is_some() || seen.power;
+        if self.last_beat.elapsed() >= HEARTBEAT_EVERY {
+            beat();
+            self.last_beat = Instant::now();
+        }
+        if self
+            .last_tick
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+            && !acted
+        {
+            return ControlFlow::Continue(());
+        }
+        self.last_tick = Some(Instant::now());
+        self.tick(seen.now);
+        self.suspend_point(timed_out && !acted);
+        ControlFlow::Continue(())
+    }
+
+    fn apply(&mut self, req: Req) -> Shown {
+        apply(&mut self.s, &mut self.disp, &self.net, req)
+    }
+
+    fn note_input(&mut self, t: Instant) {
+        self.s.note_input(t.duration_since(self.t0).as_secs_f64());
+    }
+
+    /// The next event, and whether the receive timed out with nothing pending: the only state the
+    /// suspend point accepts.
+    fn receive(&mut self) -> (Option<(Instant, Event)>, bool) {
+        let timeout = if self.rec.is_down() {
             Duration::from_millis(50)
         } else {
             Duration::from_millis(500)
         };
-        let mut ev_at = Instant::now();
-        // The receive timed out with nothing pending: the only state the suspend point accepts.
         let mut timed_out = false;
         // A held event's idle reset was taken when the drain set it aside.
-        let ev = if let Some(h) = held.take() {
+        let ev = if let Some(h) = self.held.take() {
             Some(h)
-        } else if input_alive {
-            match rx.recv_timeout(timeout) {
+        } else if self.input_alive {
+            match self.rx.recv_timeout(timeout) {
                 Ok((t, e)) => {
                     // Any touch resets the idle clock (contact down and the exit hold included), as
                     // does a power press.
                     if matches!(e, Event::Touch(_) | Event::Power) {
-                        s.note_input(secs(t));
+                        self.note_input(t);
                     }
                     Some((t, e))
                 }
@@ -585,7 +667,7 @@ fn run_loop(live: Live) -> (i32, After) {
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     logf!("input threads ended; exit only via signal or watchdog");
-                    input_alive = false;
+                    self.input_alive = false;
                     None
                 }
             }
@@ -593,6 +675,15 @@ fn run_loop(live: Live) -> (i32, After) {
             std::thread::sleep(timeout);
             None
         };
+        (ev, timed_out)
+    }
+
+    /// Dispatch one event and take the gesture it completed (or the exit hold that ran out).
+    fn on_event(
+        &mut self,
+        ev: Option<(Instant, Event)>,
+        mut ev_at: Instant,
+    ) -> ControlFlow<End, Seen> {
         let mut now = now_secs();
         let mut gesture = None;
         let mut power = false;
@@ -604,7 +695,7 @@ fn run_loop(live: Live) -> (i32, After) {
             None => {}
             Some((t, Event::Touch(raw))) => {
                 ev_at = t;
-                gesture = rec.event(raw, ms(t));
+                gesture = self.rec.event(raw, ms(self.t0, t));
             }
             Some((t, Event::Gesture(g))) => {
                 ev_at = t;
@@ -612,26 +703,23 @@ fn run_loop(live: Live) -> (i32, After) {
             }
             // Staleness is judged with the press's own instant (a held press keeps it).
             Some((t, Event::Power)) => {
-                power = fresh_power(&s, t);
+                power = fresh_power(&self.s, t);
                 if power {
-                    let req = s.on_power(now);
-                    apply(&mut s, &mut disp, &net, req);
+                    let req = self.s.on_power(now);
+                    self.apply(req);
                 }
             }
             // Returns here, before the tick and the suspend point, so it also pre-empts a re-suspend.
             Some((_, Event::UsbLink(online))) => {
                 // Logged before the hand-back return, so a recurrence of the button question leaves evidence.
                 logf!("usb: udc {}", if online { "online" } else { "offline" });
-                match usb::edge_action(s.cfg.usb, online) {
-                    usb::EdgeAction::HandBack => {
-                        exit_drain(&mut disp);
-                        return (usb_hand_back(&mut s, &mut net), After::None);
-                    }
+                match usb::edge_action(self.s.cfg.usb, online) {
+                    usb::EdgeAction::HandBack => return ControlFlow::Break(End::UsbPlug),
                     usb::EdgeAction::Ignore => {}
                     usb::EdgeAction::SetLink(l) => {
                         usb::set_link(l);
                         usb_line(&format!("usb link: {l:?}"));
-                        if matches!(s.view, View::Dashboard) && !s.light.away() {
+                        if matches!(self.s.view, View::Dashboard) && !self.s.light.away() {
                             let req = Req {
                                 draws: vec![Draw::Whole {
                                     wave: Wave::Nav,
@@ -640,7 +728,7 @@ fn run_loop(live: Live) -> (i32, After) {
                                 }],
                                 ..Req::default()
                             };
-                            apply(&mut s, &mut disp, &net, req);
+                            self.apply(req);
                         }
                     }
                 }
@@ -652,40 +740,52 @@ fn run_loop(live: Live) -> (i32, After) {
                     "power: charger {}",
                     if present { "present" } else { "absent" }
                 );
-                let req = s.on_power_source(present, now, t0.elapsed().as_secs_f64());
-                apply(&mut s, &mut disp, &net, req);
+                let req = self
+                    .s
+                    .on_power_source(present, now, self.t0.elapsed().as_secs_f64());
+                self.apply(req);
             }
-            Some((_, Event::Fx(d))) => s.on_fx(d),
+            Some((_, Event::Fx(d))) => self.s.on_fx(d),
             Some((_, Event::Shelf(r))) => {
-                let req = s.on_shelf(r);
-                apply(&mut s, &mut disp, &net, req);
+                let req = self.s.on_shelf(r);
+                self.apply(req);
             }
             Some((_, Event::Net(d))) => {
-                let req = s.on_net(d);
-                apply(&mut s, &mut disp, &net, req);
+                let req = self.s.on_net(d);
+                self.apply(req);
             }
         }
         // Every iteration without a gesture polls, whatever its event, so the exit hold fires
         // under non-touch traffic.
-        let gesture = gesture.or_else(|| rec.poll(ms(hold_clock)));
+        let gesture = gesture.or_else(|| self.rec.poll(ms(self.t0, hold_clock)));
         // Fed before the away arm, so a down made while away is kept for its release.
-        let g_down = feed(gesture.as_ref(), ev_at, rec.is_down());
-        match gesture {
+        let g_down = self.clock.feed(gesture.as_ref(), ev_at, self.rec.is_down());
+        ControlFlow::Continue(Seen {
+            ev_at,
+            now,
+            gesture,
+            g_down,
+            power,
+        })
+    }
+
+    /// Act on the turn's gesture. An exit is returned before its request is applied.
+    fn on_gesture(&mut self, seen: &Seen) -> ControlFlow<End> {
+        let &Seen { ev_at, now, .. } = seen;
+        match seen.gesture {
             // The top-left exit zone stays live while away: it is the safety hatch.
             Some(Gesture::Exit) => {
                 logf!("exit gesture");
-                exit_drain(&mut disp);
-                s.on_exit();
-                s.fx.close();
-                return (0, After::None);
+                return ControlFlow::Break(End::Leave);
             }
-            Some(g) if s.light.away() => logf!("away: ignoring {g:?}"),
+            Some(g) if self.s.light.away() => logf!("away: ignoring {g:?}"),
             Some(Gesture::Down(x, y)) => {
-                let req = s.on_down(x, y, ev_at);
-                apply(&mut s, &mut disp, &net, req);
+                let req = self.s.on_down(x, y, ev_at);
+                self.apply(req);
             }
             Some(g @ (Gesture::Tap(..) | Gesture::Swipe(_))) => {
-                let t_down = g_down.unwrap_or(ev_at);
+                let s = &mut self.s;
+                let t_down = seen.g_down.unwrap_or(ev_at);
                 // A swipe maps to a page turn and never activates the target under its start;
                 // like a tap it abandons a pending uncached open.
                 let (x, y) = match g {
@@ -708,16 +808,16 @@ fn run_loop(live: Live) -> (i32, After) {
                 let req = s.on_tap_at(target.as_ref(), in_tab, t_down, now, |s, first| {
                     let d = coalesce::drain(
                         first,
-                        || rx.try_recv().ok(),
+                        || self.rx.try_recv().ok(),
                         |(at, item)| {
                             if matches!(item, Event::Touch(_) | Event::Power) {
                                 drained_input = Some(at);
                             }
                             let Event::Touch(ev) = item else {
-                                held = Some((at, item));
+                                self.held = Some((at, item));
                                 return coalesce::Step::Barrier(());
                             };
-                            let g = rec.event(ev, ms(at));
+                            let g = self.rec.event(ev, ms(self.t0, at));
                             let step = drain_step(
                                 &s.view,
                                 s.frame.as_ref(),
@@ -725,10 +825,11 @@ fn run_loop(live: Live) -> (i32, After) {
                                 s.gate.turn_quiet(),
                                 g,
                                 at,
-                                |g| held = Some((at, Event::Gesture(g))),
+                                |g| self.held = Some((at, Event::Gesture(g))),
                             );
                             let barrier = matches!(step, coalesce::Step::Barrier(()));
-                            drained(g.as_ref(), at, rec.is_down(), barrier);
+                            self.clock
+                                .drained(g.as_ref(), at, self.rec.is_down(), barrier);
                             if matches!(step, coalesce::Step::Key(_)) {
                                 last_key = Some(at);
                             }
@@ -739,45 +840,25 @@ fn run_loop(live: Live) -> (i32, After) {
                     d
                 });
                 if let Some(at) = drained_input {
-                    s.note_input(secs(at));
+                    self.note_input(at);
                 }
-                if s.orientation != orientation {
-                    rec.set_orientation(s.orientation);
+                if self.s.orientation != orientation {
+                    self.rec.set_orientation(self.s.orientation);
                 }
-                match std::mem::take(&mut s.after) {
+                match std::mem::take(&mut self.s.after) {
                     After::None => {}
-                    After::Exit => {
-                        exit_drain(&mut disp);
-                        s.on_exit();
-                        s.fx.close();
-                        return (0, After::None);
-                    }
-                    After::UsbRelaunch => {
-                        exit_drain(&mut disp);
-                        usb_line("usb button: hand-back and relaunch");
-                        return (usb_hand_back(&mut s, &mut net), After::UsbRelaunch);
-                    }
-                    After::OpenBook(path) => {
-                        exit_drain(&mut disp);
-                        s.on_exit();
-                        s.fx.close();
-                        // The open happens in run() after finish(); the net worker joins here first.
-                        logf!(
-                            "bookshelf: ending the session to open {path}; joining the net worker"
-                        );
-                        drop(net);
-                        logf!("bookshelf: net worker joined");
-                        return (0, After::OpenBook(path));
-                    }
+                    After::Exit => return ControlFlow::Break(End::Leave),
+                    After::UsbRelaunch => return ControlFlow::Break(End::UsbButton),
+                    After::OpenBook(path) => return ControlFlow::Break(End::Book(path)),
                 }
-                let shown = apply(&mut s, &mut disp, &net, req);
+                let shown = self.apply(req);
                 if last_key.is_some() {
                     // The triggering key's touch-down highlight: a drained down may leave the
-                    // recogniser down, so the loop's clear below would skip it; clear it here.
-                    if let Some(r) = s.highlighted.take() {
-                        if let Some(f) = &s.frame {
-                            let (w, m) = s.policy.highlight_clear();
-                            disp.update(&f.surface, r, w, m);
+                    // recogniser down, so the clear in `turn` would skip it; clear it here.
+                    if let Some(r) = self.s.highlighted.take() {
+                        if let Some(f) = &self.s.frame {
+                            let (w, m) = self.s.policy.highlight_clear();
+                            self.disp.update(&f.surface, r, w, m);
                         }
                     }
                 }
@@ -788,78 +869,76 @@ fn run_loop(live: Live) -> (i32, After) {
                     ms_since(t_down, shown.rendered),
                     ms_since(t_down, shown.timing.submitted),
                     ms_since(t_down, shown.timing.complete),
-                    ms(ev_at),
+                    ms(self.t0, ev_at),
                     ms_since(ev_at, Some(handler_start)),
                     shown.timing.fence.as_millis(),
-                    ms(last_key.unwrap_or(ev_at)),
+                    ms(self.t0, last_key.unwrap_or(ev_at)),
                 );
             }
             None => {}
         }
-        if let Some(r) = s.highlighted.filter(|_| !rec.is_down()) {
-            // No redraw replaced the highlight (drag, or a tap that changed nothing): clear it.
-            if let Some(f) = &s.frame {
-                let (w, m) = s.policy.highlight_clear();
-                disp.update(&f.surface, r, w, m);
-            }
-            s.highlighted = None;
-        }
-        if last_beat.elapsed() >= HEARTBEAT_EVERY {
-            beat();
-            last_beat = Instant::now();
-        }
-        if last_tick.is_some_and(|t| t.elapsed() < Duration::from_secs(1))
-            && gesture.is_none()
-            && !power
-        {
-            continue;
-        }
-        last_tick = Some(Instant::now());
-        let req = s.on_tick(now, t0.elapsed().as_secs_f64());
-        apply(&mut s, &mut disp, &net, req);
-        // The suspend point (after the tick, so a due away-mode tick has been applied). A new `Event`
-        // variant (e.g. a USB plug) arriving after a resume pre-empts the re-suspend: the receive
-        // then does not time out.
+        ControlFlow::Continue(())
+    }
+
+    /// The tick, then the retry of an incomplete away draw.
+    fn tick(&mut self, now: u64) {
+        let req = self.s.on_tick(now, self.t0.elapsed().as_secs_f64());
+        self.apply(req);
         // An incomplete away draw is retried once per iteration (while still away).
-        if let Some(d) = s.away_pending.take() {
-            if s.light.away() {
+        if let Some(d) = self.s.away_pending.take() {
+            if self.s.light.away() {
                 let req = Req {
                     draws: vec![d],
                     ..Req::default()
                 };
-                apply(&mut s, &mut disp, &net, req);
+                self.apply(req);
             }
         }
-        sleeper.set_enabled(s.suspend_enabled());
+    }
+
+    /// The suspend point (after the tick, so a due away-mode tick has been applied). A new `Event`
+    /// variant (e.g. a USB plug) arriving after a resume pre-empts the re-suspend: the receive
+    /// then does not time out.
+    /// `quiet`: the receive timed out and the turn did nothing.
+    fn suspend_point(&mut self, quiet: bool) {
+        self.sleeper.set_enabled(self.s.suspend_enabled());
         // Away entry (and so its grace) counts from a completed away draw.
-        if s.away_pending.is_none()
-            && sleeper.track(s.light.away(), Instant::now(), now_secs(), s.battery)
+        if self.s.away_pending.is_none()
+            && self.sleeper.track(
+                self.s.light.away(),
+                Instant::now(),
+                now_secs(),
+                self.s.battery,
+            )
         {
-            s.request_battery();
+            self.s.request_battery();
         }
-        let quiet = timed_out && held.is_none() && !rec.is_down() && gesture.is_none() && !power;
-        if !s.light.away() {
-            drained_at = None;
+        let quiet = quiet && self.held.is_none() && !self.rec.is_down();
+        if !self.s.light.away() {
+            self.drained_at = None;
         } else if quiet
-            && s.away_pending.is_none()
-            && !disp.settled()
-            && drained_at != Some(disp.last_marker())
+            && self.s.away_pending.is_none()
+            && !self.disp.settled()
+            && self.drained_at != Some(self.disp.last_marker())
         {
             // Delay suspend until the display settles, not refuse it forever.
-            drained_at = Some(disp.last_marker());
-            let n = disp.drain(display::WAIT);
+            self.drained_at = Some(self.disp.last_marker());
+            let n = self.disp.drain(display::WAIT);
             if n > 0 {
                 logf!("display: away drain expired, {n} unresolved");
             }
         }
         let idle = Idle {
             quiet,
-            net: net.idle(),
-            light: s.fx.light_idle(),
-            display: s.away_pending.is_none() && disp.settled(),
+            net: self.net.idle(),
+            light: self.s.fx.light_idle(),
+            display: self.s.away_pending.is_none() && self.disp.settled(),
         };
-        if sleeper.step(s.ops.as_mut(), idle, Instant::now(), &now_secs, &beat) {
-            last_beat = Instant::now();
+        if self
+            .sleeper
+            .step(self.s.ops.as_mut(), idle, Instant::now(), &now_secs, &beat)
+        {
+            self.last_beat = Instant::now();
         }
     }
 }
