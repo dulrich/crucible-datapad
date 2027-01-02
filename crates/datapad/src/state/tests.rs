@@ -577,3 +577,27 @@ fn rotation_round_trips_and_a_016_file_is_unchanged() {
     let s = State::parse(bad).unwrap();
     assert_eq!((s.light, s.rotation), (2, Rotation::default()));
 }
+
+#[test]
+fn an_array_shaped_file_loads_by_position() {
+    let st = State::parse(r#"["landscape",2,7,"mixed",null,{"n":4,"q":1},2,"x",15]"#).unwrap();
+    assert_eq!(
+        st,
+        State {
+            orientation: Orientation::Landscape,
+            light: 2,
+            away_next: 7,
+            away_mode: Some(AwayMode::Mixed),
+            rotation: Rotation {
+                quote_cursor: None,
+                mixed_share: Some(MixedShare { n: 4, q: 1 }),
+            },
+            prefs: Prefs {
+                reader_size: Some(2),
+                refresh_min: Some(15),
+                ..Prefs::default()
+            },
+        }
+    );
+    assert_eq!(State::parse(r#"["portrait"]"#), None);
+}

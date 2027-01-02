@@ -298,12 +298,7 @@ pub fn load_content(
     }
     let eff = mode.resolve(next);
     let mixed = mode == AwayMode::Mixed;
-    let Some(index) = cache
-        .read::<AwayIndex>(K_AWAY)
-        .ok()
-        .flatten()
-        .map(|c| c.value)
-    else {
+    let Some(index) = cache.value::<AwayIndex>(K_AWAY) else {
         logf!("away: {mode:?} mode, no cached index; showing none");
         if mixed {
             out.rotation.mixed_share = Some(rot.share().record(false));

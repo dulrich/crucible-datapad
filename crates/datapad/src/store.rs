@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use feeds::cache::{now_secs, Cache};
-use feeds::http::HttpError;
+use feeds::http::{HttpError, Response};
 pub use feeds::models::item_key;
 use feeds::models::{
     parse_image_src, valid_item_id, AwayIndex, Block, BlockKind, BookIndexEntry, BookList,
@@ -66,6 +66,45 @@ pub fn jobs(cfg: &Config, mode: AwayMode, today: &str) -> Vec<(String, String, O
     v
 }
 
+/// Where one GET goes.
+#[derive(Clone, Copy)]
+pub struct Source<'a> {
+    pub url: &'a str,
+    pub bearer: Option<&'a str>,
+    pub timeout: Duration,
+}
+
+/// How [`fetch_to`] names a fetch in the log.
+pub enum What<'a> {
+    /// A cache key (the URL is logged on a failure only).
+    Feed(&'a str),
+    /// A kind of image, named by its URL.
+    Image(&'a str),
+}
+
+/// The one fetch of a file: GET, then `keep` validates the response and writes it; the result is logged. `true` = written.
+pub fn fetch_to(
+    http: &mut Transport,
+    from: Source,
+    stop: &AtomicBool,
+    what: What,
+    keep: impl FnOnce(&Response) -> Result<(), String>,
+) -> bool {
+    let url = from.url;
+    let r = http
+        .get(url, from.timeout, from.bearer, stop)
+        .map_err(|e| e.to_string())
+        .and_then(|resp| keep(&resp));
+    match (&what, &r) {
+        (What::Feed(key), Ok(())) => logf!("fetch {key}: ok"),
+        (What::Feed(key), Err(e)) => logf!("fetch {key} ({url}): {e}"),
+        (What::Image(kind), Ok(())) => logf!("{kind} {url}: ok"),
+        (What::Image(kind), Err(e)) => logf!("{kind} {url}: {e}"),
+    }
+    beat();
+    r.is_ok()
+}
+
 fn fetch_into(
     http: &mut Transport,
     cache: &Cache,
@@ -74,18 +113,15 @@ fn fetch_into(
     bearer: Option<&str>,
     stop: &AtomicBool,
 ) -> bool {
-    let r = http
-        .get(url, FETCH_TIMEOUT, bearer, stop)
-        .map_err(|e| e.to_string())
-        .and_then(|resp| resp.text().map(str::to_string).map_err(|e| e.to_string()))
-        .and_then(|body| cache.write(key, &body).map_err(|e| e.to_string()));
-    let ok = r.is_ok();
-    match r {
-        Ok(()) => logf!("fetch {key}: ok"),
-        Err(e) => logf!("fetch {key} ({url}): {e}"),
-    }
-    beat();
-    ok
+    let from = Source {
+        url,
+        bearer,
+        timeout: FETCH_TIMEOUT,
+    };
+    fetch_to(http, from, stop, What::Feed(key), |resp| {
+        let body = resp.text().map_err(|e| e.to_string())?;
+        cache.write(key, body).map_err(|e| e.to_string())
+    })
 }
 
 /// Cache key of the rev store: `{ "<item id>": "<index rev the cached copy was fetched against>" }`.
@@ -95,21 +131,18 @@ pub const K_REVS: &str = "reading-revs";
 
 /// `id -> rev` of the cached reading index (`None` = the exporter sent no rev).
 fn index_revs(cache: &Cache) -> Option<HashMap<String, Option<String>>> {
-    let c = cache.read::<ReadingIndex>(K_READING).ok().flatten()?;
-    Some(c.value.items.into_iter().map(|e| (e.id, e.rev)).collect())
+    let index: ReadingIndex = cache.value(K_READING)?;
+    Some(index.items.into_iter().map(|e| (e.id, e.rev)).collect())
 }
 
 fn stored_revs(cache: &Cache) -> HashMap<String, String> {
-    cache
-        .read::<HashMap<String, String>>(K_REVS)
-        .ok()
-        .flatten()
-        .map(|c| c.value)
-        .unwrap_or_default()
+    cache.value(K_REVS).unwrap_or_default()
 }
 
 fn item_cached(cache: &Cache, id: &str) -> bool {
-    matches!(cache.read::<ReadingItem>(&item_key(id)), Ok(Some(c)) if c.value.id == id)
+    cache
+        .value::<ReadingItem>(&item_key(id))
+        .is_some_and(|i| i.id == id)
 }
 
 /// Uncached, or stale by rev ([`net::needs_fetch`]).
@@ -189,13 +222,7 @@ impl DeviceNet {
         let Some(base) = self.cfg.reading_base() else {
             return;
         };
-        let Some(index) = self
-            .cache
-            .read::<AwayIndex>(K_AWAY)
-            .ok()
-            .flatten()
-            .map(|c| c.value)
-        else {
+        let Some(index) = self.cache.value::<AwayIndex>(K_AWAY) else {
             return;
         };
         let o = State::load(Path::new(STATE_PATH)).0.orientation;
@@ -332,8 +359,8 @@ impl Net for DeviceNet {
             token.as_deref(),
             stop,
         );
-        let item = match self.cache.read::<ReadingItem>(&key) {
-            Ok(Some(c)) if c.value.id == id => c.value,
+        let item = match self.cache.value::<ReadingItem>(&key) {
+            Some(i) if i.id == id => i,
             _ => return fail,
         };
         let complete = fetch_item_images(
@@ -437,22 +464,17 @@ fn fetch_image(
     path: &Path,
     stop: &AtomicBool,
 ) -> bool {
-    let r = http
-        .get(url, FETCH_TIMEOUT, bearer, stop)
-        .map_err(|e| e.to_string())
-        .and_then(|resp| {
-            if ui::parse_pgm(&resp.body).is_none() {
-                return Err("not a PGM".to_string());
-            }
-            write_image_file(path, &resp.body)
-        });
-    let ok = r.is_ok();
-    match r {
-        Ok(()) => logf!("image {url}: ok"),
-        Err(e) => logf!("image {url}: {e}"),
-    }
-    beat();
-    ok
+    let from = Source {
+        url,
+        bearer,
+        timeout: FETCH_TIMEOUT,
+    };
+    fetch_to(http, from, stop, What::Image("image"), |resp| {
+        if ui::parse_pgm(&resp.body).is_none() {
+            return Err("not a PGM".to_string());
+        }
+        write_image_file(path, &resp.body)
+    })
 }
 
 /// Fetch every image of the item, replacing files already on disk (tmp + rename), so a re-fetch

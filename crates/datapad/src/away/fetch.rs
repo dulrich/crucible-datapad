@@ -10,9 +10,9 @@ use feeds::models::{away_image_src, valid_item_id, AwayIndex, Orientation};
 
 use super::sets::write_sets;
 use super::{file_name, regular_file, rev_key, stored_revs, AWAY_DIR, K_AWAY, K_AWAY_REVS};
-use crate::lifecycle::beat;
 use crate::logf;
 use crate::net::Transport;
+use crate::store::{fetch_to, write_image_file, Source, What};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -44,33 +44,23 @@ pub fn fetch_index(
     bearer: Option<&str>,
     stop: &AtomicBool,
 ) -> bool {
-    let r = http
-        .get(url, FETCH_TIMEOUT, bearer, stop)
-        .map_err(|e| e.to_string())
-        .and_then(|resp| resp.text().map(str::to_string).map_err(|e| e.to_string()))
-        .and_then(|body| serde_json::from_str::<AwayIndex>(&body).map_err(|e| e.to_string()))
-        .and_then(|fresh| {
-            let cached = cache
-                .read::<AwayIndex>(K_AWAY)
-                .ok()
-                .flatten()
-                .map(|c| c.value);
-            let merged = merge_index(fresh, cached);
-            let body = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
-            cache.write(K_AWAY, &body).map_err(|e| e.to_string())?;
-            write_sets(cache, &merged)
-        });
-    beat();
-    match r {
-        Ok(()) => {
-            logf!("fetch {K_AWAY}: ok");
-            true
-        }
-        Err(e) => {
-            logf!("fetch {K_AWAY} ({url}): {e}");
-            false
-        }
-    }
+    let from = Source {
+        url,
+        bearer,
+        timeout: FETCH_TIMEOUT,
+    };
+    fetch_to(http, from, stop, What::Feed(K_AWAY), |resp| {
+        let body = resp.text().map_err(|e| e.to_string())?;
+        let fresh = serde_json::from_str(body).map_err(|e| e.to_string())?;
+        store_index(cache, &merge_index(fresh, cache.value(K_AWAY)))
+    })
+}
+
+/// Write the merged index, then its `sets` sidecar. The index is the truth and goes first: a failed sidecar write leaves Settings one fetch behind it, never ahead.
+fn store_index(cache: &Cache, merged: &AwayIndex) -> Result<(), String> {
+    let body = serde_json::to_string(merged).map_err(|e| e.to_string())?;
+    cache.write(K_AWAY, &body).map_err(|e| e.to_string())?;
+    write_sets(cache, merged)
 }
 
 /// Fetch one image to `path` (tmp + rename), only if it is a P5 of exactly the panel size.
@@ -82,27 +72,18 @@ fn fetch_image(
     o: Orientation,
     stop: &AtomicBool,
 ) -> bool {
-    let r = http
-        .get(url, FETCH_TIMEOUT, bearer, stop)
-        .map_err(|e| e.to_string())
-        .and_then(|resp| {
-            match ui::parse_pgm(&resp.body) {
-                Some((w, h, _)) if (w, h) == o.size() => {}
-                _ => return Err(format!("not a {:?} P5", o.size())),
-            }
-            crate::store::write_image_file(path, &resp.body)
-        });
-    beat();
-    match r {
-        Ok(()) => {
-            logf!("away image {url}: ok");
-            true
+    let from = Source {
+        url,
+        bearer,
+        timeout: FETCH_TIMEOUT,
+    };
+    fetch_to(http, from, stop, What::Image("away image"), |resp| {
+        match ui::parse_pgm(&resp.body) {
+            Some((w, h, _)) if (w, h) == o.size() => {}
+            _ => return Err(format!("not a {:?} P5", o.size())),
         }
-        Err(e) => {
-            logf!("away image {url}: {e}");
-            false
-        }
-    }
+        write_image_file(path, &resp.body)
+    })
 }
 
 /// Fetch the images of `index` for orientation `o` whose stored rev differs (or whose file is
@@ -211,7 +192,8 @@ fn evict_stale_away(cache_dir: &Path, index: &AwayIndex) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::away::test_support::{entry, quote, tmp};
+    use crate::away::test_support::{entry, qs, quote, tmp};
+    use crate::away::{cached_sets, K_AWAY_SETS};
 
     #[test]
     fn empty_lists_keep_the_cached_ones() {
@@ -249,6 +231,31 @@ mod tests {
             merge_index(AwayIndex::default(), None),
             AwayIndex::default()
         );
+    }
+
+    #[test]
+    fn a_failed_sidecar_write_leaves_the_sets_behind_the_index_never_ahead() {
+        let d = tmp("order");
+        let cache = Cache::new(&d);
+        let index = |id: &str| AwayIndex {
+            sets: vec![qs(id)],
+            quotes: vec![quote(id)],
+            ..AwayIndex::default()
+        };
+        let stored = || (cache.value::<AwayIndex>(K_AWAY), cached_sets(&cache));
+        store_index(&cache, &index("one")).unwrap();
+        // A directory in the place of the temporary file fails that file's write alone.
+        let block = |key: &str| d.join(format!("{key}.json.tmp"));
+        std::fs::create_dir(block(K_AWAY_SETS)).unwrap();
+        assert!(store_index(&cache, &index("two")).is_err());
+        assert_eq!(stored(), (Some(index("two")), index("one").sets), "behind");
+        std::fs::remove_dir(block(K_AWAY_SETS)).unwrap();
+        store_index(&cache, &index("two")).unwrap();
+        assert_eq!(stored(), (Some(index("two")), index("two").sets), "level");
+        std::fs::create_dir(block(K_AWAY)).unwrap();
+        assert!(store_index(&cache, &index("three")).is_err());
+        assert_eq!(stored(), (Some(index("two")), index("two").sets), "no lead");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

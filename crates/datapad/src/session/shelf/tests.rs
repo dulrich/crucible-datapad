@@ -358,3 +358,45 @@ fn a_failed_cc_db_read_keeps_the_shared_ids() {
     s.apply_books(Err("locked".into()));
     assert_eq!(*crate::net::lock(&s.shelf_ids), want);
 }
+
+/// A file the memo holds is read again only after the net event that follows its write.
+#[test]
+fn book_files_and_quote_sets_are_parsed_once_per_write() {
+    let (mut t, root) = book_session("shelfmemo");
+    let s = &mut t.s;
+    let write = |s: &Session, n: u32| {
+        let books: Vec<_> = (0..n).map(entry).collect();
+        let index = serde_json::json!({ "books": books });
+        std::fs::write(root.join("index.json"), index.to_string()).unwrap();
+        let cols = serde_json::json!({"collections": [{"name": "classics", "books": n}]});
+        std::fs::write(root.join("collections.json"), cols.to_string()).unwrap();
+        let sets = serde_json::json!([{"id": "a", "label": "a", "count": n}]);
+        let key = crate::away::K_AWAY_SETS;
+        s.cache.write(key, &sets.to_string()).unwrap();
+    };
+    let held = |s: &Session| {
+        let index = s.memo.book_index(&s.store);
+        let cols = s.memo.collections(&s.store);
+        (
+            index.as_ref().as_ref().map_or(0, |i| i.books.len()),
+            cols.collections[0].books,
+            s.memo.quote_sets(&s.cache)[0].count,
+        )
+    };
+    write(s, 1);
+    s.on_net(NetDone::BookIndex);
+    assert_eq!(held(s), (1, 1, 1));
+    write(s, 2);
+    s.join_rows();
+    assert_eq!((held(s), s.books.len()), ((1, 1, 1), 1), "no event yet");
+    // The book lookups of a refresh are still to come.
+    s.on_net(NetDone::Refreshed(Ok(())));
+    assert_eq!(held(s), (1, 1, 2));
+    s.on_net(NetDone::BookOpened {
+        id: "on000".into(),
+        ok: false,
+    });
+    assert_eq!((held(s), s.books.len()), ((2, 1, 2), 2));
+    s.on_net(NetDone::BookIndex);
+    assert_eq!(held(s), (2, 2, 2));
+}

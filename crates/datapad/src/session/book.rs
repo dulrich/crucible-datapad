@@ -21,10 +21,11 @@ impl Session {
     pub(super) fn open_book(&mut self, id: &str, req: &mut Req) -> Option<Wave> {
         match self.store.load_book(id) {
             Some((book, rev)) => {
-                let newer = self
-                    .store
-                    .load_index()
-                    .is_some_and(|i| i.books.iter().any(|e| e.id == id && e.rev != rev));
+                let index = self.memo.book_index(&self.store);
+                let newer = index
+                    .iter()
+                    .flat_map(|i| &i.books)
+                    .any(|e| e.id == id && e.rev != rev);
                 if (newer || self.store.index_stale()) && self.cfg.reading_base().is_some() {
                     req.net
                         .push(NetCmd::Job(Job::BookOpen(id.to_string(), None)));

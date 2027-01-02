@@ -1,6 +1,7 @@
 //! Feed accessors, queue order and item navigation, and the dashboard, index and Settings inputs.
 
 use crate::away;
+use crate::books::BookStore;
 use crate::clock;
 use crate::config::AwayMode;
 use crate::net;
@@ -8,6 +9,7 @@ use crate::session::Session;
 use crate::store::{K_ASTRO, K_DAILY, K_RATE, K_READING, K_WEATHER};
 use crate::view::View;
 use feeds::cache::{Cache, Cached};
+use feeds::models::{BookCollections, BookIndex, QuoteSet};
 use serde::de::DeserializeOwned;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -72,17 +74,30 @@ impl<T> Outcome<T> {
     }
 }
 
-type Slot<T> = RefCell<Option<Rc<Outcome<T>>>>;
+type Slot<T> = RefCell<Option<Rc<T>>>;
 
-/// The session's parsed cached feeds, read once per refresh: filled on first use, emptied only by
-/// [`FeedMemo::clear`] (`NetDone::Refreshed`). Errors and absences are memoised like values.
+/// The slot's value, read from its file on first use.
+fn fill<T>(slot: &Slot<T>, read: impl FnOnce() -> T) -> Rc<T> {
+    slot.borrow_mut()
+        .get_or_insert_with(|| Rc::new(read()))
+        .clone()
+}
+
+/// The session's parsed cached files: each slot is filled on first use and emptied only at the net event that follows the worker's write of its file, so no render or tap parses a file twice. Errors and absences are memoised like values.
+///
+/// - `Refreshed`: the feeds and the quote sets ([`FeedMemo::clear`]).
+/// - `BookOpened` and `BookIndex`: the book index ([`FeedMemo::clear_book_index`]).
+/// - `BookIndex`: the collections too ([`FeedMemo::clear_collections`]). The book lookups run after `Refreshed`, which therefore leaves both book slots.
 #[derive(Debug, Default)]
 pub(super) struct FeedMemo {
-    reading: Slot<ReadingIndex>,
-    weather: Slot<Forecast>,
-    astro: Slot<Astro>,
-    rate: Slot<RateLimits>,
-    daily: Slot<Daily>,
+    reading: Slot<Outcome<ReadingIndex>>,
+    weather: Slot<Outcome<Forecast>>,
+    astro: Slot<Outcome<Astro>>,
+    rate: Slot<Outcome<RateLimits>>,
+    daily: Slot<Outcome<Daily>>,
+    quote_sets: Slot<Vec<QuoteSet>>,
+    book_index: Slot<Option<BookIndex>>,
+    collections: Slot<BookCollections>,
 }
 
 impl FeedMemo {
@@ -92,17 +107,44 @@ impl FeedMemo {
         self.astro.take();
         self.rate.take();
         self.daily.take();
+        self.quote_sets.take();
     }
 
-    fn get<T: DeserializeOwned>(slot: &Slot<T>, cache: &Cache, key: &str) -> Rc<Outcome<T>> {
-        slot.borrow_mut()
-            .get_or_insert_with(|| Rc::new(Outcome::read(cache, key)))
-            .clone()
+    pub(super) fn clear_book_index(&self) {
+        self.book_index.take();
+    }
+
+    pub(super) fn clear_collections(&self) {
+        self.collections.take();
+    }
+
+    fn get<T>(slot: &Slot<Outcome<T>>, cache: &Cache, key: &str) -> Rc<Outcome<T>>
+    where
+        T: DeserializeOwned,
+    {
+        fill(slot, || Outcome::read(cache, key))
     }
 
     /// The cached reading index outcome (not gated on the configured reading URL).
     pub(super) fn reading(&self, cache: &Cache) -> Rc<Outcome<ReadingIndex>> {
         Self::get(&self.reading, cache, K_READING)
+    }
+
+    /// The cached quote sets (empty on a miss or a parse error).
+    pub(super) fn quote_sets(&self, cache: &Cache) -> Rc<Vec<QuoteSet>> {
+        fill(&self.quote_sets, || away::cached_sets(cache))
+    }
+
+    /// The local book index (`None` = never fetched or unreadable).
+    pub(super) fn book_index(&self, store: &BookStore) -> Rc<Option<BookIndex>> {
+        fill(&self.book_index, || store.load_index())
+    }
+
+    /// The cached collections (none when never fetched or unreadable).
+    pub(super) fn collections(&self, store: &BookStore) -> Rc<BookCollections> {
+        fill(&self.collections, || {
+            store.load_collections().unwrap_or_default()
+        })
     }
 }
 
@@ -474,7 +516,7 @@ impl Session {
             after_nav: self.prefs.after_nav(),
             quote_size: self.prefs.quote_size(),
             quote_sets: if tab == ui::SettingsTab::Away {
-                away::set_rows(&self.prefs.quote_sets(), &away::cached_sets(&self.cache))
+                away::set_rows(&self.prefs.quote_sets(), &self.memo.quote_sets(&self.cache))
                     .into_iter()
                     .map(|(_, label, on)| (label, on))
                     .collect()

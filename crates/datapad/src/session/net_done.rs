@@ -149,6 +149,7 @@ impl Session {
                 }
             }
             NetDone::BookIndex => {
+                self.memo.clear_collections();
                 self.rejoin();
                 let shelf = matches!(
                     self.view,

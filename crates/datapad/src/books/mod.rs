@@ -47,6 +47,9 @@ use feeds::models::{
     BookPath, BookSection, BOOK_COLLECTIONS_PATH, BOOK_LOOKUP_MAX,
 };
 
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
 use crate::logf;
 use crate::store::image_files;
 
@@ -172,12 +175,38 @@ impl BookStore {
         valid_rev(r).then(|| r.to_string())
     }
 
+    // ---- JSON files ----
+
+    /// The JSON file at `path`; `None` when it is missing, unreadable or malformed.
+    fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    }
+
+    /// Write `name` in the root, which is made when missing. Called inside a [`step`].
+    fn put(&self, name: &str, body: &[u8]) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.root)?;
+        write_atomic(&self.root.join(name), body)
+    }
+
+    /// Store `v` as the root file `name`, in one [`step`].
+    fn write_json<T: Serialize>(&self, name: &str, v: &T) -> Result<(), String> {
+        let body = serde_json::to_vec(v).unwrap_or_default();
+        step(|| self.put(name, &body))
+    }
+
+    /// Remove the stale mark, if there is one. Called inside a [`step`].
+    fn clear_stale(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(self.root.join("index.stale")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     // ---- reads (WP-5) ----
 
     /// The cached index (`None` = never fetched).
     pub fn load_index(&self) -> Option<BookIndex> {
-        let s = std::fs::read_to_string(self.root.join("index.json")).ok()?;
-        serde_json::from_str(&s).ok()
+        Self::read_json(&self.root.join("index.json"))
     }
 
     /// The cached index is known stale (a 404 on a pinned rev); the next refresh re-reads it.
@@ -191,8 +220,7 @@ impl BookStore {
             return None;
         }
         let rev = self.current_rev(id)?;
-        let s = std::fs::read_to_string(self.file_path(id, &rev, BookFile::Manifest)).ok()?;
-        let b: Book = serde_json::from_str(&s).ok()?;
+        let b: Book = Self::read_json(&self.file_path(id, &rev, BookFile::Manifest))?;
         (b.id == id && b.rev == rev).then_some((b, rev))
     }
 
@@ -201,8 +229,7 @@ impl BookStore {
         if !valid_item_id(id) || !valid_rev(rev) {
             return None;
         }
-        let s = std::fs::read_to_string(self.file_path(id, rev, BookFile::Section(n))).ok()?;
-        let sec: BookSection = serde_json::from_str(&s).ok()?;
+        let sec: BookSection = Self::read_json(&self.file_path(id, rev, BookFile::Section(n)))?;
         (sec.index == n).then_some(sec)
     }
 
@@ -237,27 +264,18 @@ impl BookStore {
         let _l = lru_lock();
         let mut m = self.lru();
         m.insert(id.to_string(), at);
-        let body = serde_json::to_vec(&m).unwrap_or_default();
-        let p = self.root.join("lru.json");
-        let _ = step(|| {
-            std::fs::create_dir_all(&self.root)?;
-            write_atomic(&p, &body)
-        });
+        let _ = self.write_json("lru.json", &m);
     }
 
     fn lru(&self) -> HashMap<String, u64> {
-        std::fs::read_to_string(self.root.join("lru.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::read_json(&self.root.join("lru.json")).unwrap_or_default()
     }
 
     // ---- the index ----
 
     /// The cached `collections.json` (`None` = never fetched or unreadable).
     pub fn load_collections(&self) -> Option<BookCollections> {
-        let s = std::fs::read_to_string(self.root.join("collections.json")).ok()?;
-        serde_json::from_str(&s).ok()
+        Self::read_json(&self.root.join("collections.json"))
     }
 
     /// Ids of the books with a complete rev on disk.
@@ -305,16 +323,12 @@ impl BookStore {
         true
     }
 
-    /// Store `idx` and clear the stale mark.
+    /// Store `idx` and clear the stale mark, in one [`step`].
     fn write_index(&self, idx: &BookIndex) -> Result<(), String> {
         let out = serde_json::to_vec(idx).unwrap_or_default();
         step(|| {
-            std::fs::create_dir_all(&self.root)?;
-            write_atomic(&self.root.join("index.json"), &out)?;
-            match std::fs::remove_file(self.root.join("index.stale")) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            }
+            self.put("index.json", &out)?;
+            self.clear_stale()
         })
     }
 
@@ -327,14 +341,7 @@ impl BookStore {
             .and_then(|b| {
                 serde_json::from_slice::<BookCollections>(&b).map_err(|_| "malformed".to_string())
             });
-        let r = parsed.and_then(|c| {
-            let out = serde_json::to_vec(&c).unwrap_or_default();
-            step(|| {
-                std::fs::create_dir_all(&self.root)?;
-                write_atomic(&self.root.join("collections.json"), &out)
-            })
-        });
-        if let Err(e) = r {
+        if let Err(e) = parsed.and_then(|c| self.write_json("collections.json", &c)) {
             logf!("books: collections: {e}; keeping the previous ones");
         }
     }
@@ -346,11 +353,7 @@ impl BookStore {
             Some(b) => *b = entry.clone(),
             None => idx.books.push(entry.clone()),
         }
-        let out = serde_json::to_vec(&idx).unwrap_or_default();
-        let r = step(|| {
-            std::fs::create_dir_all(&self.root)?;
-            write_atomic(&self.root.join("index.json"), &out)
-        });
+        let r = self.write_json("index.json", &idx);
         if let Err(e) = &r {
             logf!("books: index write: {e}");
         }
@@ -366,11 +369,7 @@ impl BookStore {
         if !self.upsert_entry(&entry) {
             return None;
         }
-        let stale = self.root.join("index.stale");
-        let _ = step(|| match std::fs::remove_file(&stale) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        });
+        let _ = step(|| self.clear_stale());
         Some(entry.rev)
     }
 

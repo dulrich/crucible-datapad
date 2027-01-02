@@ -1,12 +1,13 @@
 //! `/mnt/us/datapad/state.json`: session state and Settings overrides persisted across runs.
-//! Loading is lenient per field ([`StateFile`] keeps raw values); saving is the derived
-//! [`Serialize`] of [`State`] itself, whose field order is the file's key order.
+//! [`State`], [`Rotation`] and [`Prefs`] are the one declaration of its keys: loading is lenient per override (a wrong type or range drops that field, never the file) and the field order is the written key order.
 
 use std::path::Path;
 
 use screen::Orientation;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::de::value::{SeqAccessDeserializer, SeqDeserializer};
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 
 use crate::config::{AwayMode, Config, UsbMode};
 
@@ -15,24 +16,31 @@ pub const STATE_PATH: &str = "/mnt/us/datapad/state.json";
 /// Session state persisted across runs in `state.json`: `{"orientation":"portrait"|"landscape",
 /// "light":0..=2}`. Missing or malformed → portrait, light 0 (Moon, the dark-room pick).
 /// Field order is the written key order; an unset override or an empty list is not written.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Load with [`State::parse`], which also reads the two flattened parts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
-    #[serde(serialize_with = "ser_orientation")]
+    #[serde(
+        serialize_with = "ser_orientation",
+        deserialize_with = "de_orientation"
+    )]
     pub orientation: Orientation,
     pub light: u8,
     /// Away rotation index: advances on every away entry that shows gallery/quote content.
+    #[serde(default)]
     pub away_next: u32,
     /// The mode picked on the dashboard control; overrides `config.json` `away.mode` when set.
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
-        serialize_with = "ser_away_mode"
+        serialize_with = "ser_away_mode",
+        deserialize_with = "de_away_mode"
     )]
     pub away_mode: Option<AwayMode>,
     /// The quote rotation's cursor and the Mixed estimator (each omitted while unset).
-    #[serde(flatten)]
+    #[serde(flatten, skip_deserializing)]
     pub rotation: Rotation,
     /// Settings overrides and reading positions (written after the session fields above).
-    #[serde(flatten)]
+    #[serde(flatten, skip_deserializing)]
     pub prefs: Prefs,
 }
 
@@ -74,11 +82,15 @@ impl MixedShare {
 
 /// The away rotation state persisted in `state.json` next to `away_next`. An unset cursor starts
 /// the quote order; both fields are omitted while unset, so a file without them round-trips.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Rotation {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub quote_cursor: Option<QuoteCursor>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_mixed_share"
+    )]
     pub mixed_share: Option<MixedShare>,
 }
 
@@ -91,55 +103,93 @@ impl Rotation {
 /// The part of `state.json` the session keeps as one value: the Settings overrides (each
 /// `None` = the config / built-in default applies), the reading
 /// lists. The session owns orientation, light and the away fields itself (see [`State`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Prefs {
     /// Reader text preset, an index into `ui::READER_SIZES` (default 1).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_index::<_, { ui::READER_SIZES.len() }>"
+    )]
     pub reader_size: Option<u8>,
     /// Dashboard density, an index into `ui::DENSITIES` (default 1).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_index::<_, { ui::DENSITIES.len() }>"
+    )]
     pub density: Option<u8>,
     /// Feed refresh interval in minutes, one of `ui::REFRESH_CHOICES_MIN`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_refresh_min"
+    )]
     pub refresh_min: Option<u32>,
     /// Suspend while away.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub suspend: Option<bool>,
     /// The `usb.mode` override; read once per launch (state wins, else `config.json`). An
     /// unknown name is dropped at load.
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "ser_usb_mode"
+        serialize_with = "ser_usb_mode",
+        deserialize_with = "de_usb_mode"
     )]
     pub usb_mode: Option<UsbMode>,
     /// Auto-away minutes on battery (`0` = off); beats `config.json` `away.auto_minutes`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub auto_away_min: Option<u8>,
     /// Token-burn style, an index into `ui::BurnStyle::ALL` (default 0, Arc).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_index::<_, { ui::BurnStyle::ALL.len() }>"
+    )]
     pub burn_style: Option<u8>,
     /// What a prev / next item or section tap does to the reader controls, an index into
     /// `ui::AFTER_NAV` (default 0, stay shown); the reader consults it on a prev / next tap.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_index::<_, { ui::AFTER_NAV.len() }>"
+    )]
     pub after_nav: Option<u8>,
     /// Away quote size, an index into `ui::QuoteSize::ALL` (default 0, A); read at each away frame.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_index::<_, { ui::QuoteSize::ALL.len() }>"
+    )]
     pub quote_size: Option<u8>,
     /// The enabled away quote-set ids (key `quote_sets`); `None` means `["321-quotes"]`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_quote_sets"
+    )]
     pub quote_sets: Option<Vec<String>>,
     /// The Settings light-level override `[moon, contrast, sun]`; beats `config.json`
     /// `light_levels`. Strictly increasing and each at most `FL_MAX`, else dropped at load.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_light_levels"
+    )]
     pub light_levels: Option<[u8; 3]>,
     /// Reading positions of books, oldest leave first (key `books`), one per book id.
-    #[serde(rename = "books", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "books",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "de_keyed"
+    )]
     pub book_anchors: Vec<BookAnchor>,
     /// Reading positions of notes (reading items), oldest leave first (key `notes`), one per id.
-    #[serde(rename = "notes", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "notes",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "de_keyed"
+    )]
     pub note_anchors: Vec<NoteAnchor>,
     /// When a book was last opened in datapad (key `last_read`), oldest first, one per book id.
-    #[serde(rename = "last_read", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "last_read",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "de_keyed"
+    )]
     pub book_reads: Vec<BookRead>,
 }
 
@@ -214,112 +264,115 @@ fn ser_usb_mode<S: Serializer>(m: &Option<UsbMode>, s: S) -> Result<S::Ok, S::Er
     m.map(UsbMode::name).serialize(s)
 }
 
-#[derive(Deserialize)]
-struct StateFile {
-    orientation: String,
-    light: u8,
-    #[serde(default)]
-    away_next: u32,
-    #[serde(default)]
-    away_mode: Option<String>,
-    #[serde(default)]
-    quote_cursor: serde_json::Value,
-    #[serde(default)]
-    mixed_share: serde_json::Value,
-    // Raw values: a wrong type or range in one override drops that field, never the file.
-    #[serde(default)]
-    reader_size: serde_json::Value,
-    #[serde(default)]
-    density: serde_json::Value,
-    #[serde(default)]
-    refresh_min: serde_json::Value,
-    #[serde(default)]
-    suspend: serde_json::Value,
-    #[serde(default)]
-    usb_mode: serde_json::Value,
-    #[serde(default)]
-    auto_away_min: serde_json::Value,
-    #[serde(default)]
-    burn_style: serde_json::Value,
-    #[serde(default)]
-    after_nav: serde_json::Value,
-    #[serde(default)]
-    quote_size: serde_json::Value,
-    #[serde(default)]
-    quote_sets: serde_json::Value,
-    #[serde(default)]
-    light_levels: serde_json::Value,
-    #[serde(default)]
-    books: serde_json::Value,
-    #[serde(default)]
-    notes: serde_json::Value,
-    #[serde(default)]
-    last_read: serde_json::Value,
+fn de_orientation<'de, D: Deserializer<'de>>(d: D) -> Result<Orientation, D::Error> {
+    Orientation::parse(&String::deserialize(d)?).ok_or_else(|| D::Error::custom("orientation"))
+}
+
+/// An unknown name is ignored (the config default applies), never a parse failure.
+fn de_away_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AwayMode>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.and_then(|m| AwayMode::parse(&m)))
+}
+
+/// An override read through a raw value: one of a wrong type, or not `ok`, is unset.
+fn keep_if<'de, D, T>(d: D, ok: impl FnOnce(&T) -> bool) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    Ok(T::deserialize(Value::deserialize(d)?).ok().filter(ok))
+}
+
+fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+    keep_if(d, |_| true)
+}
+
+/// A valid index below `LEN`.
+fn de_index<'de, D, const LEN: usize>(d: D) -> Result<Option<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    keep_if(d, |i| usize::from(*i) < LEN)
+}
+
+fn de_refresh_min<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    keep_if(d, |m| ui::REFRESH_CHOICES_MIN.contains(m))
+}
+
+fn de_mixed_share<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MixedShare>, D::Error> {
+    keep_if(d, |m: &MixedShare| m.q <= m.n)
+}
+
+/// An unknown name drops (the config value applies), like an unknown `away_mode`.
+fn de_usb_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<UsbMode>, D::Error> {
+    Ok(lenient::<_, String>(d)?.and_then(|m| UsbMode::parse(&m)))
+}
+
+/// A valid light triple: three numbers, strictly increasing, each at most `FL_MAX`.
+fn de_light_levels<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 3]>, D::Error> {
+    keep_if(d, |l: &[u8; 3]| {
+        crate::light::ordered(*l) && l.iter().all(|&x| x <= crate::sysops::FL_MAX)
+    })
 }
 
 /// An entry of a bounded keyed list (one entry per id).
 trait Keyed {
+    /// The most entries kept.
+    const MAX: usize;
     fn id(&self) -> &str;
+    fn valid(&self) -> bool {
+        true
+    }
 }
 
 impl Keyed for BookAnchor {
+    const MAX: usize = BOOK_ANCHORS_MAX;
     fn id(&self) -> &str {
         &self.id
+    }
+    fn valid(&self) -> bool {
+        self.percent <= 100
     }
 }
 
 impl Keyed for NoteAnchor {
+    const MAX: usize = NOTE_ANCHORS_MAX;
     fn id(&self) -> &str {
         &self.id
+    }
+    fn valid(&self) -> bool {
+        self.percent <= 100
     }
 }
 
 impl Keyed for BookRead {
+    const MAX: usize = BOOK_READS_MAX;
     fn id(&self) -> &str {
         &self.id
     }
 }
 
-/// Record `e` in `list`: newest last, the same id replaces its older entry, the newest `max` kept.
-fn push_bounded<T: Keyed>(list: &mut Vec<T>, e: T, max: usize) {
+/// Record `e` in `list`: newest last, the same id replaces its older entry, the newest [`Keyed::MAX`] kept.
+fn push_bounded<T: Keyed>(list: &mut Vec<T>, e: T) {
     list.retain(|x| x.id() != e.id());
     list.push(e);
-    if list.len() > max {
-        list.drain(..list.len() - max);
+    if list.len() > T::MAX {
+        list.drain(..list.len() - T::MAX);
     }
 }
 
-/// A raw array's entries decoded one by one: a malformed (or `!valid`) entry drops only itself.
-fn entries<'a, T: DeserializeOwned>(
-    v: &'a serde_json::Value,
-    valid: impl Fn(&T) -> bool + 'a,
-) -> impl Iterator<Item = T> + 'a {
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| T::deserialize(e).ok())
-        .filter(move |e| valid(e))
-}
-
-/// A raw keyed list: entries in file order through [`push_bounded`] (oldest first, later
-/// duplicates of an id replacing earlier ones, the newest `max` kept).
-fn parse_keyed<T: Keyed + DeserializeOwned>(
-    v: &serde_json::Value,
-    max: usize,
-    valid: impl Fn(&T) -> bool + 'static,
-) -> Vec<T> {
+/// A keyed list: entries in file order through [`push_bounded`] (oldest first, later duplicates of an id replacing earlier ones); a malformed or invalid entry drops only itself.
+fn de_keyed<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Keyed + DeserializeOwned,
+{
     let mut out = Vec::new();
-    for e in entries(v, valid) {
-        push_bounded(&mut out, e, max);
+    for v in lenient::<_, Vec<Value>>(d)?.unwrap_or_default() {
+        if let Some(e) = T::deserialize(v).ok().filter(Keyed::valid) {
+            push_bounded(&mut out, e);
+        }
     }
-    out
-}
-
-/// A JSON number that is a valid index below `len`.
-fn small_index(v: &serde_json::Value, len: usize) -> Option<u8> {
-    v.as_u64()
-        .filter(|n| (*n as usize) < len)
-        .and_then(|n| u8::try_from(n).ok())
+    Ok(out)
 }
 
 /// Most enabled quote sets kept, and the longest id.
@@ -328,9 +381,10 @@ const QUOTE_SET_ID_MAX: usize = 64;
 
 /// The persisted quote-set ids: strings only, non-empty, at most 64 bytes, first of a duplicate,
 /// at most 8; `None` when nothing valid remains.
-fn quote_sets_override(v: &serde_json::Value) -> Option<Vec<String>> {
+fn de_quote_sets<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
     let mut out: Vec<String> = Vec::new();
-    for id in v.as_array()?.iter().filter_map(|e| e.as_str()) {
+    let raw = lenient::<_, Vec<Value>>(d)?.unwrap_or_default();
+    for id in raw.iter().filter_map(Value::as_str) {
         if !id.is_empty()
             && id.len() <= QUOTE_SET_ID_MAX
             && !out.iter().any(|o| o == id)
@@ -339,66 +393,32 @@ fn quote_sets_override(v: &serde_json::Value) -> Option<Vec<String>> {
             out.push(id.to_string());
         }
     }
-    (!out.is_empty()).then_some(out)
-}
-
-/// A valid persisted light triple: three numbers, strictly increasing, each at most `FL_MAX`.
-fn light_levels_override(v: &serde_json::Value) -> Option<[u8; 3]> {
-    let a = v.as_array()?;
-    let l: [u8; 3] = a
-        .iter()
-        .map(|n| n.as_u64().and_then(|n| u8::try_from(n).ok()))
-        .collect::<Option<Vec<u8>>>()?
-        .try_into()
-        .ok()?;
-    (crate::light::ordered(l) && l.iter().all(|&x| x <= crate::sysops::FL_MAX)).then_some(l)
+    Ok((!out.is_empty()).then_some(out))
 }
 
 impl State {
+    /// Each part reads its own keys of the one text; `None` = malformed.
     pub fn parse(text: &str) -> Option<State> {
-        let f: StateFile = serde_json::from_str(text).ok()?;
-        let orientation = Orientation::parse(&f.orientation)?;
-        let percent_ok = |p: u8| p <= 100;
-        let prefs = Prefs {
-            reader_size: small_index(&f.reader_size, ui::READER_SIZES.len()),
-            density: small_index(&f.density, ui::DENSITIES.len()),
-            refresh_min: f
-                .refresh_min
-                .as_u64()
-                .and_then(|m| u32::try_from(m).ok())
-                .filter(|m| ui::REFRESH_CHOICES_MIN.contains(m)),
-            suspend: f.suspend.as_bool(),
-            auto_away_min: f.auto_away_min.as_u64().and_then(|m| u8::try_from(m).ok()),
-            // An unknown name drops (the config value applies), like an unknown `away_mode`.
-            usb_mode: f.usb_mode.as_str().and_then(UsbMode::parse),
-            burn_style: small_index(&f.burn_style, ui::BurnStyle::ALL.len()),
-            after_nav: small_index(&f.after_nav, ui::AFTER_NAV.len()),
-            quote_size: small_index(&f.quote_size, ui::QuoteSize::ALL.len()),
-            quote_sets: quote_sets_override(&f.quote_sets),
-            light_levels: light_levels_override(&f.light_levels),
-            book_anchors: parse_keyed(&f.books, BOOK_ANCHORS_MAX, move |a: &BookAnchor| {
-                percent_ok(a.percent)
-            }),
-            note_anchors: parse_keyed(&f.notes, NOTE_ANCHORS_MAX, move |a: &NoteAnchor| {
-                percent_ok(a.percent)
-            }),
-            book_reads: parse_keyed(&f.last_read, BOOK_READS_MAX, |_| true),
+        let s = if let Ok(a) = serde_json::from_str::<Vec<Value>>(text) {
+            State::from_array(a).ok()?
+        } else {
+            State {
+                rotation: serde_json::from_str(text).ok()?,
+                prefs: serde_json::from_str(text).ok()?,
+                ..serde_json::from_str(text).ok()?
+            }
         };
-        (f.light <= 2).then_some(State {
-            orientation,
-            light: f.light,
-            away_next: f.away_next,
-            // An unknown name is ignored (the config default applies), never a parse failure.
-            away_mode: f.away_mode.as_deref().and_then(AwayMode::parse),
-            // A malformed cursor or share drops only itself (the order starts over).
-            rotation: Rotation {
-                quote_cursor: QuoteCursor::deserialize(&f.quote_cursor).ok(),
-                mixed_share: MixedShare::deserialize(&f.mixed_share)
-                    .ok()
-                    .filter(|m| m.q <= m.n),
-            },
-            prefs,
-        })
+        (s.light <= 2).then_some(s)
+    }
+
+    /// The values alone, in key order: never written, but a file of that shape has always loaded.
+    fn from_array(items: Vec<Value>) -> Result<State, serde_json::Error> {
+        let mut seq = SeqDeserializer::new(items.into_iter());
+        let mut s = State::deserialize(SeqAccessDeserializer::new(&mut seq))?;
+        s.rotation = Rotation::deserialize(SeqAccessDeserializer::new(&mut seq))?;
+        s.prefs = Prefs::deserialize(SeqAccessDeserializer::new(&mut seq))?;
+        seq.end()?;
+        Ok(s)
     }
 
     /// The mode in force: the persisted pick, else the configured default.
@@ -445,7 +465,7 @@ impl Prefs {
 
     /// Record where a book was left (newest last, one per id, the newest [`BOOK_ANCHORS_MAX`]).
     pub fn remember_book(&mut self, a: BookAnchor) {
-        push_bounded(&mut self.book_anchors, a, BOOK_ANCHORS_MAX);
+        push_bounded(&mut self.book_anchors, a);
     }
 
     /// The anchor of book `id`, only for the rev it was taken in.
@@ -457,7 +477,7 @@ impl Prefs {
 
     /// Record where a note was left (newest last, one per id, the newest [`NOTE_ANCHORS_MAX`]).
     pub fn remember_note(&mut self, a: NoteAnchor) {
-        push_bounded(&mut self.note_anchors, a, NOTE_ANCHORS_MAX);
+        push_bounded(&mut self.note_anchors, a);
     }
 
     pub fn note_anchor(&self, id: &str) -> Option<&NoteAnchor> {
@@ -470,7 +490,7 @@ impl Prefs {
             at,
             id: id.to_string(),
         };
-        push_bounded(&mut self.book_reads, r, BOOK_READS_MAX);
+        push_bounded(&mut self.book_reads, r);
     }
 
     /// The USB mode for this launch: the Settings override, else the config value.

@@ -298,7 +298,7 @@ impl Session {
             // Toggle the shown set; refused (nothing drawn or saved) when it would leave none or
             // exceed the cap. The cursor is untouched; the next away frame reads the selection.
             Setting::QuoteSet(i) => {
-                let sets = away::cached_sets(&self.cache);
+                let sets = self.memo.quote_sets(&self.cache);
                 let saved = self.prefs.quote_sets();
                 let rows = away::set_rows(&saved, &sets);
                 let (id, _, _) = rows.get(usize::from(i))?;
@@ -464,7 +464,7 @@ impl Session {
         if is_book {
             self.close_book();
             // Opening moved the book to the top of the shelf: resolve its row now.
-            self.rejoin();
+            self.join_rows();
         }
         // The list page it was opened from (0 from the dashboard).
         let at = from.page();

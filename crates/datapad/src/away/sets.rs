@@ -13,12 +13,7 @@ pub(super) fn write_sets(cache: &Cache, merged: &AwayIndex) -> Result<(), String
 
 /// The cached quote sets (empty on a miss or a parse error).
 pub fn cached_sets(cache: &Cache) -> Vec<QuoteSet> {
-    cache
-        .read::<Vec<QuoteSet>>(K_AWAY_SETS)
-        .ok()
-        .flatten()
-        .map(|c| c.value)
-        .unwrap_or_default()
+    cache.value(K_AWAY_SETS).unwrap_or_default()
 }
 
 /// The effective quote-set selection: the saved ids that appear in `sets` (all saved ids when

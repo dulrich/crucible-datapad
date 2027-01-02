@@ -218,8 +218,7 @@ impl BookStore {
             let _l = lru_lock();
             let mut m = self.lru();
             m.retain(|k, _| !gone.contains(k));
-            let body = serde_json::to_vec(&m).unwrap_or_default();
-            let _ = step(|| write_atomic(&self.root.join("lru.json"), &body));
+            let _ = self.write_json("lru.json", &m);
         }
         gone
     }

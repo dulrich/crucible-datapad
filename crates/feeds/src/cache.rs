@@ -201,6 +201,11 @@ impl Cache {
         self.read_at(key, now_secs())
     }
 
+    /// The cached model alone; `None` on a miss or any read or parse error.
+    pub fn value<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        self.read(key).ok().flatten().map(|c| c.value)
+    }
+
     pub fn read_at<T: DeserializeOwned>(
         &self,
         key: &str,

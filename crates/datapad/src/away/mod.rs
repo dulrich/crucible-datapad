@@ -39,12 +39,7 @@ fn regular_file(p: &Path) -> bool {
 }
 
 fn stored_revs(cache: &Cache) -> HashMap<String, String> {
-    cache
-        .read::<HashMap<String, String>>(K_AWAY_REVS)
-        .ok()
-        .flatten()
-        .map(|c| c.value)
-        .unwrap_or_default()
+    cache.value(K_AWAY_REVS).unwrap_or_default()
 }
 
 /// Fixtures the tests of the sibling modules share.

@@ -241,7 +241,7 @@ impl Session {
     }
 
     pub(super) fn shelf_frame(&self, page: usize) -> Frame {
-        let collections = self.store.load_collections().unwrap_or_default();
+        let collections = self.memo.collections(&self.store);
         ui::shelf_index(
             &self.fonts,
             self.books.len(),

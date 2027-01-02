@@ -218,7 +218,7 @@ pub struct Session {
     pub power_key_live: bool,
     /// Monotonic seconds of the last touch or power press (or the last unplug / the start).
     last_input: f64,
-    /// Parsed cached feeds, read once per refresh (`feeds.rs`).
+    /// Parsed cached files, each read once per write (`feeds.rs`).
     memo: feeds::FeedMemo,
 }
 
@@ -332,7 +332,7 @@ impl Session {
                         .map(|b| book_id(stem(&b.path)))
                         .collect(),
                 );
-                self.rejoin();
+                self.join_rows();
                 self.books_note = None;
             }
             Err(e) => {
@@ -341,7 +341,7 @@ impl Session {
                     self.books_err_logged = true;
                 }
                 self.cc_books.clear();
-                self.rejoin();
+                self.join_rows();
                 self.books_note = self
                     .books
                     .is_empty()
@@ -383,11 +383,18 @@ impl Session {
         req
     }
 
+    /// The worker may have written the local book index: forget the memoised one and rebuild the rows from the file.
+    pub fn rejoin(&mut self) {
+        self.memo.clear_book_index();
+        self.join_rows();
+    }
+
     /// Rebuild the Bookshelf rows: the `cc.db` list as is without a cached index, else its join
     /// with the index (a row's percent is the stored book progress for the index's rev, else the
     /// stock one).
-    pub fn rejoin(&mut self) {
-        let Some(idx) = self.store.load_index() else {
+    fn join_rows(&mut self) {
+        let index = self.memo.book_index(&self.store);
+        let Some(idx) = &*index else {
             self.books = self.cc_books.clone();
             return;
         };
@@ -402,7 +409,7 @@ impl Session {
             .iter()
             .map(|e| (e.id.as_str(), e.rev.as_str()))
             .collect();
-        self.books = books::join(&self.cc_books, &idx, &reads)
+        self.books = books::join(&self.cc_books, idx, &reads)
             .into_iter()
             .map(|r| {
                 let stored = r.book.as_deref().and_then(|id| {
