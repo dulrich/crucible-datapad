@@ -908,6 +908,22 @@ fn plain_and_image_envelopes_differ_and_the_size_travels() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The content ships the box the quote was fitted against: plain alone, the centre block over an unassessed image.
+#[test]
+fn the_content_carries_the_box_the_quote_was_fitted_against() {
+    let f = Fonts::embedded();
+    let (d, cache) = seed("shipped-box", &one_image(vec![quote("hi")], None), &[]);
+    for (mode, image, want) in [
+        (AwayMode::Quote, false, QuoteBox::Plain),
+        (AwayMode::GalleryQuote, true, QuoteBox::Implicit),
+    ] {
+        let c = load(mode, &cache, P, 0, &f);
+        assert!(c.quote.is_some(), "{mode:?}");
+        assert_eq!((c.image.is_some(), c.quote_box), (image, want), "{mode:?}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn mixed_with_no_plain_only_quotes_splits_50_30_20() {
     let (d, cache) = seed("mix-none", &one_image(pool(40), None), &[]);

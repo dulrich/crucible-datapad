@@ -10,6 +10,7 @@ fn q(t: &str) -> Quote {
 }
 
 const A: QuoteSize = QuoteSize::A;
+const FADE: i32 = STYLE_A.fade;
 const SIZES: [QuoteSize; 3] = QuoteSize::ALL;
 const ORIENTS: [Orientation; 2] = [Orientation::Portrait, Orientation::Landscape];
 
@@ -79,7 +80,7 @@ fn exact_fit_boundary_plain_and_over_image() {
         for z in SIZES {
             for src in [false, true] {
                 for (qbox, over) in [(QuoteBox::Plain, false), (QuoteBox::Implicit, true)] {
-                    let g = geometry(o, &qbox, z, over, src).unwrap();
+                    let g = geometry(o, &qbox, z, src).unwrap();
                     let fit = quote_of_lines(&f, z, g.tw, g.lines, src);
                     let over_q = quote_of_lines(&f, z, g.tw, g.lines + 1, src);
                     assert!(
@@ -176,7 +177,7 @@ fn accepted_quotes_are_drawn_whole_without_ellipsis() {
                 let Some(cap) = quote_line_cap(o, &b, z, false) else {
                     continue;
                 };
-                let g = geometry(o, &b, z, matches!(b, QuoteBox::Implicit), false).unwrap();
+                let g = geometry(o, &b, z, false).unwrap();
                 let fit = quote_of_lines(&f, z, g.tw, cap, false);
                 assert!(quote_fits_in(&f, o, &b, z, &fit), "{o:?} {z:?} {b:?}");
                 // The draw wraps to the same line count and never ellipsizes: every wrapped
@@ -196,7 +197,7 @@ fn ashe_near_miss_fits_landscape_plain() {
     ashe.source = Some("Days of Grace: A Memoir".into());
     let o = Orientation::Landscape;
     for z in SIZES {
-        let g = geometry(o, &QuoteBox::Plain, z, false, true).unwrap();
+        let g = geometry(o, &QuoteBox::Plain, z, true).unwrap();
         let n = fonts_lines(&f, z, g.tw, &ashe);
         eprintln!("ashe {z:?}: {n} lines, plain cap {}", g.lines);
         assert!(quote_fits_in(&f, o, &QuoteBox::Plain, z, &ashe), "{z:?}");
@@ -205,7 +206,7 @@ fn ashe_near_miss_fits_landscape_plain() {
         fonts_lines(
             &f,
             A,
-            geometry(o, &QuoteBox::Plain, A, false, true).unwrap().tw,
+            geometry(o, &QuoteBox::Plain, A, true).unwrap().tw,
             &ashe
         ) > 7
     );
@@ -248,10 +249,10 @@ fn chip_side_is_chosen_from_size_a() {
 #[test]
 fn quote_fits_is_per_orientation() {
     let f = Fonts::embedded();
-    let ptw = geometry(Orientation::Portrait, &QuoteBox::Plain, A, false, false)
+    let ptw = geometry(Orientation::Portrait, &QuoteBox::Plain, A, false)
         .unwrap()
         .tw;
-    let lg = geometry(Orientation::Landscape, &QuoteBox::Plain, A, false, false).unwrap();
+    let lg = geometry(Orientation::Landscape, &QuoteBox::Plain, A, false).unwrap();
     // One line over the landscape plain cap is refused there; portrait is taller, so it
     // takes at least as many lines.
     let quote = quote_of_lines(&f, A, lg.tw, lg.lines + 1, false);
@@ -454,6 +455,30 @@ fn column_quote_stays_in_its_column_and_a_thin_region_drops_it() {
             away_with(&f, o, "14:05", &c).surface.data(),
             plain.surface.data()
         );
+    }
+}
+
+/// An image that is missing, unreadable or the wrong size leaves the quote on the plain frame, or the plain frame alone.
+#[test]
+fn an_invalid_image_falls_back_to_the_plain_box() {
+    let f = Fonts::embedded();
+    for o in ORIENTS {
+        let draw = |image: Option<&[u8]>, quote: Option<Quote>, quote_box| {
+            let c = AwayContent {
+                image: image.map(<[u8]>::to_vec),
+                quote,
+                quote_box,
+                size: A,
+            };
+            away_with(&f, o, "14:05", &c).surface.data().to_vec()
+        };
+        let plain = draw(None, Some(q("A quote.")), QuoteBox::Plain);
+        let none = away(&f, o, "14:05").surface.data().to_vec();
+        assert_ne!(plain, none);
+        for image in [None, Some(&b"junk"[..]), Some(&b"P5\n1 1\n255\n\0"[..])] {
+            assert!(draw(image, Some(q("A quote.")), QuoteBox::Implicit) == plain);
+            assert!(draw(image, None, QuoteBox::Implicit) == none);
+        }
     }
 }
 

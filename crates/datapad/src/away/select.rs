@@ -336,7 +336,8 @@ pub fn load_content(
 
     let mut image: Option<Vec<u8>> = None;
     let mut quote = None;
-    let mut quote_box = QuoteBox::Implicit;
+    // The box the quote is fitted against is the box the frame draws: plain unless an image is placed.
+    let mut quote_box = QuoteBox::Plain;
     let mut outcome = String::from("none");
     if eff.wants_quote() {
         let mut served: Vec<(u64, &str, &feeds::models::Quote)> = index
@@ -361,13 +362,13 @@ pub fn load_content(
         for v in 0..n {
             let (h, t, q) = served[(start + v) % n];
             visited = v + 1;
-            // `Some(None)`: the plain box; `Some(Some(_))`: over an image.
+            // `Some(None)`: the plain box (`quote_box` as it stands); `Some(Some(_))`: over an image.
             let r: Option<Option<Placed>> = if !mixed && eff == AwayMode::Quote {
-                w.fits(QuoteBox::Plain, q).then_some(None)
+                w.fits(quote_box, q).then_some(None)
             } else if !mixed {
                 w.place_image(q).map(Some)
             } else {
-                let plain = w.fits(QuoteBox::Plain, q);
+                let plain = w.fits(quote_box, q);
                 if plain && deficit {
                     Some(None)
                 } else if let Some(p) = w.place_image(q) {

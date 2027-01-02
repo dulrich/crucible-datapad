@@ -42,7 +42,7 @@ pub struct AwayContent {
     /// Raw P5 bytes of an image exactly the panel size for the orientation (anything else is ignored).
     pub image: Option<Vec<u8>>,
     pub quote: Option<Quote>,
-    /// The box the quote block is fitted to and centred in (the whole-screen centre by default).
+    /// Where the quote sits, which alone decides its geometry (no meaning without a quote). Pass the box the quote was fitted against.
     pub quote_box: QuoteBox,
     /// The quote size the block is laid out in; the selection fits against the same value.
     pub size: QuoteSize,
@@ -53,45 +53,44 @@ impl Default for AwayContent {
         AwayContent {
             image: None,
             quote: None,
-            quote_box: QuoteBox::Implicit,
+            quote_box: QuoteBox::Plain,
             size: QuoteSize::A,
         }
     }
 }
 
-/// Where a quote may sit: the implicit centre block (an unassessed image, or a quote on the plain
-/// frame; today's widths, limits and placement) or a region in 0..=1000 frame coordinates.
+/// Where a quote sits: centred on the plain frame, centred over an image, or in a region in 0..=1000 frame coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuoteBox {
     /// The centre block over an image that has no assessed regions (the tighter envelope: the box
-    /// and its fade stay clear of the screen edges and the chip). Drawn without an image it
-    /// takes the plain envelope.
-    #[default]
+    /// and its fade stay clear of the screen edges and the chip). When the image is missing or
+    /// invalid, [`away_with`] falls back to `Plain`.
     Implicit,
     /// The centre block on the plain frame (no image): the full screen less a top margin and the
     /// "Left at" line.
+    #[default]
     Plain,
     Region(Region),
 }
 
 const WHO_PX: f32 = 36.0;
 const SRC_PX: f32 = 28.0;
-/// Padding between the quote block and its box, and the width of the fading edge band (size A).
-const BOX_PAD: i32 = 40;
-const FADE: i32 = 48;
 /// Gap kept between the quote box and the "Left at" chip.
 const CHIP_GAP: i32 = 8;
+/// The "Left at" chip's height and its distance from its screen edge.
+const CHIP_H: i32 = 56;
+const CHIP_MARGIN: i32 = 40;
 /// Width of the "Left at" chip's fading edge band: the quote box's fade scaled to the chip (half
 /// its height).
-const CHIP_FADE: i32 = 28;
-/// Depth of the "Left at" chip's footprint from its screen edge: the 40 px margin, the 56 px chip, its
+const CHIP_FADE: i32 = CHIP_H / 2;
+/// Depth of the "Left at" chip's footprint from its screen edge: the margin, the chip, its
 /// fade and the gap to the quote box. Exported for the annotator's band (drift-tested).
-pub const CHIP_FOOTPRINT: i32 = 40 + 56 + CHIP_FADE + CHIP_GAP;
+pub const CHIP_FOOTPRINT: i32 = CHIP_MARGIN + CHIP_H + CHIP_FADE + CHIP_GAP;
 /// Padding between a quote block and its opaque box, exported for the annotator (size A).
-pub const QUOTE_BOX_PAD: i32 = BOX_PAD;
+pub const QUOTE_BOX_PAD: i32 = STYLE_A.pad;
 /// Least distance a quote block keeps from a screen edge: its box pad plus the fade band, so the
 /// box with its fade stays on screen (size A).
-pub const QUOTE_EDGE_PAD: i32 = BOX_PAD + FADE;
+pub const QUOTE_EDGE_PAD: i32 = STYLE_A.edge();
 /// Depth of the quote-free band on the chip's side: the chip footprint plus the edge pad (size A).
 pub const CHIP_BAND: i32 = CHIP_FOOTPRINT + QUOTE_EDGE_PAD;
 
@@ -133,12 +132,7 @@ impl QuoteSize {
 
     fn style(self) -> Style {
         match self {
-            QuoteSize::A => Style {
-                px: 54.0,
-                lh: 70,
-                pad: 40,
-                fade: 48,
-            },
+            QuoteSize::A => STYLE_A,
             QuoteSize::B => Style {
                 px: 50.0,
                 lh: 65,
@@ -164,6 +158,14 @@ struct Style {
     fade: i32,
 }
 
+/// Size A: what it draws with, and what the exported pads derive from.
+const STYLE_A: Style = Style {
+    px: 54.0,
+    lh: 70,
+    pad: 40,
+    fade: 48,
+};
+
 impl Style {
     /// Distance from a block's top to its first baseline.
     fn asc(self) -> i32 {
@@ -184,7 +186,7 @@ impl Style {
         self.asc() + lines as i32 * self.lh + 4 + below
     }
     /// Least distance a quote block keeps from a screen edge: its box pad plus the fade band.
-    fn edge(self) -> i32 {
+    const fn edge(self) -> i32 {
         self.pad + self.fade
     }
 }
@@ -225,14 +227,12 @@ impl Geom {
     }
 }
 
-/// The geometry of `qbox` in `orientation` at `size`; `over_image` selects the implicit block's
-/// envelope (an unassessed image) over the plain frame's. `None` when nothing fits (invalid
+/// The geometry of `qbox` in `orientation` at `size`. `None` when nothing fits (invalid
 /// region, too narrow, or not one line tall).
 fn geometry(
     orientation: Orientation,
     qbox: &QuoteBox,
     size_: QuoteSize,
-    over_image: bool,
     has_source: bool,
 ) -> Option<Geom> {
     let st = size_.style();
@@ -252,17 +252,15 @@ fn geometry(
                 Some((side, (x0, y0, x1, y1))),
             )
         }
-        QuoteBox::Plain => {
-            let (a, b, c) = plain_geom(st, hi, cap_w);
-            (a, b, c, None)
-        }
-        QuoteBox::Implicit if over_image => {
+        QuoteBox::Plain => (
+            cap_w,
+            PLAIN_TOP - st.ink_top(),
+            hi - 60 - LEFT_ASC - PLAIN_CLEAR,
+            None,
+        ),
+        QuoteBox::Implicit => {
             let e = st.edge();
             (cap_w, e, hi - CHIP_FOOTPRINT - e, None)
-        }
-        QuoteBox::Implicit => {
-            let (a, b, c) = plain_geom(st, hi, cap_w);
-            (a, b, c, None)
         }
     };
     let room = bot_max - top_min - st.ink_bottom(0, has_source);
@@ -275,14 +273,6 @@ fn geometry(
         lines,
         rect,
     })
-}
-
-fn plain_geom(st: Style, hi: i32, cap_w: i32) -> (i32, i32, i32) {
-    (
-        cap_w,
-        PLAIN_TOP - st.ink_top(),
-        hi - 60 - LEFT_ASC - PLAIN_CLEAR,
-    )
 }
 
 /// Narrowest wrap width a region may give a quote.
@@ -366,7 +356,7 @@ pub fn quote_fits_in(
     q: &Quote,
 ) -> bool {
     let has_source = q.source.as_deref().is_some_and(|s| !s.trim().is_empty());
-    let Some(g) = geometry(orientation, qbox, size_, true, has_source) else {
+    let Some(g) = geometry(orientation, qbox, size_, has_source) else {
         return false;
     };
     let text = q.text.trim();
@@ -386,7 +376,7 @@ pub fn quote_line_cap(
     size_: QuoteSize,
     has_source: bool,
 ) -> Option<usize> {
-    geometry(orientation, qbox, size_, true, has_source).map(|g| g.lines)
+    geometry(orientation, qbox, size_, has_source).map(|g| g.lines)
 }
 
 /// [`away`] with a gallery image and/or a quote (see [`AwayContent`]); no content gives exactly
@@ -404,17 +394,15 @@ pub fn away_with(
         .as_deref()
         .and_then(parse_pgm)
         .filter(|&(iw, ih, _)| (iw, ih) == (w, h));
+    // The one fallback: a block meant for an image that is missing or invalid takes the plain frame.
+    let qbox = match content.quote_box {
+        QuoteBox::Implicit if image.is_none() => QuoteBox::Plain,
+        b => b,
+    };
     // A quote whose box cannot hold even one line is never drawn.
     let quote = content.quote.as_ref().and_then(|q| {
         let has_source = q.source.as_deref().is_some_and(|s| !s.trim().is_empty());
-        geometry(
-            orientation,
-            &content.quote_box,
-            content.size,
-            image.is_some(),
-            has_source,
-        )
-        .map(|g| (q, g))
+        geometry(orientation, &qbox, content.size, has_source).map(|g| (q, g))
     });
     if image.is_none() && quote.is_none() {
         return away(fonts, orientation, left_at);
@@ -432,10 +420,10 @@ pub fn away_with(
         // A white chip, fading out at its edges like the quote box, keeps the line readable on any
         // image.
         let tw = fonts.measure(Weight::Regular, &left, 32.0);
-        let (cw, ch) = (tw + 48, 56);
+        let (cw, ch) = (tw + 48, CHIP_H);
         let cy = match side {
-            ChipSide::Top => 40,
-            ChipSide::Bottom => hi - 40 - ch,
+            ChipSide::Top => CHIP_MARGIN,
+            ChipSide::Bottom => hi - CHIP_MARGIN - ch,
         };
         let cx = (wi - cw) / 2;
         let (ow, oh) = (cw + 2 * CHIP_FADE, ch + 2 * CHIP_FADE);

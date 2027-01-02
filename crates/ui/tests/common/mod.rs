@@ -826,6 +826,7 @@ pub fn away_content(o: Orientation, quote: bool) -> AwayContent {
             ),
             ..Quote::default()
         }),
+        quote_box: QuoteBox::Implicit,
         ..AwayContent::default()
     }
 }
@@ -868,6 +869,7 @@ pub trait NoImage {
 impl NoImage for AwayContent {
     fn no_image(mut self) -> Self {
         self.image = None;
+        self.quote_box = QuoteBox::Plain;
         self
     }
 }
