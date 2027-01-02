@@ -56,7 +56,7 @@ fn frame(f: &Fonts, l: &ItemLayout, book: bool, page: usize, shown: bool) -> Fra
     };
     let c = shown.then_some(&ctl);
     let n = if book { book_nav() } else { nav(5) };
-    l.page_frame(f, page, &n, c)
+    l.page_frame(f, page, &n, c, &|_| None)
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn page_text_and_page_count_are_identical_hidden_and_shown() {
 fn hidden_hit_order_band_notes_then_thirds() {
     let f = Fonts::embedded();
     for o in [P, L] {
-        let fr = book_layout(&f, o).page_frame(&f, 0, &book_nav(), None);
+        let fr = book_layout(&f, o).page_frame(&f, 0, &book_nav(), None, &|_| None);
         let (w, h) = fr.size();
         let (w, h) = (w as i32, h as i32);
         // The top margin band (the exit zone's square included) and the info line show controls.
@@ -241,7 +241,7 @@ fn title_caps_at_three_lines_and_a_short_title_shrinks_the_panel() {
     let word = "uncomfortably ";
     for o in [P, L] {
         let l = ItemLayout::new(&f, &item("T", 30), o, 1, &|_| None);
-        let hidden = l.page_frame(&f, 1, &nav(5), None);
+        let hidden = l.page_frame(&f, 1, &nav(5), None, &|_| None);
         let shown = |t: &str, author: Option<&str>| {
             let c = ReaderControls {
                 title: t,
@@ -253,7 +253,7 @@ fn title_caps_at_three_lines_and_a_short_title_shrinks_the_panel() {
                 },
                 ..controls()
             };
-            l.page_frame(&f, 1, &nav(5), Some(&c))
+            l.page_frame(&f, 1, &nav(5), Some(&c), &|_| None)
         };
         let short = shown("Short", None);
         let long5 = shown(&word.repeat(25), None);
@@ -292,7 +292,7 @@ fn footnote_list_and_toc_geometry_keeps_the_classic_chrome() {
     for o in [P, L] {
         let (w, h) = ui::size(o);
         let (w, h) = (w as i32, h as i32);
-        let fr = note_page(&f, &common::note(), 0, o, 1, &|_| None);
+        let fr = note_page(&f, &common::note(), 0, o, 1);
         assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
         assert_eq!(hit_test(&fr, 20, 170), Some(Target::PrevPage));
         assert_eq!(hit_test(&fr, 20, 169), None);
@@ -322,7 +322,7 @@ fn footnote_list_and_toc_geometry_keeps_the_classic_chrome() {
         id: "n".into(),
         blocks: many.clone(),
     };
-    let classic = ItemLayout::for_note(&f, &note, P, 1, &|_| None).page_count();
+    let classic = ItemLayout::for_note(&f, &note, P, 1).page_count();
     let immersive = ItemLayout::from_blocks(&f, "S", None, &many, P, 1, &|_| None).page_count();
     assert!(immersive < classic, "{immersive} vs {classic}");
 }

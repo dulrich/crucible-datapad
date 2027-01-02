@@ -80,6 +80,17 @@ pub fn center(r: screen::Rect) -> (i32, i32) {
     (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2)
 }
 
+/// The layout's size lookup for a pixel lookup: a buffer counts only when both sides are positive and the raster is complete, as the device's PGM readers require.
+pub fn dims<'f, 'a>(
+    look: &'f dyn Fn(&str) -> Option<Gray<'a>>,
+) -> impl Fn(&str) -> Option<(u32, u32)> + 'f + use<'f, 'a> {
+    move |s| {
+        look(s)
+            .filter(|g| g.w > 0 && g.h > 0 && g.data.len() >= g.w as usize * g.h as usize)
+            .map(|g| (g.w, g.h))
+    }
+}
+
 /// One page of an unmarked item without image buffers (every image draws its placeholder);
 /// lays the item out for just this call.
 pub fn reading_item(
@@ -93,6 +104,7 @@ pub fn reading_item(
         page,
         &BarNav::default(),
         None,
+        &|_| None,
     )
 }
 
@@ -523,7 +535,13 @@ pub fn bar_frame(
     page: usize,
     nav: BarNav,
 ) -> Frame {
-    ItemLayout::new(f, item, o, preset, &|_| None).page_frame(f, page, &nav, Some(&controls()))
+    ItemLayout::new(f, item, o, preset, &|_| None).page_frame(
+        f,
+        page,
+        &nav,
+        Some(&controls()),
+        &|_| None,
+    )
 }
 
 /// The same page with the controls hidden.
@@ -535,7 +553,7 @@ pub fn hidden_frame(
     page: usize,
     nav: BarNav,
 ) -> Frame {
-    ItemLayout::new(f, item, o, preset, &|_| None).page_frame(f, page, &nav, None)
+    ItemLayout::new(f, item, o, preset, &|_| None).page_frame(f, page, &nav, None, &|_| None)
 }
 
 /// Every target of a Settings frame sits inside it with a 32 px margin, is at least 80 px both ways,

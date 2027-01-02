@@ -42,13 +42,13 @@ fn lay<'a>(
     preset: u8,
     img: &dyn Fn(&str) -> Option<Gray<'a>>,
 ) -> ItemLayout {
-    ItemLayout::from_blocks(f, "t", None, blocks, o, preset, img)
+    ItemLayout::from_blocks(f, "t", None, blocks, o, preset, &common::dims(img))
 }
 
 #[test]
 fn noteref_tap_hits_note_target_ahead_of_page_zones() {
     let f = Fonts::embedded();
-    let fr = book_layout(&f, P).page_frame(&f, 0, &book_nav(), None);
+    let fr = book_layout(&f, P).page_frame(&f, 0, &book_nav(), None, &|_| None);
     let notes: Vec<_> = fr
         .targets
         .iter()
@@ -173,7 +173,7 @@ fn progress_in_the_chrome_changes_only_when_given() {
     let f = Fonts::embedded();
     let item = common::item("T", 4);
     let l = ItemLayout::new(&f, &item, P, 1, &|_| None);
-    let a = l.page_frame(&f, 0, &BarNav::default(), None);
+    let a = l.page_frame(&f, 0, &BarNav::default(), None, &|_| None);
     let b = l.page_frame(
         &f,
         0,
@@ -182,6 +182,7 @@ fn progress_in_the_chrome_changes_only_when_given() {
             ..BarNav::default()
         },
         None,
+        &|_| None,
     );
     assert_ne!(a.surface.data(), b.surface.data());
     assert_eq!(a.targets, b.targets);
@@ -196,13 +197,13 @@ fn book_panel_targets_and_flags() {
         source: ui::Source::Book { author: None },
     };
     let l = book_layout(&f, P);
-    let fr = l.page_frame(&f, 0, &book_nav(), Some(&ctl));
+    let fr = l.page_frame(&f, 0, &book_nav(), Some(&ctl), &|_| None);
     let has = |fr: &ui::Frame, t: Target| fr.targets.iter().any(|(_, x)| *x == t);
     assert!(has(&fr, Target::Toc) && has(&fr, Target::PrevItem) && has(&fr, Target::Home));
     assert!(!has(&fr, Target::NextItem), "no next section");
     assert!(!has(&fr, Target::PrevPage) && !has(&fr, Target::NextPage));
     assert!(!has(&fr, Target::MarkRead), "books have no read mark");
-    let hidden = l.page_frame(&f, 0, &book_nav(), None);
+    let hidden = l.page_frame(&f, 0, &book_nav(), None, &|_| None);
     assert!(has(&hidden, Target::PrevPage) && has(&hidden, Target::NextPage));
     assert!(!has(&hidden, Target::Toc) && !has(&hidden, Target::Back));
 }
@@ -243,7 +244,7 @@ fn toc_rows_target_their_index_and_page() {
 #[test]
 fn note_page_has_back_and_pages_when_long() {
     let f = Fonts::embedded();
-    let fr = note_page(&f, &common::note(), 0, P, 1, &|_| None);
+    let fr = note_page(&f, &common::note(), 0, P, 1);
     assert!(fr.targets.iter().any(|(_, t)| *t == Target::Back));
     assert!(!fr.targets.iter().any(|(_, t)| *t == Target::MarkRead));
     assert_eq!(fr.pages, 1);
@@ -251,7 +252,7 @@ fn note_page_has_back_and_pages_when_long() {
     long.blocks = (0..40)
         .map(|i| para(&format!("Long note paragraph {i} with enough words to wrap onto a second line when drawn at body size on the page.")))
         .collect();
-    assert!(note_page(&f, &long, 0, P, 1, &|_| None).pages > 1);
+    assert!(note_page(&f, &long, 0, P, 1).pages > 1);
 }
 
 #[test]

@@ -554,7 +554,7 @@ mod tests {
             position: Some((2, 2)),
             progress: Some(want),
         };
-        let fresh = sec_layout(s).page_frame(&s.fonts, 0, &nav, None);
+        let fresh = sec_layout(s).page_frame(&s.fonts, 0, &nav, None, &|_| None);
         assert_eq!(
             s.frame.as_ref().unwrap().surface.data(),
             fresh.surface.data()
@@ -577,7 +577,10 @@ mod tests {
             progress: Some(expect),
             ..BarNav::default()
         };
-        let fresh = s.layout().unwrap().page_frame(&s.fonts, 4, &nav, None);
+        let fresh = s
+            .layout()
+            .unwrap()
+            .page_frame(&s.fonts, 4, &nav, None, &|_| None);
         assert_eq!(
             s.frame.as_ref().unwrap().surface.data(),
             fresh.surface.data()

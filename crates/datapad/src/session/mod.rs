@@ -511,7 +511,6 @@ impl Session {
                     *page,
                     self.orientation,
                     self.prefs.reader_preset(),
-                    &|_| None,
                 )
             }
             View::Search { query, page, .. } => {

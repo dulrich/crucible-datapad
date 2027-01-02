@@ -90,6 +90,7 @@ fn item_layout_is_per_orientation_and_dropped_on_open() {
             ..BarNav::default()
         },
         None,
+        &|_| None,
     );
     assert_eq!(f.surface.data(), fresh.surface.data());
     assert_eq!(f.pages, fresh.pages);

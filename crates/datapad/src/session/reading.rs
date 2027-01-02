@@ -183,7 +183,7 @@ impl Session {
                         marked,
                     },
                 });
-                Some(l.page_frame_with(&self.fonts, *page, &nav, c.as_ref(), &look))
+                Some(l.page_frame(&self.fonts, *page, &nav, c.as_ref(), &look))
             }
             (View::Book { section, page, .. }, Some(b)) => {
                 let l = r.fresh(*section, self.orientation, self.prefs.reader_preset())?;
@@ -201,7 +201,7 @@ impl Session {
                         author: b.book.author.as_deref(),
                     },
                 });
-                Some(l.page_frame_with(&self.fonts, *page, &nav, c.as_ref(), &look))
+                Some(l.page_frame(&self.fonts, *page, &nav, c.as_ref(), &look))
             }
             _ => None,
         }
@@ -228,7 +228,7 @@ impl Session {
                 (View::Item { item, .. }, None) => {
                     let heads = &r.heads;
                     let dims = |src: &str| head_dims(heads, src);
-                    ItemLayout::new_dims(&self.fonts, item, self.orientation, preset, &dims)
+                    ItemLayout::new(&self.fonts, item, self.orientation, preset, &dims)
                 }
                 (View::Book { .. }, Some(b)) => {
                     let sec = self.store.load_section(&b.book.id, &b.rev, section)?;
@@ -239,7 +239,7 @@ impl Session {
                     let images = &r.images;
                     // Dims from the bytes already in hand (a section's images are eager).
                     let dims = |src: &str| pixels_of(images, src).map(|g| (g.w, g.h));
-                    ItemLayout::from_blocks_dims(
+                    ItemLayout::from_blocks(
                         &self.fonts,
                         &b.book.title,
                         None,

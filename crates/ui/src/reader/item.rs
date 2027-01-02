@@ -20,29 +20,15 @@ pub struct ItemLayout {
 }
 
 impl ItemLayout {
-    /// Lay `item` out for `orientation`. `images` maps an image block's `src` to its pixels; only
-    /// the size is kept (a missing, unreadable or mismatched image lays out as its placeholder),
-    /// and the pixels are supplied again at draw time ([`ItemLayout::page_frame_with`]).
-    pub fn new<'a>(
-        fonts: &Fonts,
-        item: &ReadingItem,
-        orientation: Orientation,
-        preset: u8,
-        images: &dyn Fn(&str) -> Option<Gray<'a>>,
-    ) -> ItemLayout {
-        ItemLayout::new_dims(fonts, item, orientation, preset, &gray_dims(images))
-    }
-
-    /// [`ItemLayout::new`] from decoded sizes: `dims` gives the `(w, h)` of a `src` whose file is a
-    /// readable PGM (header valid, raster complete), else `None`.
-    pub fn new_dims(
+    /// Lay `item` out for `orientation`. `dims` gives the `(w, h)` of an image block's `src` whose file is a readable PGM (header valid, raster complete), else `None`; only the size is kept (an image with no size lays out as its placeholder), and the pixels are supplied at draw time ([`ItemLayout::page_frame`]).
+    pub fn new(
         fonts: &Fonts,
         item: &ReadingItem,
         orientation: Orientation,
         preset: u8,
         dims: &dyn Fn(&str) -> Option<(u32, u32)>,
     ) -> ItemLayout {
-        ItemLayout::from_blocks_dims(
+        ItemLayout::from_blocks(
             fonts,
             &item.title,
             Some((&item.title, item.publication.as_deref())),
@@ -55,29 +41,8 @@ impl ItemLayout {
 
     /// Lay out `blocks` (a book section, an item body) for the immersive page. `header` is the chrome title;
     /// `lead` is an optional `(title, publication)` drawn as heading lines before the blocks
-    /// (a book section or a note passes `None`). Block indices in anchors index `blocks`.
-    pub fn from_blocks<'a>(
-        fonts: &Fonts,
-        header: &str,
-        lead: Option<(&str, Option<&str>)>,
-        blocks: &[Block],
-        orientation: Orientation,
-        preset: u8,
-        images: &dyn Fn(&str) -> Option<Gray<'a>>,
-    ) -> ItemLayout {
-        ItemLayout::from_blocks_dims(
-            fonts,
-            header,
-            lead,
-            blocks,
-            orientation,
-            preset,
-            &gray_dims(images),
-        )
-    }
-
-    /// [`ItemLayout::from_blocks`] from decoded sizes (see [`ItemLayout::new_dims`]).
-    pub fn from_blocks_dims(
+    /// (a book section or a note passes `None`). Block indices in anchors index `blocks`. `dims` is as in [`ItemLayout::new`].
+    pub fn from_blocks(
         fonts: &Fonts,
         header: &str,
         lead: Option<(&str, Option<&str>)>,
@@ -128,12 +93,11 @@ impl ItemLayout {
     }
 
     /// A footnote body: the note's blocks, no title lines, chrome title `Note`.
-    pub fn for_note<'a>(
+    pub fn for_note(
         fonts: &Fonts,
         note: &Note,
         orientation: Orientation,
         preset: u8,
-        images: &dyn Fn(&str) -> Option<Gray<'a>>,
     ) -> ItemLayout {
         ItemLayout::build(
             fonts,
@@ -142,7 +106,7 @@ impl ItemLayout {
             &note.blocks,
             Geo::new(orientation),
             preset,
-            &gray_dims(images),
+            &|_| None,
         )
     }
 
@@ -245,20 +209,8 @@ impl ItemLayout {
     /// the page-turn thirds (the middle third has none). Shown: the strip and panel controls,
     /// then `HideControls` over everything else. The pagination is the hidden body's in both
     /// states.
-    pub fn page_frame(
-        &self,
-        fonts: &Fonts,
-        page: usize,
-        nav: &BarNav,
-        controls: Option<&ReaderControls>,
-    ) -> Frame {
-        self.page_frame_with(fonts, page, nav, controls, &|_| None)
-    }
-
-    /// [`ItemLayout::page_frame`] with `pixels`, the draw-time lookup from an image block's `src`
-    /// to its pixels. A found image whose lookup is `None`, or whose size differs from the laid-out
-    /// one, draws the placeholder at the laid-out height.
-    pub fn page_frame_with<'a>(
+    /// `pixels` is the draw-time lookup from an image block's `src` to its pixels: a found image whose lookup is `None`, or whose size differs from the laid-out one, draws the placeholder at the laid-out height.
+    pub fn page_frame<'a>(
         &self,
         fonts: &Fonts,
         page: usize,
@@ -356,30 +308,17 @@ impl ItemLayout {
     }
 }
 
-/// Adapt a pixel lookup to a size lookup: a buffer counts only when [`parse_pgm`]-style checks
-/// hold (both sides positive, raster complete).
-fn gray_dims<'f, 'a>(
-    images: &'f dyn Fn(&str) -> Option<Gray<'a>>,
-) -> impl Fn(&str) -> Option<(u32, u32)> + 'f + use<'f, 'a> {
-    move |s| {
-        images(s)
-            .filter(|g| g.w > 0 && g.h > 0 && g.data.len() >= g.w as usize * g.h as usize)
-            .map(|g| (g.w, g.h))
-    }
-}
-
 /// Minimum width of a note-reference hit rect.
 pub(super) const NOTE_MIN_W: i32 = 64;
 
 /// A footnote page: `note`'s blocks laid out like an item page, paged when long, with Back.
 /// Convenience over [`ItemLayout::for_note`] + [`ItemLayout::note_frame`].
-pub fn note_page<'a>(
+pub fn note_page(
     fonts: &Fonts,
     note: &Note,
     page: usize,
     orientation: Orientation,
     preset: u8,
-    images: &dyn Fn(&str) -> Option<Gray<'a>>,
 ) -> Frame {
-    ItemLayout::for_note(fonts, note, orientation, preset, images).note_frame(fonts, page)
+    ItemLayout::for_note(fonts, note, orientation, preset).note_frame(fonts, page)
 }

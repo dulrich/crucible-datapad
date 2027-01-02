@@ -127,7 +127,13 @@ pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
             dashboard(f, &usb_input(UsbControl::Button), o)
         }),
         row("reading-item-marked", Os::Both, |o| {
-            ItemLayout::new(f, &item, o, 1, &|_| None).page_frame(f, 0, &BarNav::default(), None)
+            ItemLayout::new(f, &item, o, 1, &|_| None).page_frame(
+                f,
+                0,
+                &BarNav::default(),
+                None,
+                &|_| None,
+            )
         }),
         strip_row("reading-index-pending", Os::Portrait, |_| {
             reading_index(
@@ -217,13 +223,8 @@ pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
                     data: &buf[..],
                 })
             };
-            ItemLayout::new(f, &it, P, 1, &look).page_frame_with(
-                f,
-                0,
-                &BarNav::default(),
-                None,
-                &look,
-            )
+            let sizes = dims(&look);
+            ItemLayout::new(f, &it, P, 1, &sizes).page_frame(f, 0, &BarNav::default(), None, &look)
         }),
         row("reading-item-image-placeholder", Os::Portrait, |_| {
             let buf = gradient(100, 50);
@@ -246,13 +247,8 @@ pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
                     data: &buf[..],
                 })
             };
-            ItemLayout::new(f, &it, P, 1, &look).page_frame_with(
-                f,
-                0,
-                &BarNav::default(),
-                None,
-                &look,
-            )
+            let sizes = dims(&look);
+            ItemLayout::new(f, &it, P, 1, &sizes).page_frame(f, 0, &BarNav::default(), None, &look)
         }),
         strip_row("reading-index-today", Os::Both, |o| {
             reading_index(
@@ -288,6 +284,7 @@ pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
                 0,
                 &BarNav::default(),
                 None,
+                &|_| None,
             )
         }),
         row("reading-item-progress", Os::Portrait, |_| {
@@ -299,13 +296,14 @@ pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
                     ..nav(7)
                 },
                 None,
+                &|_| None,
             )
         }),
         row("book-page-noteref", Os::Portrait, |_| {
-            book_layout(f, P).page_frame(f, 0, &book_nav(), None)
+            book_layout(f, P).page_frame(f, 0, &book_nav(), None, &|_| None)
         }),
         row("book-page-landscape", Os::Landscape, |_| {
-            book_layout(f, L).page_frame(f, 0, &BarNav::default(), None)
+            book_layout(f, L).page_frame(f, 0, &BarNav::default(), None, &|_| None)
         }),
         row("toc-index", Os::Portrait, |_| toc_index(f, &toc(), 0, P)),
         row("toc-index-page2", Os::Portrait, |_| {
@@ -313,7 +311,7 @@ pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
         }),
         row("toc-index-empty", Os::Portrait, |_| toc_index(f, &[], 0, P)),
         row("note-page", Os::Portrait, |_| {
-            note_page(f, &note(), 0, P, 1, &|_| None)
+            note_page(f, &note(), 0, P, 1)
         }),
         strip_row("bookshelf-index-converted", Os::Portrait, |_| {
             bookshelf_index(f, &converted_shelf(), 0, P, None, 0)
@@ -397,7 +395,13 @@ pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
                 },
                 ..controls()
             };
-            ItemLayout::new(f, &long, o, 1, &|_| None).page_frame(f, 0, &nav(3), Some(&ctl))
+            ItemLayout::new(f, &long, o, 1, &|_| None).page_frame(
+                f,
+                0,
+                &nav(3),
+                Some(&ctl),
+                &|_| None,
+            )
         }),
         strip_row("reading-item-shown-short-title", Os::Both, |o| {
             let ctl = ui::ReaderControls {
@@ -410,7 +414,13 @@ pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
                 },
                 ..controls()
             };
-            ItemLayout::new(f, &item, o, 1, &|_| None).page_frame(f, 1, &nav(3), Some(&ctl))
+            ItemLayout::new(f, &item, o, 1, &|_| None).page_frame(
+                f,
+                1,
+                &nav(3),
+                Some(&ctl),
+                &|_| None,
+            )
         }),
         strip_row("book-page-shown", Os::Both, |o| {
             let ctl = ui::ReaderControls {
@@ -420,7 +430,7 @@ pub fn golden_fixtures(f: &Fonts) -> Vec<(&'static str, bool, Frame)> {
                     author: Some("George Orwell"),
                 },
             };
-            book_layout(f, o).page_frame(f, 0, &book_nav(), Some(&ctl))
+            book_layout(f, o).page_frame(f, 0, &book_nav(), Some(&ctl), &|_| None)
         }),
         strip_row("dashboard-burn-arc", Os::Both, |o| {
             dashboard(f, &burn_input(BurnStyle::Arc), o)

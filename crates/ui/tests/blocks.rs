@@ -1,6 +1,6 @@
 mod common;
 
-use common::reading_item;
+use common::{dims, reading_item};
 use feeds::models::{Block, BlockKind};
 use ui::{parse_pgm, BarNav, Fonts, Gray, ItemLayout, Orientation};
 
@@ -71,6 +71,7 @@ fn image_never_splits_across_pages() {
             data: &buf[..],
         })
     };
+    let sizes = dims(&look);
     let mut moved = false;
     for n in 1..40 {
         let mut it = common::image_item(Some("item-0/img/0.pgm"), 600, 300, "x");
@@ -78,13 +79,13 @@ fn image_never_splits_across_pages() {
         for _ in 0..n {
             it.blocks.insert(0, para.clone());
         }
-        let pages = ItemLayout::new(&f, &it, P, 1, &look)
-            .page_frame_with(&f, 0, &BarNav::default(), None, &look)
+        let pages = ItemLayout::new(&f, &it, P, 1, &sizes)
+            .page_frame(&f, 0, &BarNav::default(), None, &look)
             .pages;
         let per_page: Vec<usize> = (0..pages)
             .map(|p| {
                 solid_rows(
-                    &ItemLayout::new(&f, &it, P, 1, &look).page_frame_with(
+                    &ItemLayout::new(&f, &it, P, 1, &sizes).page_frame(
                         &f,
                         p,
                         &BarNav::default(),
@@ -123,7 +124,14 @@ fn mismatched_or_missing_buffer_draws_placeholder() {
             data: &small[..],
         })
     };
-    let a = ItemLayout::new(&f, &it, P, 1, &wrong).page_frame(&f, 0, &BarNav::default(), None);
+    let wrong_sizes = dims(&wrong);
+    let a = ItemLayout::new(&f, &it, P, 1, &wrong_sizes).page_frame(
+        &f,
+        0,
+        &BarNav::default(),
+        None,
+        &|_| None,
+    );
     assert_eq!(a.surface.data(), &want[..], "wrong size == no buffer");
     let short = [0x77u8; 10];
     let trunc = |_: &str| {
@@ -133,7 +141,14 @@ fn mismatched_or_missing_buffer_draws_placeholder() {
             data: &short[..],
         })
     };
-    let b = ItemLayout::new(&f, &it, P, 1, &trunc).page_frame(&f, 0, &BarNav::default(), None);
+    let trunc_sizes = dims(&trunc);
+    let b = ItemLayout::new(&f, &it, P, 1, &trunc_sizes).page_frame(
+        &f,
+        0,
+        &BarNav::default(),
+        None,
+        &|_| None,
+    );
     assert_eq!(b.surface.data(), &want[..], "short data == no buffer");
     // src null never consults the lookup.
     let null = common::image_item(None, 600, 300, "alt text");
@@ -145,7 +160,14 @@ fn mismatched_or_missing_buffer_draws_placeholder() {
             data: &ok[..],
         })
     };
-    let c = ItemLayout::new(&f, &null, P, 1, &look).page_frame(&f, 0, &BarNav::default(), None);
+    let sizes = dims(&look);
+    let c = ItemLayout::new(&f, &null, P, 1, &sizes).page_frame(
+        &f,
+        0,
+        &BarNav::default(),
+        None,
+        &|_| None,
+    );
     assert_eq!(solid_rows(&c, 0x77, 600), 0);
 }
 
@@ -160,14 +182,10 @@ fn oversized_image_and_deep_levels_do_not_panic() {
             data: &buf[..],
         })
     };
+    let sizes = dims(&look);
     let it = common::image_item(Some("item-0/img/0.pgm"), 900, 1500, "tall");
-    let fr = ItemLayout::new(&f, &it, P, 1, &look).page_frame_with(
-        &f,
-        1,
-        &BarNav::default(),
-        None,
-        &look,
-    );
+    let fr =
+        ItemLayout::new(&f, &it, P, 1, &sizes).page_frame(&f, 1, &BarNav::default(), None, &look);
     let pages = fr.pages;
     assert!(pages >= 2);
     assert!(solid_rows(&fr, 0x77, 600) <= 1344, "clipped to the body");
@@ -191,7 +209,7 @@ fn cached_layout_pages_equal_fresh_renders_both_orientations() {
         assert!(pages > 1, "{o:?} multi-page");
         for p in 0..pages + 1 {
             let (a, b) = (
-                layout.page_frame(&f, p, &BarNav::default(), None),
+                layout.page_frame(&f, p, &BarNav::default(), None, &|_| None),
                 reading_item(&f, &it, p, o),
             );
             assert_eq!(a.surface.data(), b.surface.data(), "{o:?} page {p}");

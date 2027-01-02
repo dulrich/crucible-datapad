@@ -48,7 +48,7 @@ impl Geo {
     }
     /// The start index of each page of list rows of the given heights (at least one page).
     pub(super) fn pages(self, heights: &[i32]) -> Vec<usize> {
-        pages_of(heights, self.body_bottom() - BODY_TOP)
+        pages_of(heights, self.body_bottom() - self.top)
     }
 }
 
@@ -125,7 +125,7 @@ pub(super) fn page_zones(w: i32, top: i32, h: u32) -> [(Rect, Target); 2] {
     ]
 }
 
-/// The pager footer (`page` of `count` pages, the arrows) and the page zones under the header.
+/// The pager footer (`page` of `count` pages, the arrows) and the page zones from `g.top` down.
 pub(super) fn pager_footer(
     c: &mut Canvas,
     g: Geo,
@@ -140,5 +140,5 @@ pub(super) fn pager_footer(
     if page + 1 < count {
         c.right(Weight::Bold, "›", 64.0, g.w - M, g.h - 32, 0x40);
     }
-    page_zones(g.w, BODY_TOP, (g.h - BODY_TOP) as u32)
+    page_zones(g.w, g.top, (g.h - g.top) as u32)
 }

@@ -549,6 +549,7 @@ fn mark_read_target_and_states() {
                     page,
                     &BarNav::default(),
                     Some(&ctl),
+                    &|_| None,
                 );
                 let (r, _) = fr
                     .targets

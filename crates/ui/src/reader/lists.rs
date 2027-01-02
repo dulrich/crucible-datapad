@@ -54,6 +54,44 @@ pub(crate) fn draw_rows(
     hits
 }
 
+/// [`draw_rows`] for a list or an online list: from `g.top`, over the row span of the orientation (landscape: only the text column opens a row, so the margins page-turn).
+pub(super) fn list_rows(
+    c: &mut Canvas,
+    g: Geo,
+    heights: &[i32],
+    range: std::ops::Range<usize>,
+    row: impl FnMut(&mut Canvas, usize, i32) -> Target,
+) -> Vec<(Rect, Target)> {
+    let span = match g.o {
+        Orientation::Landscape => (g.tx, MEASURE),
+        Orientation::Portrait => (0, g.w),
+    };
+    draw_rows(c, g.top, heights, range, span, row)
+}
+
+/// Draw one index entry's row: the text column, busy or normal ink.
+pub(super) fn draw_entry(
+    c: &mut Canvas,
+    g: Geo,
+    (y, h): (i32, i32),
+    lines: &[String],
+    meta: &str,
+    busy: bool,
+) {
+    let ink = if busy { RowInk::Busy } else { RowInk::Normal };
+    draw_row(
+        c,
+        RowSpec {
+            tx0: g.tx,
+            y,
+            h,
+            lines,
+            meta,
+            ink,
+        },
+    );
+}
+
 /// The paginated list frame shared by the reading queues, the Bookshelf and the contents: the
 /// header (`head`), the pager footer, the empty-list note and the row loop. `heights` is each
 /// row's height; `row` draws row `k` at `y` and returns the target a tap on it opens.
@@ -118,19 +156,9 @@ pub(super) fn paged_list(
         }
         _ => {}
     }
-    // Landscape: only the text column opens a row; the margins page-turn.
-    let span = match orientation {
-        Orientation::Landscape => (g.tx, MEASURE),
-        Orientation::Portrait => (0, g.w),
-    };
-    let hits = draw_rows(
-        &mut c,
-        BODY_TOP,
-        heights,
-        starts[page]..end,
-        span,
-        |c, k, y| row(c, g, k, y),
-    );
+    let hits = list_rows(&mut c, g, heights, starts[page]..end, |c, k, y| {
+        row(c, g, k, y)
+    });
     front.extend(hits);
     front.extend(back);
     front.extend(zones);
@@ -258,19 +286,8 @@ pub(super) fn index_frame(
         head,
         blank,
         |c, g, k, y| {
-            let (e, lines, row_h) = (&rows_in[k], &titles[k], heights[k]);
-            let ink = if e.busy { RowInk::Busy } else { RowInk::Normal };
-            draw_row(
-                c,
-                RowSpec {
-                    tx0: g.tx,
-                    y,
-                    h: row_h,
-                    lines,
-                    meta: &e.meta,
-                    ink,
-                },
-            );
+            let e = &rows_in[k];
+            draw_entry(c, g, (y, heights[k]), &titles[k], &e.meta, e.busy);
             e.target.clone()
         },
     )

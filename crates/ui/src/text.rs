@@ -45,6 +45,36 @@ pub struct WrapLine {
     pub end: u32,
 }
 
+/// Marks the synthetic space joining two words (it has no source offset).
+const SYNTH: u32 = u32::MAX;
+
+/// One char of a word or line being wrapped.
+#[derive(Clone, Copy)]
+struct C {
+    ch: char,
+    w: Weight,
+    tag: u32,
+    src: u32,
+}
+
+/// The [`WrapLine`] of a line's chars: pieces split on weight and tag.
+fn to_line(cs: &[C]) -> WrapLine {
+    let mut pieces: Vec<(String, Weight, u32)> = Vec::new();
+    for c in cs {
+        match pieces.last_mut() {
+            Some((t, lw, lt)) if *lw == c.w && *lt == c.tag => t.push(c.ch),
+            _ => pieces.push((c.ch.to_string(), c.w, c.tag)),
+        }
+    }
+    let start = cs.iter().find(|c| c.src != SYNTH).map_or(0, |c| c.src);
+    let end = cs
+        .iter()
+        .rev()
+        .find(|c| c.src != SYNTH)
+        .map_or(0, |c| c.src + 1);
+    WrapLine { pieces, start, end }
+}
+
 type GlyphCache = RefCell<HashMap<(Weight, u32, char), (Metrics, Vec<u8>)>>;
 
 /// Memoised `wrap` results keyed by (weight, px bits, max width, text); cleared past `WRAP_MEMO_CAP`.
@@ -310,22 +340,10 @@ impl Fonts {
             .collect()
     }
 
-    /// [`Fonts::wrap_runs`] over [`Run`]s that carry a source offset and a tag. Every output line
-    /// reports the source range it covers, taken from the offsets of its first and last non-space
-    /// characters (never from re-counting the wrapped text); pieces split on weight and tag.
-    pub fn wrap_tagged(&self, runs: &[Run], px: f32, max_w: i32) -> Vec<WrapLine> {
-        /// Marks the synthetic space joining two words (it has no source offset).
-        const SYNTH: u32 = u32::MAX;
-        #[derive(Clone, Copy)]
-        struct C {
-            ch: char,
-            w: Weight,
-            tag: u32,
-            src: u32,
-        }
-        type Cs = Vec<C>;
-        let mut words: Vec<Cs> = Vec::new();
-        let mut word: Cs = Vec::new();
+    /// The words of `runs`: split at whitespace (across run boundaries), unsupported glyphs dropped, each char keeping its weight, tag and source offset.
+    fn split_words(&self, runs: &[Run]) -> Vec<Vec<C>> {
+        let mut words = Vec::new();
+        let mut word = Vec::new();
         for r in runs {
             for (i, ch) in r.text.chars().enumerate() {
                 if ch.is_whitespace() {
@@ -345,24 +363,16 @@ impl Fonts {
         if !word.is_empty() {
             words.push(word);
         }
-        let to_line = |cs: &Cs| -> WrapLine {
-            let mut pieces: Vec<(String, Weight, u32)> = Vec::new();
-            for c in cs {
-                match pieces.last_mut() {
-                    Some((t, lw, lt)) if *lw == c.w && *lt == c.tag => t.push(c.ch),
-                    _ => pieces.push((c.ch.to_string(), c.w, c.tag)),
-                }
-            }
-            let start = cs.iter().find(|c| c.src != SYNTH).map_or(0, |c| c.src);
-            let end = cs
-                .iter()
-                .rev()
-                .find(|c| c.src != SYNTH)
-                .map_or(0, |c| c.src + 1);
-            WrapLine { pieces, start, end }
-        };
+        words
+    }
+
+    /// [`Fonts::wrap_runs`] over [`Run`]s that carry a source offset and a tag. Every output line
+    /// reports the source range it covers, taken from the offsets of its first and last non-space
+    /// characters (never from re-counting the wrapped text); pieces split on weight and tag.
+    pub fn wrap_tagged(&self, runs: &[Run], px: f32, max_w: i32) -> Vec<WrapLine> {
+        let words = self.split_words(runs);
         let mut lines: Vec<WrapLine> = Vec::new();
-        let mut cur: Cs = Vec::new();
+        let mut cur: Vec<C> = Vec::new();
         let mut cur_acc = Acc::default();
         for word in words {
             // Width of the line extended by the joining space and this word, without copying it.
@@ -391,7 +401,7 @@ impl Fonts {
             if !cur.is_empty() {
                 lines.push(to_line(&std::mem::take(&mut cur)));
             }
-            let mut piece: Cs = Vec::new();
+            let mut piece: Vec<C> = Vec::new();
             let mut pacc = Acc::default();
             for &c in &word {
                 let mut t = pacc;
@@ -641,7 +651,7 @@ mod tests {
         assert_eq!(f.ellipsize(Weight::Medium, "ok", 30.0, 200), "ok");
     }
 
-    /// The pre-linear `wrap_tagged` (whole-line `width` per candidate), kept as the reference.
+    /// The pre-linear `wrap_tagged` fill loop (whole-line `width` per candidate), kept as the reference; it shares the splitter and `to_line`.
     fn ref_measure(f: &Fonts, w: Weight, s: &str, px: f32) -> i32 {
         let font = f.font(w);
         let s = f.clean(w, s);
@@ -656,53 +666,7 @@ mod tests {
     }
 
     fn ref_wrap_tagged(f: &Fonts, runs: &[Run], px: f32, max_w: i32) -> Vec<WrapLine> {
-        const SYNTH: u32 = u32::MAX;
-        #[derive(Clone, Copy)]
-        struct C {
-            ch: char,
-            w: Weight,
-            tag: u32,
-            src: u32,
-        }
-        type Cs = Vec<C>;
-        let mut words: Vec<Cs> = Vec::new();
-        let mut word: Cs = Vec::new();
-        for r in runs {
-            for (i, ch) in r.text.chars().enumerate() {
-                if ch.is_whitespace() {
-                    if !word.is_empty() {
-                        words.push(std::mem::take(&mut word));
-                    }
-                } else if f.supported(r.w, ch) {
-                    word.push(C {
-                        ch,
-                        w: r.w,
-                        tag: r.tag,
-                        src: r.src + i as u32,
-                    });
-                }
-            }
-        }
-        if !word.is_empty() {
-            words.push(word);
-        }
-        let to_line = |cs: &Cs| -> WrapLine {
-            let mut pieces: Vec<(String, Weight, u32)> = Vec::new();
-            for c in cs {
-                match pieces.last_mut() {
-                    Some((t, lw, lt)) if *lw == c.w && *lt == c.tag => t.push(c.ch),
-                    _ => pieces.push((c.ch.to_string(), c.w, c.tag)),
-                }
-            }
-            let start = cs.iter().find(|c| c.src != SYNTH).map_or(0, |c| c.src);
-            let end = cs
-                .iter()
-                .rev()
-                .find(|c| c.src != SYNTH)
-                .map_or(0, |c| c.src + 1);
-            WrapLine { pieces, start, end }
-        };
-        let width = |cs: &Cs| -> i32 {
+        let width = |cs: &[C]| -> i32 {
             let mut runs: Vec<(String, Weight)> = Vec::new();
             for c in cs {
                 match runs.last_mut() {
@@ -713,8 +677,8 @@ mod tests {
             runs.iter().map(|(t, w)| ref_measure(f, *w, t, px)).sum()
         };
         let mut lines: Vec<WrapLine> = Vec::new();
-        let mut cur: Cs = Vec::new();
-        for word in words {
+        let mut cur: Vec<C> = Vec::new();
+        for word in f.split_words(runs) {
             let mut cand = cur.clone();
             if let Some(&l) = cand.last() {
                 let tag = if word[0].tag == l.tag { l.tag } else { 0 };
@@ -733,7 +697,7 @@ mod tests {
             if !cur.is_empty() {
                 lines.push(to_line(&std::mem::take(&mut cur)));
             }
-            let mut piece: Cs = Vec::new();
+            let mut piece: Vec<C> = Vec::new();
             for &c in &word {
                 piece.push(c);
                 if width(&piece) > max_w && piece.len() > 1 {

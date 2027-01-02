@@ -1,8 +1,8 @@
 //! The Shelf (the Bookshelf's first page) and the online book list: rows, the order control, the
 //! letter page and the notices.
 
-use super::lists::{draw_row, index_frame, row_height, wrap_title, Blank, IdxRow, ListHead};
-use super::lists::{RowInk, RowSpec};
+use super::lists::{draw_entry, index_frame, list_rows, row_height, wrap_title};
+use super::lists::{Blank, IdxRow, ListHead};
 use super::*;
 use crate::controls::{outline_button, seg_control, Segment};
 use crate::strip::{strip_heading, top_strip, Slot, Strip, StripLeft};
@@ -130,8 +130,16 @@ pub struct BrowseInput<'a> {
 /// Rows a page of an online list holds: rows are two title lines high, so it depends on the
 /// orientation only.
 pub fn browse_rows(orientation: Orientation) -> u32 {
-    let g = Geo::new(orientation);
-    ((g.h - BODY_FOOT - ROWS_TOP) / row_height(orientation, 2)) as u32
+    let g = browse_geo(orientation);
+    ((g.body_bottom() - g.top) / row_height(orientation, 2)) as u32
+}
+
+/// The online list's geometry: its rows start under the control row.
+fn browse_geo(orientation: Orientation) -> Geo {
+    Geo {
+        top: ROWS_TOP,
+        ..Geo::new(orientation)
+    }
 }
 
 /// The online list in `orientation`: the strip (`home | list`, magnifier; the title and
@@ -140,7 +148,7 @@ pub fn browse_rows(orientation: Orientation) -> u32 {
 /// the strip's, `Sort`, `Letters`, the rows' `OpenBook`, `Letter`, `Retry`, `PrevPage` /
 /// `NextPage`.
 pub fn browse(fonts: &Fonts, input: &BrowseInput, orientation: Orientation) -> Frame {
-    let g = Geo::new(orientation);
+    let g = browse_geo(orientation);
     let mut c = Canvas::new(fonts, orientation);
     let n = browse_rows(orientation);
     let strip = Strip {
@@ -182,35 +190,12 @@ pub fn browse(fonts: &Fonts, input: &BrowseInput, orientation: Orientation) -> F
             let h = row_height(orientation, 2);
             let shown = rows.len().min(n as usize);
             let heights = vec![h; shown];
-            // Landscape: only the text column opens a row; the margins page-turn.
-            let span = match orientation {
-                Orientation::Landscape => (g.tx, MEASURE),
-                Orientation::Portrait => (0, g.w),
-            };
-            targets.extend(super::lists::draw_rows(
-                &mut c,
-                ROWS_TOP,
-                &heights,
-                0..shown,
-                span,
-                |c, k, y| {
-                    let r = &rows[k];
-                    let lines = wrap_title(c.f, &r.title);
-                    let ink = if r.busy { RowInk::Busy } else { RowInk::Normal };
-                    draw_row(
-                        c,
-                        RowSpec {
-                            tx0: g.tx,
-                            y,
-                            h,
-                            lines: &lines,
-                            meta: &r.meta,
-                            ink,
-                        },
-                    );
-                    Target::OpenBook(r.id.clone())
-                },
-            ));
+            targets.extend(list_rows(&mut c, g, &heights, 0..shown, |c, k, y| {
+                let r = &rows[k];
+                let lines = wrap_title(c.f, &r.title);
+                draw_entry(c, g, (y, h), &lines, &r.meta, r.busy);
+                Target::OpenBook(r.id.clone())
+            }));
         }
         BrowseBody::Letters(letters) => {
             let cols: i32 = match orientation {
@@ -249,7 +234,7 @@ pub fn browse(fonts: &Fonts, input: &BrowseInput, orientation: Orientation) -> F
                     y + 60,
                     0x70,
                 );
-                let h = g.h - BODY_FOOT - ROWS_TOP;
+                let h = g.body_bottom() - g.top;
                 let r = Rect::new(SIDE, ROWS_TOP, (g.w - 2 * SIDE) as u32, h as u32);
                 targets.push((r, Target::Retry));
             }
@@ -262,9 +247,7 @@ pub fn browse(fonts: &Fonts, input: &BrowseInput, orientation: Orientation) -> F
         // Offsets need not be page-aligned (a letter jump): count the pages from the top row.
         let page = offset.div_ceil(n) as usize;
         let count = page + (total.saturating_sub(offset).div_ceil(n) as usize).max(1);
-        // Its zones start at the shared body top; this frame's start under the control row.
-        let _ = pager_footer(&mut c, g, page, count);
-        zones.extend(page_zones(g.w, ROWS_TOP, (g.h - ROWS_TOP) as u32));
+        zones.extend(pager_footer(&mut c, g, page, count));
     }
     targets.extend(zones);
     c.targets = targets;
