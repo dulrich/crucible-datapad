@@ -2,21 +2,20 @@
 
 use crate::away;
 use crate::clock;
-use crate::config::{AwayMode, UsbMode};
+use crate::config::AwayMode;
 use crate::net;
 use crate::session::Session;
 use crate::store::{K_ASTRO, K_DAILY, K_RATE, K_READING, K_WEATHER};
 use crate::view::View;
 use feeds::cache::{Cache, Cached};
-use screen::Orientation;
 use serde::de::DeserializeOwned;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use ui::{
-    Astro, BarNav, CardId, Daily, DashboardInput, DeviceStatus, Feed, Forecast, Frame, IndexMarks,
-    QueueId, RateLimits, ReadingIndex, SearchHit, SearchRow, SettingsInput, Target,
-    AUTO_AWAY_CHOICES_MIN, REFRESH_CHOICES_MIN,
+    Astro, AwayChoice, BarNav, CardId, Daily, DashboardInput, DeviceStatus, Feed, Forecast, Frame,
+    IndexMarks, LightPreset, QueueId, RateLimits, ReadingIndex, SearchHit, SearchRow,
+    SettingsInput, Target, REFRESH_CHOICES_MIN,
 };
 
 /// One cached feed read, before any `now`-dependent classification.
@@ -451,36 +450,38 @@ impl Session {
 
     pub(super) fn settings_input(&self) -> SettingsInput {
         let mins = self.refresh_secs() / 60;
-        let refresh = (0..REFRESH_CHOICES_MIN.len())
-            .min_by_key(|&i| u64::from(REFRESH_CHOICES_MIN[i]).abs_diff(mins))
-            .unwrap_or(0);
-        // A custom config value (not a choice) selects no segment: len is past the end.
-        let auto_away = AUTO_AWAY_CHOICES_MIN
-            .iter()
-            .position(|&m| m == self.auto_away_min())
-            .unwrap_or(AUTO_AWAY_CHOICES_MIN.len()) as u8;
-        // The USB mode shown is the one for the next launch (override, else the launch value).
-        let usb = self.prefs.usb_mode(&self.cfg);
+        let refresh_min = REFRESH_CHOICES_MIN
+            .into_iter()
+            .min_by_key(|&m| u64::from(m).abs_diff(mins))
+            .unwrap_or(REFRESH_CHOICES_MIN[0]);
+        let light = usize::from(self.light.selected());
         let tab = match &self.view {
             View::Settings { tab, .. } => *tab,
             _ => self.settings_tab,
         };
         SettingsInput {
-            away_mode: self.effective_mode().index(),
-            light: self.light.selected(),
-            light_level: self.light.levels()[usize::from(self.light.selected())],
+            away_mode: match self.effective_mode() {
+                AwayMode::None => AwayChoice::None,
+                AwayMode::Gallery => AwayChoice::Gallery,
+                AwayMode::Quote => AwayChoice::Quote,
+                AwayMode::GalleryQuote => AwayChoice::Both,
+                AwayMode::Mixed => AwayChoice::Mixed,
+            },
+            light: LightPreset::ALL[light],
+            light_level: self.light.levels()[light],
             light_down: self.light.can_step(-1),
             light_up: self.light.can_step(1),
-            orientation: u8::from(self.orientation == Orientation::Landscape),
-            reader_size: self.prefs.reader_preset(),
-            density: self.prefs.density_preset(),
-            refresh: refresh as u8,
-            auto_away,
+            orientation: self.orientation,
+            reader_size: self.prefs.reader_size(),
+            density: self.prefs.density(),
+            refresh_min,
+            auto_away_min: self.auto_away_min(),
             suspend: self.suspend_enabled(),
-            usb_mode: u8::from(usb == UsbMode::Handback),
-            burn_style: self.prefs.burn_style().index(),
-            after_nav: self.prefs.after_nav_preset(),
-            quote_size: self.prefs.quote_size().index(),
+            // The mode for the next launch (override, else the launch value).
+            usb_mode: self.prefs.usb_mode(&self.cfg),
+            burn_style: self.prefs.burn_style(),
+            after_nav: self.prefs.after_nav(),
+            quote_size: self.prefs.quote_size(),
             quote_sets: if tab == ui::SettingsTab::Away {
                 away::set_rows(&self.prefs.quote_sets(), &away::cached_sets(&self.cache))
                     .into_iter()

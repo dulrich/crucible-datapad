@@ -150,7 +150,7 @@ pub(crate) fn top_strip(
         s,
         seg_all,
         LIGHT_SEGMENTS as usize,
-        usize::from(active.min(LIGHT_SEGMENTS - 1)),
+        Some(usize::from(active.min(LIGHT_SEGMENTS - 1))),
         true,
         Target::Light,
         |s, i, cell, on| {

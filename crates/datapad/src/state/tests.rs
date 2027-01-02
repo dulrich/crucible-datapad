@@ -1,5 +1,12 @@
 use super::*;
 
+impl Prefs {
+    /// The after-prev/next choice in force as its `state.json` index.
+    fn after_nav_preset(&self) -> u8 {
+        self.after_nav().index()
+    }
+}
+
 #[test]
 fn state_round_trip_missing_and_malformed() {
     let d = std::env::temp_dir().join(format!("datapad-state-{}", std::process::id()));

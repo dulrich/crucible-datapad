@@ -10,7 +10,7 @@ use crate::sched::Wave;
 use crate::session::shelf::browse_view;
 use crate::session::{Draw, NetCmd, Req, Resume, Session};
 use crate::view::{is_stale, Origin, View};
-use feeds::models::{BookSort, BOOK_QUERY_CHARS};
+use feeds::models::BOOK_QUERY_CHARS;
 use std::time::Instant;
 use ui::{QueueId, Setting, Target};
 
@@ -456,25 +456,18 @@ impl Session {
     fn tap_browse<D: Drain>(&mut self, k: Tap<'_, D>) -> Redraw {
         match k.t {
             Target::OpenBook(id) => Redraw::nav(self.open_browsed(id, k.req)),
-            Target::Sort(i) => {
-                let to = if *i == 0 {
-                    BookSort::Author
-                } else {
-                    BookSort::Title
-                };
-                match &mut self.view {
-                    View::Browse {
-                        sort,
-                        offset,
-                        letters,
-                        ..
-                    } if *sort != to => {
-                        (*sort, *offset, *letters) = (to, 0, false);
-                        Redraw::NAV
-                    }
-                    _ => Redraw::None,
+            Target::Sort(to) => match &mut self.view {
+                View::Browse {
+                    sort,
+                    offset,
+                    letters,
+                    ..
+                } if sort != to => {
+                    (*sort, *offset, *letters) = (*to, 0, false);
+                    Redraw::NAV
                 }
-            }
+                _ => Redraw::None,
+            },
             Target::Letters => match &mut self.view {
                 View::Browse { letters, .. } => {
                     *letters = !*letters;

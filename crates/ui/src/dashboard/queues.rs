@@ -172,10 +172,7 @@ pub(super) fn queues(c: &mut Canvas, input: &DashboardInput, r: Rect) {
         &mut c.s,
         Rect::new(x, y, w as u32, TAB_H as u32),
         QueueId::ALL.len(),
-        QueueId::ALL
-            .iter()
-            .position(|&q| q == sel)
-            .unwrap_or(usize::MAX),
+        QueueId::ALL.iter().position(|&q| q == sel),
         false,
         |i| Target::Queue(QueueId::ALL[usize::from(i)]),
         |s, i, tab, on| {

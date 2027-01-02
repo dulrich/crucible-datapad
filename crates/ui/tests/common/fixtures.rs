@@ -530,7 +530,7 @@ fn browse_frame(
 ) -> Frame {
     let input = BrowseInput {
         title: "All books",
-        sort: 0,
+        sort: BookSort::Author,
         letters: range.is_some(),
         range,
         body,

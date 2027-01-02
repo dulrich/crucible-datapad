@@ -36,7 +36,9 @@ pub use reader::{
     ReaderControls, Source,
 };
 pub use search::{search_match, search_rects, search_row_queue, search_view, SearchHit, SearchRow};
-pub use settings::{away_reserved, settings, SettingsInput, SettingsTab, QUOTE_SET_SLOTS};
+pub use settings::{
+    settings, AwayChoice, LightPreset, SettingsInput, SettingsTab, QUOTE_SET_SLOTS,
+};
 pub use strip::TOP_STRIP_H;
 pub use text::{Fonts, UnsupportedGlyphs, Weight};
 
@@ -44,8 +46,6 @@ pub use text::{Fonts, UnsupportedGlyphs, Weight};
 pub const READER_SIZES: [&str; 3] = ["Small", "Medium", "Large"];
 /// Dashboard list density presets, in `Setting::Density` order (default `1`, Comfortable).
 pub const DENSITIES: [&str; 2] = ["Compact", "Comfortable"];
-/// Away quote size choices, in `Setting::QuoteSize` order (default `0`, A).
-pub const QUOTE_SIZES: [&str; 3] = ["A", "B", "C"];
 /// "After prev / next" choices, in `Setting::AfterNav` order (default `0`, stay shown).
 pub const AFTER_NAV: [&str; 2] = ["Stay shown", "Hide"];
 /// Refresh interval choices in minutes, in `Setting::Refresh` order.
@@ -204,8 +204,8 @@ pub enum Target {
     LocalBooks,
     /// A Shelf row: a collection of the exporter's books (`None` = all).
     Collection(Option<feeds::models::Collection>),
-    /// The online list's order segment: 0 author, 1 title.
-    Sort(u8),
+    /// The online list's order segment.
+    Sort(feeds::models::BookSort),
     /// The online list's `A–Z` button: show or hide the letter page.
     Letters,
     /// A letter page button.
@@ -251,9 +251,18 @@ pub enum ReaderSize {
 impl ReaderSize {
     pub const ALL: [ReaderSize; 3] = [ReaderSize::Small, ReaderSize::Medium, ReaderSize::Large];
 
-    /// The preset index (the `state.json` and Settings segment encoding).
+    /// The preset index (the `state.json` encoding).
     pub fn index(self) -> u8 {
         self as u8
+    }
+
+    /// The index's size (`None`: no such preset).
+    pub fn from_index(i: u8) -> Option<ReaderSize> {
+        Self::ALL.get(usize::from(i)).copied()
+    }
+
+    pub fn label(self) -> &'static str {
+        READER_SIZES[self as usize]
     }
 }
 
@@ -267,9 +276,18 @@ pub enum Density {
 impl Density {
     pub const ALL: [Density; 2] = [Density::Compact, Density::Comfortable];
 
-    /// The preset index (the `state.json` and Settings segment encoding).
+    /// The preset index (the `state.json` encoding).
     pub fn index(self) -> u8 {
         self as u8
+    }
+
+    /// The index's density (`None`: no such preset).
+    pub fn from_index(i: u8) -> Option<Density> {
+        Self::ALL.get(usize::from(i)).copied()
+    }
+
+    pub fn label(self) -> &'static str {
+        DENSITIES[self as usize]
     }
 }
 
@@ -286,9 +304,13 @@ pub enum AfterNav {
 impl AfterNav {
     pub const ALL: [AfterNav; 2] = [AfterNav::Show, AfterNav::Hide];
 
-    /// The segment index (the `state.json` encoding).
+    /// The choice's index (the `state.json` encoding).
     pub fn index(self) -> u8 {
         self as u8
+    }
+
+    pub fn label(self) -> &'static str {
+        AFTER_NAV[self as usize]
     }
 
     /// The index's choice (`None`: no such segment).
@@ -328,6 +350,14 @@ impl UsbMode {
         match self {
             UsbMode::Button => "button",
             UsbMode::Handback => "handback",
+        }
+    }
+
+    /// The Settings segment label.
+    pub fn label(self) -> &'static str {
+        match self {
+            UsbMode::Button => "Button",
+            UsbMode::Handback => "Handback",
         }
     }
 }

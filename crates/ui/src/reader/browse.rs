@@ -4,10 +4,10 @@
 use super::lists::{draw_row, index_frame, row_height, wrap_title, Blank, IdxRow, ListHead};
 use super::lists::{RowInk, RowSpec};
 use super::*;
-use crate::controls::{outline_button, seg_control};
+use crate::controls::{outline_button, seg_control, Segment};
 use crate::strip::{strip_heading, top_strip, Slot, Strip, StripLeft};
 use crate::{QueueId, TOP_STRIP_H};
-use feeds::models::{BookCollection, Collection};
+use feeds::models::{BookCollection, BookSort, Collection};
 
 /// Side margin of the control row, the letter page and the notice target.
 const SIDE: i32 = 36;
@@ -16,6 +16,8 @@ const CTL_Y: i32 = TOP_STRIP_H + 10;
 const CTL_H: i32 = 76;
 /// Top of the rows.
 const ROWS_TOP: i32 = CTL_Y + CTL_H + 12;
+/// The orders, in segment order.
+const SORTS: [(BookSort, &str); 2] = [(BookSort::Author, "Author"), (BookSort::Title, "Title")];
 /// Letter page: button height and gap.
 const LETTER_H: i32 = 100;
 const LETTER_GAP: i32 = 12;
@@ -115,8 +117,7 @@ pub enum BrowseBody<'a> {
 pub struct BrowseInput<'a> {
     /// Collection name, `All books` or the quoted query.
     pub title: &'a str,
-    /// 0 author, 1 title.
-    pub sort: usize,
+    pub sort: BookSort,
     /// The list has letters: the `A–Z` button is drawn.
     pub letters: bool,
     /// `(list offset of the top row, list total)`, when the total is known.
@@ -162,10 +163,8 @@ pub fn browse(fonts: &Fonts, input: &BrowseInput, orientation: Orientation) -> F
         &mut c.s,
         fonts,
         Rect::new(SIDE, CTL_Y, 400, CTL_H as u32),
-        &["Author", "Title"],
-        &[30.0, 30.0],
-        input.sort,
-        Target::Sort,
+        &SORTS.map(|(sort, label)| Segment::new(label, 30.0, Target::Sort(sort))),
+        SORTS.iter().position(|(sort, _)| *sort == input.sort),
     ));
     if input.letters {
         targets.extend(outline_button(

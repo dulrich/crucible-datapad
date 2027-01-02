@@ -122,7 +122,7 @@ pub struct Prefs {
     /// `ui::AFTER_NAV` (default 0, stay shown); the reader consults it on a prev / next tap.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_nav: Option<u8>,
-    /// Away quote size, an index into `ui::QUOTE_SIZES` (default 0, A); read at each away frame.
+    /// Away quote size, an index into `ui::QuoteSize::ALL` (default 0, A); read at each away frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_size: Option<u8>,
     /// The enabled away quote-set ids (key `quote_sets`); `None` means `["321-quotes"]`.
@@ -373,7 +373,7 @@ impl State {
             usb_mode: f.usb_mode.as_str().and_then(UsbMode::parse),
             burn_style: small_index(&f.burn_style, ui::BurnStyle::ALL.len()),
             after_nav: small_index(&f.after_nav, ui::AFTER_NAV.len()),
-            quote_size: small_index(&f.quote_size, ui::QUOTE_SIZES.len()),
+            quote_size: small_index(&f.quote_size, ui::QuoteSize::ALL.len()),
             quote_sets: quote_sets_override(&f.quote_sets),
             light_levels: light_levels_override(&f.light_levels),
             book_anchors: parse_keyed(&f.books, BOOK_ANCHORS_MAX, move |a: &BookAnchor| {
@@ -483,6 +483,11 @@ impl Prefs {
         self.reader_size.unwrap_or(READER_DEFAULT)
     }
 
+    /// The reader text preset in force, typed.
+    pub fn reader_size(&self) -> ui::ReaderSize {
+        ui::ReaderSize::from_index(self.reader_preset()).unwrap_or(ui::ReaderSize::Medium)
+    }
+
     /// Token-burn style in force.
     pub fn burn_style(&self) -> ui::BurnStyle {
         self.burn_style
@@ -511,14 +516,14 @@ impl Prefs {
             .unwrap_or_default()
     }
 
-    /// The after-prev/next choice in force: an index into `ui::AFTER_NAV` (0 stay shown).
-    pub fn after_nav_preset(&self) -> u8 {
-        self.after_nav().index()
-    }
-
     /// Dashboard density in force.
     pub fn density_preset(&self) -> u8 {
         self.density.unwrap_or(DENSITY_DEFAULT)
+    }
+
+    /// The dashboard density in force, typed.
+    pub fn density(&self) -> ui::Density {
+        ui::Density::from_index(self.density_preset()).unwrap_or(ui::Density::Comfortable)
     }
 
     /// Feed refresh interval in force, seconds.

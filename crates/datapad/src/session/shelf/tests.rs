@@ -199,7 +199,7 @@ fn a_late_answer_is_dropped() {
     let mut t = session("shelflate");
     let s = &mut t.s;
     let first = all_books(s);
-    let second = asked(&tap(s, Target::Sort(1)));
+    let second = asked(&tap(s, Target::Sort(BookSort::Title)));
     assert_eq!(second.sort, BookSort::Title);
     let r = answer(s, first, TOTAL);
     assert!(r.draws.is_empty() && r.net.is_empty(), "{r:?}");
@@ -216,7 +216,7 @@ fn a_new_request_clears_the_old_failure() {
     let q = all_books(s);
     fail(s, q, BrowseErr::NoConnection);
     assert_eq!(shown(s), Some(("No connection to the library", true)));
-    let q = asked(&tap(s, Target::Sort(1)));
+    let q = asked(&tap(s, Target::Sort(BookSort::Title)));
     assert_eq!(s.browse.failed, None);
     assert_eq!(shown(s), Some(("Connecting to the library\u{2026}", false)));
     answer(s, q, TOTAL);
@@ -237,7 +237,7 @@ fn each_notice_and_the_error_tap() {
     // No page has arrived yet, so this is still the first wait.
     assert_eq!(shown(s), Some(("Connecting to the library\u{2026}", false)));
     answer(s, q, TOTAL);
-    let q = asked(&tap(s, Target::Sort(1)));
+    let q = asked(&tap(s, Target::Sort(BookSort::Title)));
     assert_eq!(shown(s), Some(("Loading\u{2026}", false)));
     answer(s, q, 0);
     assert_eq!(shown(s), Some(("No books found", false)));

@@ -5,10 +5,11 @@ use feeds::cache::Cached;
 use feeds::models::*;
 use std::collections::HashSet;
 use ui::{
-    away, away_with, bookshelf_index, dashboard, note_page, reading_index, settings, toc_index,
-    AwayContent, BarNav, BookEntry, BurnStyle, DashboardInput, DeviceStatus, Feed, Fonts, Frame,
-    Gray, IndexMarks, ItemLayout, Orientation, QueueId, QuoteBox, ReadingEntry, ReadingIndex,
-    SearchHit, SearchRow, SettingsInput, SettingsTab, Target, UsbControl, TOP_STRIP_H,
+    away, away_with, bookshelf_index, dashboard, hit_test, note_page, reading_index, settings,
+    toc_index, AfterNav, AwayChoice, AwayContent, BarNav, BookEntry, BurnStyle, DashboardInput,
+    Density, DeviceStatus, Feed, Fonts, Frame, Gray, IndexMarks, ItemLayout, LightPreset,
+    Orientation, QueueId, QuoteBox, QuoteSize, ReaderSize, ReadingEntry, ReadingIndex, SearchHit,
+    SearchRow, SettingsInput, SettingsTab, Target, UsbControl, UsbMode, TOP_STRIP_H,
 };
 
 mod fixtures;
@@ -537,24 +538,41 @@ pub fn hidden_frame(
     ItemLayout::new(f, item, o, preset, &|_| None).page_frame(f, page, &nav, None)
 }
 
+/// Every target of a Settings frame sits inside it with a 32 px margin, is at least 80 px both ways,
+/// overlaps no other and is what a tap on its centre hits.
+pub fn assert_targets(fr: &Frame, what: &str) {
+    let (w, h) = fr.size();
+    for (i, (r, t)) in fr.targets.iter().enumerate() {
+        assert!(r.x >= 32 && r.y >= 32, "{what} {t:?} {r:?}");
+        assert!(r.x + r.w as i32 <= w as i32 - 32, "{what} {t:?} {r:?}");
+        assert!(r.y + r.h as i32 <= h as i32 - 32, "{what} {t:?} {r:?}");
+        assert!(r.w >= 80 && r.h >= 80, "{what} {t:?} {r:?}");
+        for (r2, t2) in &fr.targets[i + 1..] {
+            assert!(!r.intersects(r2), "{what} {t:?} overlaps {t2:?}");
+        }
+        let (x, y) = center(*r);
+        assert_eq!(hit_test(fr, x, y).as_ref(), Some(t), "{what}");
+    }
+}
+
 /// Settings with a different value selected in every control.
 pub fn settings_input() -> SettingsInput {
     SettingsInput {
-        away_mode: 3,
-        light: 1,
+        away_mode: AwayChoice::Both,
+        light: LightPreset::Contrast,
         light_level: 4,
         light_down: true,
         light_up: true,
-        orientation: 0,
-        reader_size: 1,
-        density: 1,
-        refresh: 1,
-        auto_away: 2,
+        orientation: Orientation::Portrait,
+        reader_size: ReaderSize::Medium,
+        density: Density::Comfortable,
+        refresh_min: 30,
+        auto_away_min: 10,
         suspend: true,
-        usb_mode: 0,
-        burn_style: 1,
-        after_nav: 1,
-        quote_size: 0,
+        usb_mode: UsbMode::Button,
+        burn_style: BurnStyle::Ring,
+        after_nav: AfterNav::Hide,
+        quote_size: QuoteSize::A,
         quote_sets: sets4(),
         tab: SettingsTab::System,
         version: "datapad 0.9.0 (abc1234)".to_string(),

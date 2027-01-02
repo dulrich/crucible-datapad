@@ -30,6 +30,10 @@ impl BurnStyle {
         }
     }
 
+    pub fn label(self) -> &'static str {
+        Self::LABELS[usize::from(self.index())]
+    }
+
     /// The style of segment `i`; `None` when out of range.
     pub fn from_index(i: u8) -> Option<BurnStyle> {
         Self::ALL.get(usize::from(i)).copied()

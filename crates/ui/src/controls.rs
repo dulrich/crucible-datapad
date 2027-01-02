@@ -34,15 +34,15 @@ pub(crate) fn outline_button(
     target.map(|t| (r, t)).into_iter().collect()
 }
 
-/// A segmented control filling `r` split into `n` equal segments, the selected one (`sel`; out of
-/// range selects none) filled black. `cell(s, i, rect, on)` draws segment `i` over its rect;
+/// A segmented control filling `r` split into `n` equal segments, the selected one (`sel`; `None`
+/// when no segment is) filled black. `cell(s, i, rect, on)` draws segment `i` over its rect;
 /// `target(i)` is its hit target. `rules` draws a black rule between two unselected neighbours. The
 /// frame goes on last.
 pub(crate) fn seg_cells(
     s: &mut Surface,
     r: Rect,
     n: usize,
-    sel: usize,
+    sel: Option<usize>,
     rules: bool,
     target: impl Fn(u8) -> Target,
     mut cell: impl FnMut(&mut Surface, usize, Rect, bool),
@@ -53,10 +53,10 @@ pub(crate) fn seg_cells(
         let sx = r.x + r.w as i32 * i as i32 / n;
         let ex = r.x + r.w as i32 * (i as i32 + 1) / n;
         let seg = Rect::new(sx, r.y, (ex - sx) as u32, r.h);
-        let on = i == sel;
+        let on = sel == Some(i);
         if on {
             s.fill_rect(seg, 0);
-        } else if rules && i > 0 && i - 1 != sel {
+        } else if rules && i > 0 && sel != Some(i - 1) {
             s.fill_rect(Rect::new(sx - 1, r.y, 2, r.h), 0);
         }
         cell(s, i, seg, on);
@@ -66,24 +66,61 @@ pub(crate) fn seg_cells(
     targets
 }
 
-/// A text segmented control filling `r`: one segment per label (`px[i]` its label size), the
-/// selected one inverted and bold; a `sel` out of range selects none.
+/// One segment of a text control: its label, the label's size and its hit target.
+pub(crate) struct Segment {
+    pub(crate) label: String,
+    pub(crate) px: f32,
+    pub(crate) target: Target,
+}
+
+impl Segment {
+    pub(crate) fn new(label: impl Into<String>, px: f32, target: Target) -> Segment {
+        Segment {
+            label: label.into(),
+            px,
+            target,
+        }
+    }
+}
+
+/// Label ink and weight of a text segment: white and bold on the black of a selected one.
+fn seg_ink(on: bool) -> (u8, Weight) {
+    if on {
+        (255, Weight::Bold)
+    } else {
+        (0, Weight::Medium)
+    }
+}
+
+/// A text segmented control filling `r`, the selected segment (`sel`, if any) inverted and bold.
 pub(crate) fn seg_control(
     s: &mut Surface,
     fonts: &Fonts,
     r: Rect,
-    labels: &[&str],
-    px: &[f32],
-    sel: usize,
-    target: impl Fn(u8) -> Target,
+    segs: &[Segment],
+    sel: Option<usize>,
 ) -> Vec<(Rect, Target)> {
-    seg_cells(s, r, labels.len(), sel, true, target, |s, i, seg, on| {
-        let (g, w) = if on {
-            (255, Weight::Bold)
-        } else {
-            (0, Weight::Medium)
-        };
-        label_in(s, fonts, w, seg, labels[i], px[i], g);
+    let target = |i: u8| segs[usize::from(i)].target.clone();
+    seg_cells(s, r, segs.len(), sel, true, target, |s, i, cell, on| {
+        let (g, w) = seg_ink(on);
+        label_in(s, fonts, w, cell, &segs[i].label, segs[i].px, g);
+    })
+}
+
+/// An on / off button filling `r`: a one-segment control whose segment is selected when `on`, else
+/// none is. The label is ellipsized to the button.
+pub(crate) fn toggle_button(
+    s: &mut Surface,
+    fonts: &Fonts,
+    r: Rect,
+    seg: &Segment,
+    on: bool,
+) -> Vec<(Rect, Target)> {
+    let target = |_| seg.target.clone();
+    seg_cells(s, r, 1, on.then_some(0), false, target, |s, _, cell, on| {
+        let (g, w) = seg_ink(on);
+        let label = fonts.ellipsize(w, &seg.label, seg.px, cell.w as i32 - 24);
+        label_in(s, fonts, w, cell, &label, seg.px, g);
     })
 }
 
@@ -197,7 +234,7 @@ mod tests {
             &mut s,
             Rect::new(0, 0, 100, 20),
             4,
-            2,
+            Some(2),
             false,
             Target::Light,
             |_, i, seg, on| seen.push((i, seg.x, seg.w, on)),
@@ -216,5 +253,20 @@ mod tests {
         // The selected segment is filled black; no rules without `rules`.
         assert_eq!(s.pixel(60, 10), Some(0));
         assert_eq!(s.pixel(30, 10), Some(255));
+    }
+
+    /// A toggle is one segment: the same rect and target on and off, filled only when on.
+    #[test]
+    fn a_toggle_button_off_selects_no_segment() {
+        let f = Fonts::embedded();
+        let r = Rect::new(0, 0, 200, 80);
+        let seg = Segment::new("wisdom", 26.0, Target::Light(0));
+        for (on, ground) in [(false, 255), (true, 0)] {
+            let mut s = Surface::new(200, 80, 255);
+            let t = toggle_button(&mut s, &f, r, &seg, on);
+            assert_eq!(t, [(r, Target::Light(0))]);
+            assert_eq!(s.pixel(6, 6), Some(ground), "on: {on}");
+            assert_eq!(s.pixel(1, 40), Some(0), "framed");
+        }
     }
 }

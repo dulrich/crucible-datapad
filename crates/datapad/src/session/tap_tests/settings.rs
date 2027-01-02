@@ -62,14 +62,13 @@ fn auto_away_tap_sets_and_persists_the_pref() {
 fn settings_input_maps_auto_away_to_its_index_and_a_custom_value_to_none() {
     let mut t = session("autoaway-input");
     let s = &mut t.s;
-    for (i, m) in ui::AUTO_AWAY_CHOICES_MIN.iter().enumerate() {
+    for m in ui::AUTO_AWAY_CHOICES_MIN.iter() {
         s.prefs.auto_away_min = Some(*m);
-        assert_eq!(s.settings_input().auto_away, i as u8, "{m} min");
+        assert_eq!(s.settings_input().auto_away_min, *m, "{m} min");
     }
     s.prefs.auto_away_min = Some(7);
-    assert_eq!(
-        usize::from(s.settings_input().auto_away),
-        ui::AUTO_AWAY_CHOICES_MIN.len(),
+    assert!(
+        !ui::AUTO_AWAY_CHOICES_MIN.contains(&s.settings_input().auto_away_min),
         "a custom 7 selects no segment"
     );
 }
@@ -93,7 +92,11 @@ fn settings_taps_persist_overrides_and_apply() {
     tap(s, Target::Set(Setting::Refresh(15)));
     tap(s, Target::Set(Setting::Suspend(false)));
     tap(s, Target::Set(Setting::UsbMode(UsbMode::Handback)));
-    assert_eq!(s.settings_input().burn_style, 0, "default Arc");
+    assert_eq!(
+        s.settings_input().burn_style,
+        ui::BurnStyle::Arc,
+        "default Arc"
+    );
     let r = tap(s, Target::Set(Setting::BurnStyle(ui::BurnStyle::Bars)));
     assert_eq!(r.draws, [whole(Wave::Nav, false)]);
     assert_eq!(s.dashboard_input(0).burn_style, ui::BurnStyle::Bars);
@@ -128,8 +131,20 @@ fn settings_taps_persist_overrides_and_apply() {
     // The Settings frame shows the new values.
     let i = s.settings_input();
     assert_eq!(
-        (i.reader_size, i.density, i.refresh, i.suspend, i.usb_mode),
-        (2, 0, 0, false, 1)
+        (
+            i.reader_size,
+            i.density,
+            i.refresh_min,
+            i.suspend,
+            i.usb_mode
+        ),
+        (
+            ui::ReaderSize::Large,
+            ui::Density::Compact,
+            15,
+            false,
+            UsbMode::Handback
+        )
     );
     // The orientation segment and the shared handlers work from Settings.
     tap(s, Target::Set(Setting::Orientation(Orientation::Landscape)));
@@ -153,7 +168,11 @@ fn settings_taps_persist_overrides_and_apply() {
     );
     assert_eq!((s2.prefs.reader_preset(), s2.refresh_secs()), (2, 900));
     assert!(!s2.suspend_enabled());
-    assert_eq!(s2.settings_input().burn_style, 2, "burn style round trip");
+    assert_eq!(
+        s2.settings_input().burn_style,
+        ui::BurnStyle::Bars,
+        "burn style round trip"
+    );
     assert_eq!(s2.dashboard_input(0).burn_style, ui::BurnStyle::Bars);
 }
 
@@ -212,7 +231,11 @@ fn after_nav_setting_is_stored_shown_persisted_and_range_checked() {
         from: Box::new(View::Dashboard),
         tab: ui::SettingsTab::System,
     };
-    assert_eq!(s.settings_input().after_nav, 0, "default: stay shown");
+    assert_eq!(
+        s.settings_input().after_nav,
+        ui::AfterNav::Show,
+        "default: stay shown"
+    );
     let r = s.on_tap(
         Some(&Target::Set(Setting::AfterNav(ui::AfterNav::Hide))),
         now,
@@ -220,7 +243,7 @@ fn after_nav_setting_is_stored_shown_persisted_and_range_checked() {
         no_drain,
     );
     assert_eq!(r.draws, [whole(Wave::Nav, false)]);
-    assert_eq!(s.settings_input().after_nav, 1);
+    assert_eq!(s.settings_input().after_nav, ui::AfterNav::Hide);
     let (st, err) = State::load(&s.state_path);
     assert_eq!((err, st.prefs.after_nav), (None, Some(1)));
     // The version line is built from the crate version and a 7 character build id.
@@ -324,7 +347,7 @@ fn quote_size_cycles_a_b_c_persists_and_leaves_the_cursor() {
         from: Box::new(View::Dashboard),
         tab: ui::SettingsTab::System,
     };
-    assert_eq!(s.settings_input().quote_size, 0, "default A");
+    assert_eq!(s.settings_input().quote_size, ui::QuoteSize::A, "default A");
     let cursor = s.rotation.clone();
     for (v, idx) in [
         (ui::QuoteSize::A, 0),
@@ -332,7 +355,7 @@ fn quote_size_cycles_a_b_c_persists_and_leaves_the_cursor() {
         (ui::QuoteSize::C, 2),
     ] {
         s.on_tap(Some(&Target::Set(Setting::QuoteSize(v))), now, 0, no_drain);
-        assert_eq!(s.settings_input().quote_size, idx);
+        assert_eq!(s.settings_input().quote_size, v);
         assert_eq!(s.prefs.quote_size(), v);
         let (st, err) = State::load(&s.state_path);
         assert_eq!(err, None);

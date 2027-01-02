@@ -230,21 +230,15 @@ fn settings_segments_emit_their_indices_in_both_orientations() {
         let expect = tab_expect(tab);
         for o in [P, L] {
             let fr = ui::settings(&f, &common::settings_input_tab(tab), o);
-            let (w, h) = fr.size();
+            common::assert_targets(&fr, &format!("{tab:?} {o:?}"));
             for t in &expect {
-                let (r, _) = fr
-                    .targets
-                    .iter()
-                    .find(|(_, x)| x == t)
-                    .unwrap_or_else(|| panic!("{tab:?} {o:?}: no target {t:?}"));
-                let (x, y) = center(*r);
-                assert_eq!(hit_test(&fr, x, y), Some(t.clone()), "{tab:?} {o:?} {t:?}");
-                // laid out inside the frame
-                assert!(r.x >= 0 && r.y >= 0);
-                assert!(r.x + r.w as i32 <= w as i32 && r.y + r.h as i32 <= h as i32);
+                assert!(
+                    fr.targets.iter().any(|(_, x)| x == t),
+                    "{tab:?} {o:?}: no target {t:?}"
+                );
             }
             assert_eq!(hit_test(&fr, 100, 80), Some(Target::Back));
-            // one target per segment, Back, the three tab buttons (and Exit on System), none overlapping
+            // one target per segment, Back, the three tab buttons (and Exit on System)
             let exit = usize::from(tab == ui::SettingsTab::System);
             assert_eq!(
                 fr.targets.len(),
@@ -256,11 +250,6 @@ fn settings_segments_emit_their_indices_in_both_orientations() {
                 exit == 1,
                 "{tab:?} {o:?}"
             );
-            for (i, (a, _)) in fr.targets.iter().enumerate() {
-                for (b, _) in &fr.targets[i + 1..] {
-                    assert!(!a.intersects(b), "{tab:?} {o:?}: {a:?} overlaps {b:?}");
-                }
-            }
         }
     }
     // every control appears on exactly one tab
@@ -277,9 +266,9 @@ fn settings_segments_emit_their_indices_in_both_orientations() {
     );
     // the selection moves with the input
     let mut other = common::settings_input();
-    other.reader_size = 2;
+    other.reader_size = ui::ReaderSize::Large;
     other.suspend = false;
-    other.usb_mode = 1;
+    other.usb_mode = ui::UsbMode::Handback;
     for tab in ui::SettingsTab::ALL {
         other.tab = tab;
         assert_ne!(
@@ -316,12 +305,31 @@ fn settings_tab_strip_emits_tab_targets() {
     }
 }
 
+/// The Away tab's quote-set area as drawn: the box of six toggles and the 40 px label line above it.
+fn quote_set_area(o: Orientation) -> screen::Rect {
+    let mut input = common::settings_input_tab(ui::SettingsTab::Away);
+    input.quote_sets = vec![("set".to_string(), true); ui::QUOTE_SET_SLOTS];
+    let fr = ui::settings(&Fonts::embedded(), &input, o);
+    let first = target_rect(&fr, &Target::Set(Setting::QuoteSet(0)));
+    let last = target_rect(
+        &fr,
+        &Target::Set(Setting::QuoteSet(ui::QUOTE_SET_SLOTS as u8 - 1)),
+    );
+    let (x, y) = (first.x, first.y - 40);
+    screen::Rect::new(
+        x,
+        y,
+        (last.x + last.w as i32 - x) as u32,
+        (last.y + last.h as i32 - y) as u32,
+    )
+}
+
 /// The Away tab's reserved area is inside the margins and overlaps no target, in both orientations.
 #[test]
 fn settings_away_reserved_rect_is_free() {
     let f = Fonts::embedded();
     for o in [P, L] {
-        let r = ui::away_reserved(o);
+        let r = quote_set_area(o);
         let (w, h) = ui::size(o);
         assert!(r.x >= 32 && r.y >= 32, "{o:?} {r:?}");
         assert!(r.x + r.w as i32 <= w as i32 - 32, "{o:?} {r:?}");
@@ -343,7 +351,7 @@ fn settings_away_reserved_rect_is_free() {
 fn settings_quote_set_toggles_fit_the_reserved_area() {
     let f = Fonts::embedded();
     for o in [P, L] {
-        let area = ui::away_reserved(o);
+        let area = quote_set_area(o);
         for n in [1usize, 4, 6, 9] {
             let mut input = common::settings_input_tab(ui::SettingsTab::Away);
             input.quote_sets = (0..n)
@@ -361,7 +369,6 @@ fn settings_quote_set_toggles_fit_the_reserved_area() {
             assert_eq!(sets.len(), n.min(ui::QUOTE_SET_SLOTS), "{o:?} n={n}");
             for (k, (r, i)) in sets.iter().enumerate() {
                 assert_eq!(usize::from(*i), k);
-                assert!(r.w >= 80 && r.h >= 80, "{o:?} {r:?}");
                 assert!(
                     r.x >= area.x
                         && r.y >= area.y
@@ -369,17 +376,8 @@ fn settings_quote_set_toggles_fit_the_reserved_area() {
                         && r.y + r.h as i32 <= area.y + area.h as i32,
                     "{o:?} {r:?} outside {area:?}"
                 );
-                let (x, y) = center(*r);
-                assert_eq!(
-                    hit_test(&fr, x, y),
-                    Some(Target::Set(Setting::QuoteSet(*i)))
-                );
             }
-            for (i, (a, _)) in fr.targets.iter().enumerate() {
-                for (b, _) in &fr.targets[i + 1..] {
-                    assert!(!a.intersects(b), "{o:?} n={n}: {a:?} overlaps {b:?}");
-                }
-            }
+            common::assert_targets(&fr, &format!("{o:?} n={n}"));
         }
         let a = common::settings_input_tab(ui::SettingsTab::Away);
         let mut b = a.clone();

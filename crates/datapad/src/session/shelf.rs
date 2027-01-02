@@ -354,7 +354,7 @@ impl Session {
             &self.fonts,
             &BrowseInput {
                 title: &title,
-                sort: usize::from(*sort == BookSort::Title),
+                sort: *sort,
                 letters: !letter_list.is_empty(),
                 range: list.map(|l| (*offset, l.total)),
                 body,
