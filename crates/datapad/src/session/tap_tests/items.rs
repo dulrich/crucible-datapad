@@ -4,7 +4,7 @@ use crate::net::{Job, NetDone};
 use crate::sched::Wave;
 use crate::session::testkit::*;
 use crate::session::{NetCmd, Req};
-use crate::view::{Origin, View};
+use crate::view::View;
 use feeds::cache::now_secs;
 use std::time::Instant;
 use ui::{QueueId, Target};
@@ -131,9 +131,9 @@ fn back_from_item_after_next_crosses_index_pages() {
         matches!(
             &s.view,
             View::Item {
-                origin: Origin::Index(0),
+                from,
                 ..
-            }
+            } if **from == View::Index { queue: QueueId::Backlog, page: 0 }
         ),
         "opened from page 0"
     );

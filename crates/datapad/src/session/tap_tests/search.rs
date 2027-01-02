@@ -5,7 +5,7 @@ use crate::net::{Job, NetDone};
 use crate::sched::Wave;
 use crate::session::testkit::*;
 use crate::session::{Draw, NetCmd, Req, Session};
-use crate::view::{Origin, View};
+use crate::view::View;
 use feeds::cache::now_secs;
 use screen::Orientation;
 use std::time::Instant;
@@ -147,10 +147,10 @@ fn search_opens_a_result_and_list_returns_to_the_same_query_and_page() {
     assert!(matches!(
         &s.view,
         View::Item {
-            origin: Origin::Search,
+            from,
             queue: QueueId::Backlog,
             ..
-        }
+        } if matches!(**from, View::Search { .. })
     ));
     // The controls are hidden on open: show them, then `list`.
     press(s, Target::ShowControls);
@@ -187,9 +187,9 @@ fn search_prev_next_walk_the_queue_the_row_showed() {
         &s.view,
         View::Item {
             queue: QueueId::Works,
-            origin: Origin::Search,
+            from,
             ..
-        }
+        } if matches!(**from, View::Search { .. })
     ));
     press(s, Target::ShowControls);
     press(s, Target::PrevItem);
@@ -198,9 +198,9 @@ fn search_prev_next_walk_the_queue_the_row_showed() {
         &s.view,
         View::Item {
             queue: QueueId::Works,
-            origin: Origin::Search,
+            from,
             ..
-        }
+        } if matches!(**from, View::Search { .. })
     ));
     // a1 is in Today and Works but its row showed Today (prev/next left the controls shown).
     press(s, Target::List);
@@ -231,10 +231,10 @@ fn search_cold_note_fetches_then_opens_with_the_search_origin() {
     assert!(matches!(
         &s.view,
         View::Item {
-            origin: Origin::Search,
+            from,
             queue: QueueId::Backlog,
             ..
-        }
+        } if matches!(**from, View::Search { .. })
     ));
 }
 
@@ -263,9 +263,9 @@ fn search_cold_book_opens_when_its_job_completes_with_the_search_origin() {
     assert!(matches!(
         &s.view,
         View::Book {
-            origin: Origin::Search,
+            from,
             ..
-        }
+        } if matches!(**from, View::Search { .. })
     ));
     // `list` returns to the same search.
     s.render(now_secs());
@@ -347,9 +347,9 @@ fn search_rows_are_read_again_when_a_reader_returns_to_search() {
     assert!(matches!(
         &s.view,
         View::Item {
-            origin: Origin::Search,
+            from,
             ..
-        }
+        } if matches!(**from, View::Search { .. })
     ));
     // The index changes while the reader is open.
     cache_index_sets(s, &[(open_id.as_str(), &["today"]), ("zz", &["today"])]);

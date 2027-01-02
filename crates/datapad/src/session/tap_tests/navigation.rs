@@ -6,7 +6,7 @@ use crate::sched::{RedrawPolicy, Wave};
 use crate::session::testkit::*;
 use crate::session::{Draw, NetCmd, Req, Session};
 use crate::state::State;
-use crate::view::{Origin, View};
+use crate::view::View;
 use feeds::cache::now_secs;
 use screen::UpdateMode;
 use std::time::Instant;
@@ -31,13 +31,13 @@ fn nav_dashboard_index_reader_and_back() {
     assert_eq!(r.draws, [whole(Wave::Nav, false)]);
     assert!(r.net.is_empty(), "cached, no rev store, not stale");
     assert!(matches!(
-        s.view,
+        &s.view,
         View::Item {
             page: 0,
-            origin: Origin::Index(0),
+            from,
             queue: QueueId::Today,
             ..
-        }
+        } if **from == View::Index { queue: QueueId::Today, page: 0 }
     ));
     let r = s.on_tap(Some(&Target::Back), now, 0, no_drain);
     assert_eq!(r.draws, [whole(Wave::Nav, false)]);
@@ -158,7 +158,10 @@ fn mark_read_toggles_and_redraws_nav() {
     s.view = View::Item {
         item: crate::view::tests::item(),
         page: 0,
-        origin: Origin::Index(0),
+        from: Box::new(View::Index {
+            queue: QueueId::Today,
+            page: 0,
+        }),
         queue: QueueId::Today,
     };
     let r = s.on_tap(Some(&Target::MarkRead), Instant::now(), 0, no_drain);
@@ -241,10 +244,10 @@ fn works_row_on_the_dashboard_fetches_then_opens() {
     assert!(matches!(
         &s.view,
         View::Item {
-            origin: Origin::Dashboard,
+            from,
             queue: QueueId::Works,
             ..
-        }
+        } if **from == View::Dashboard
     ));
     s.on_tap(Some(&Target::Back), now, wall, no_drain);
     assert_eq!(s.view, View::Dashboard);
@@ -280,7 +283,7 @@ fn dashboard_row_opens_and_back_returns_to_the_dashboard_for_each_queue() {
         assert_eq!(item_id(s), id, "{q:?} row opens");
         assert!(matches!(
             &s.view,
-            View::Item { origin: Origin::Dashboard, queue, .. } if *queue == q
+            View::Item { from, queue, .. } if *queue == q && **from == View::Dashboard
         ));
         let r = s.on_tap(Some(&Target::Back), now, wall, no_drain);
         assert_eq!(r.draws, [whole(Wave::Nav, false)]);
@@ -326,7 +329,7 @@ fn overlapping_items_show_in_both_queues_and_navigate_within_each() {
                     .unwrap(),
             ),
             page: 0,
-            origin: Origin::Dashboard,
+            from: Box::new(View::Dashboard),
             queue: q,
         };
         assert_eq!(s.neighbour(1, wall).as_deref(), Some(next), "{q:?}");
@@ -349,9 +352,9 @@ fn next_prev_from_the_dashboard_keeps_the_origin() {
     assert!(matches!(
         &s.view,
         View::Item {
-            origin: Origin::Dashboard,
+            from,
             ..
-        }
+        } if **from == View::Dashboard
     ));
     // Settings from the item and Back returns to it, origin intact.
     let before = s.view.clone();

@@ -7,9 +7,8 @@ use crate::event_loop::After;
 use crate::logf;
 use crate::net;
 use crate::sched::Wave;
-use crate::session::shelf::browse_view;
 use crate::session::{Draw, NetCmd, Req, Resume, Session};
-use crate::view::{is_stale, Origin, View};
+use crate::view::{is_stale, Browse, View};
 use feeds::models::BOOK_QUERY_CHARS;
 use std::time::Instant;
 use ui::{QueueId, Setting, Target};
@@ -433,7 +432,7 @@ impl Session {
             return Redraw::None;
         }
         let q: String = query.chars().take(BOOK_QUERY_CHARS).collect();
-        self.go(browse_view(None, q, self.view.clone()));
+        self.go(View::Browse(Browse::new(None, q, self.view.clone())));
         Redraw::NAV
     }
 
@@ -444,9 +443,11 @@ impl Session {
                 queue: QueueId::Bookshelf,
                 page: self.shelf_page,
             }),
-            Target::Collection(c) => {
-                self.go(browse_view(c.clone(), String::new(), self.view.clone()))
-            }
+            Target::Collection(c) => self.go(View::Browse(Browse::new(
+                c.clone(),
+                String::new(),
+                self.view.clone(),
+            ))),
             _ => return self.tap_paged(k),
         }
         Redraw::NAV
@@ -456,40 +457,18 @@ impl Session {
     fn tap_browse<D: Drain>(&mut self, k: Tap<'_, D>) -> Redraw {
         match k.t {
             Target::OpenBook(id) => Redraw::nav(self.open_browsed(id, k.req)),
-            Target::Sort(to) => match &mut self.view {
-                View::Browse {
-                    sort,
-                    offset,
-                    letters,
-                    ..
-                } if sort != to => {
-                    (*sort, *offset, *letters) = (*to, 0, false);
-                    Redraw::NAV
-                }
-                _ => Redraw::None,
+            Target::Sort(to) => self.edit_browse(|b| b.sort_by(*to)),
+            Target::Letters => self.edit_browse(|b| {
+                b.letters = !b.letters;
+                true
+            }),
+            Target::Letter(c) => match self.letter_offset(*c) {
+                Some(to) => self.edit_browse(|b| {
+                    b.jump(to);
+                    true
+                }),
+                None => Redraw::None,
             },
-            Target::Letters => match &mut self.view {
-                View::Browse { letters, .. } => {
-                    *letters = !*letters;
-                    Redraw::NAV
-                }
-                _ => Redraw::None,
-            },
-            Target::Letter(c) => {
-                let to = self.letter_offset(*c);
-                match (to, &mut self.view) {
-                    (
-                        Some(to),
-                        View::Browse {
-                            offset, letters, ..
-                        },
-                    ) => {
-                        (*offset, *letters) = (to, false);
-                        Redraw::NAV
-                    }
-                    _ => Redraw::None,
-                }
-            }
             Target::Retry => {
                 self.browse.retry();
                 Redraw::NAV
@@ -511,23 +490,21 @@ impl Session {
         }
     }
 
+    /// One edit of the online list on screen; it answers whether there is something to draw.
+    fn edit_browse(&mut self, edit: impl FnOnce(&mut Browse) -> bool) -> Redraw {
+        let changed = self.view.browse_mut().is_some_and(edit);
+        Redraw::nav(changed.then_some(Wave::Nav))
+    }
+
     /// Leave the open item or book for `to`: store its anchor (a book is also closed and the
     /// Bookshelf rows rebuilt, so a list resolved after it sees the book moved to the top), then
-    /// follow the `Origin` the reader was opened from.
-    ///
-    /// The two orders the exit used to be written in (a book's Back computed its target view before
-    /// `close_book(); rejoin()`, List after) are equivalent: `View::navigate` reads only the view,
-    /// which neither call touches, and a book's Back target is the raw origin page. Everything that
-    /// reads the rebuilt rows (the Bookshelf page of a List) runs after them, as before.
+    /// follow the `from` the reader was opened from.
     fn leave_reader(&mut self, to: Leave, now: u64) -> Redraw {
-        let (is_book, id, origin, queue) = match &self.view {
+        let (is_book, id, from, queue) = match &self.view {
             View::Item {
-                item,
-                origin,
-                queue,
-                ..
-            } => (false, item.id.clone(), *origin, *queue),
-            View::Book { id, origin, .. } => (true, id.clone(), *origin, QueueId::Bookshelf),
+                item, from, queue, ..
+            } => (false, item.id.clone(), from.clone(), *queue),
+            View::Book { id, from, .. } => (true, id.clone(), from.clone(), QueueId::Bookshelf),
             _ => return Redraw::None,
         };
         self.leave_reading();
@@ -536,46 +513,34 @@ impl Session {
             // Opening moved the book to the top of the shelf: resolve its row now.
             self.rejoin();
         }
-        if to == Leave::Home {
-            self.go(View::Dashboard);
-            return Redraw::NAV;
-        }
-        if origin == Origin::Search {
-            self.back_to_search();
-            return Redraw::NAV;
-        }
-        if origin == Origin::Browse {
-            let to = self.browse.last.clone();
-            self.go(to.unwrap_or(View::Shelf { page: 0 }));
-            return Redraw::NAV;
-        }
-        let page = match (to, origin, is_book) {
-            (Leave::Back, Origin::Dashboard | Origin::Search | Origin::Browse, _) => {
-                self.go(View::Dashboard);
-                return Redraw::NAV;
+        // The list page it was opened from (0 from the dashboard).
+        let at = from.page();
+        let view = match (to, *from) {
+            (Leave::Home, _) => View::Dashboard,
+            // The results and an online list are where both Back and `list` go.
+            (_, v @ View::Search { .. }) => {
+                self.search.reread();
+                v
             }
+            (_, v @ View::Browse(_)) => v,
             // The item last shown may sit on another index page than the one it was opened from
             // (next/prev), so find its page in the queue's current index.
-            (Leave::Back, Origin::Index(from), false) => self.index_page_of(queue, &id, from, now),
-            (Leave::Back, Origin::Index(from), true) => from,
-            (_, _, true) => {
-                ui::bookshelf_index_page_of(&self.fonts, &self.books, self.orientation, &id)
-                    .unwrap_or_else(|| match origin {
-                        Origin::Dashboard | Origin::Search | Origin::Browse => 0,
-                        Origin::Index(p) => {
-                            p.min(self.index_frame(QueueId::Bookshelf, 0, 0).pages.max(1) - 1)
-                        }
-                    })
+            (Leave::Back, View::Index { .. }) if !is_book => {
+                let page = self.index_page_of(queue, &id, at, now);
+                View::Index { queue, page }
             }
-            (_, _, false) => {
-                let from = match origin {
-                    Origin::Dashboard | Origin::Search | Origin::Browse => 0,
-                    Origin::Index(p) => p,
+            (Leave::Back, v) => v,
+            (Leave::List, _) => {
+                let page = if is_book {
+                    ui::bookshelf_index_page_of(&self.fonts, &self.books, self.orientation, &id)
+                        .unwrap_or_else(|| self.index_page_of(queue, &id, at, now))
+                } else {
+                    self.list_page_of(queue, &id, at, now)
                 };
-                self.list_page_of(queue, &id, from, now)
+                View::Index { queue, page }
             }
         };
-        self.go(View::Index { queue, page });
+        self.go(view);
         Redraw::NAV
     }
 
@@ -670,12 +635,7 @@ impl Session {
             return self.tap_paged(k);
         };
         let jump = match (self.open_book_src(), self.view.base()) {
-            (
-                Some(bk),
-                View::Book {
-                    id, rev, origin, ..
-                },
-            ) => bk.book.toc.get(*n as usize).map(|e| {
+            (Some(bk), View::Book { id, rev, from, .. }) => bk.book.toc.get(*n as usize).map(|e| {
                 let last = bk.book.sections.len().max(1) as u32 - 1;
                 let a = e.anchor;
                 let section = a.section.min(last);
@@ -684,7 +644,7 @@ impl Session {
                     rev: rev.clone(),
                     section,
                     page: 0,
-                    origin: *origin,
+                    from: from.clone(),
                 };
                 (v, section, a.block, a.char)
             }),
@@ -800,7 +760,7 @@ impl Session {
     /// The view's own navigation for `t` (Settings, Back from a list or a sub-view); entering
     /// Settings leaves the reading position held.
     fn tap_navigate(&mut self, t: &Target) -> Redraw {
-        let Some(mut v) = self.view.navigate(t, self.pages()) else {
+        let Some(mut v) = self.view.navigate(t) else {
             return Redraw::None;
         };
         // Settings, the contents and footnotes return to a hidden page.

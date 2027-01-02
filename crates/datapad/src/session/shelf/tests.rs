@@ -5,7 +5,7 @@ use crate::net::{Job, NetDone};
 use crate::session::testkit::*;
 use crate::session::Draw;
 use crate::view::View;
-use feeds::models::{book_id, BookIndexEntry, BookLetter};
+use feeds::models::{book_id, BookIndexEntry, BookLetter, BookSort};
 use std::time::Instant;
 use ui::{BookEntry, QueueId, Target};
 
@@ -76,7 +76,7 @@ fn shown(s: &Session) -> Option<(&'static str, bool)> {
 
 fn offset(s: &Session) -> u32 {
     match &s.view {
-        View::Browse { offset, .. } => *offset,
+        View::Browse(b) => b.offset,
         v => panic!("not a list: {v:?}"),
     }
 }

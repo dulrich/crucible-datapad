@@ -7,7 +7,7 @@ use crate::session::{Draw, NetCmd, Req};
 use crate::state;
 use crate::state::State;
 use crate::store::K_ASTRO;
-use crate::view::{Origin, View};
+use crate::view::View;
 use feeds::cache::now_secs;
 use feeds::models::item_key;
 use screen::Orientation;
@@ -295,8 +295,8 @@ fn open_cached_book_pins_and_records_the_read() {
     let (mut t, _root) = three_sections("bkopen");
     let s = &mut t.s;
     assert!(
-        matches!(&s.view, View::Book { id, rev, section: 0, page: 0, origin: Origin::Index(0) }
-            if id == "bk1" && rev == "r1")
+        matches!(&s.view, View::Book { id, rev, section: 0, page: 0, from }
+            if **from == View::Index { queue: QueueId::Bookshelf, page: 0 } && id == "bk1" && rev == "r1")
     );
     assert!(s.prefs.book_reads.iter().any(|r| r.id == "bk1"));
     assert!(s.frame.as_ref().unwrap().pages > 1);

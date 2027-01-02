@@ -8,7 +8,7 @@ use crate::sched::Wave;
 use crate::session::{frac_percent, percent, NetCmd, Req, Resume, Session};
 use crate::state::{BookAnchor, NoteAnchor};
 use crate::store::{image_heads, needs_fetch_with, read_image_body, ImgHead};
-use crate::view::{Origin, View};
+use crate::view::View;
 use feeds::cache::{CacheError, Cached};
 use feeds::models::{item_key, Book};
 use screen::Orientation;
@@ -442,13 +442,13 @@ impl Session {
     /// (next/prev keeps its queue and origin). The page is the remembered one when it was left
     /// under this orientation and reader preset, else 0; `render` clamps it to the page count.
     pub(super) fn open_item(&mut self, item: ReadingItem, heads: Heads) {
-        let (queue, origin) = match &self.view {
-            View::Index { queue, page } => (*queue, Origin::Index(*page)),
-            View::Item { queue, origin, .. } => (*queue, *origin),
+        let queue = match &self.view {
+            View::Index { queue, .. } | View::Item { queue, .. } => *queue,
             // A search row opens under the queue its row showed (prev/next walks that queue).
-            View::Search { .. } => (self.search_queue_of(&item.id), Origin::Search),
-            _ => (self.queue_tab, Origin::Dashboard),
+            View::Search { .. } => self.search_queue_of(&item.id),
+            _ => self.queue_tab,
         };
+        let from = self.view.opener();
         // Next/prev leaves the open item (a book cannot be open under an item view).
         self.leave_reading();
         self.close_book();
@@ -467,7 +467,7 @@ impl Session {
         self.go(View::Item {
             item: Box::new(item),
             page: 0,
-            origin,
+            from,
             queue,
         });
     }

@@ -7,7 +7,7 @@ use crate::sched::Wave;
 use crate::session::reading::{BookSrc, Reading};
 use crate::session::{NetCmd, Req, Resume, Session};
 use crate::view;
-use crate::view::{BookTurn, Origin, View};
+use crate::view::{BookTurn, View};
 use feeds::cache::now_secs;
 use feeds::models::Book;
 use std::collections::{HashMap, HashSet};
@@ -42,7 +42,7 @@ impl Session {
         }
     }
 
-    /// Open `book` (rev `rev`, complete on disk) from the dashboard or the Bookshelf index, at its
+    /// Open `book` (rev `rev`, complete on disk) from the view on screen (Back returns there), at its
     /// stored anchor for that rev. `false` = nothing to read.
     pub(super) fn start_book(&mut self, book: Book, rev: String) -> bool {
         let id = book.id.clone();
@@ -51,15 +51,7 @@ impl Session {
             logf!("book {id}: no sections");
             return false;
         }
-        let origin = match &self.view {
-            View::Index { page, .. } => Origin::Index(*page),
-            View::Search { .. } => Origin::Search,
-            View::Browse { .. } => {
-                self.browse.last = Some(self.view.clone());
-                Origin::Browse
-            }
-            _ => Origin::Dashboard,
-        };
+        let from = self.view.opener();
         self.store.touch(&id);
         books::set_in_use(Some((id.clone(), rev.clone())));
         self.prefs.remember_read(&id, now_secs());
@@ -93,7 +85,7 @@ impl Session {
             rev,
             section,
             page: 0,
-            origin,
+            from,
         });
         self.persist();
         true

@@ -3,25 +3,11 @@
 
 use std::time::Instant;
 
-use feeds::models::BookSort;
+use feeds::models::{BookSort, Collection};
 use ui::{Frame, QueueId, ReadingItem, SettingsTab, Target};
 
 use crate::coalesce;
 use crate::input::{Dir, Gesture};
-
-/// Where an item was opened from, which Back returns to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
-    /// A dashboard queue row: Back returns to the dashboard.
-    Dashboard,
-    /// An index page: Back returns to that queue's index (re-found when next/prev moved).
-    Index(usize),
-    /// The search view: Back and `list` return to it at the query and page the session keeps
-    /// (`Session::search`), so it carries nothing itself.
-    Search,
-    /// An online book list: Back and `list` return to the Browse view the session keeps.
-    Browse,
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
@@ -30,12 +16,12 @@ pub enum View {
         queue: QueueId,
         page: usize,
     },
-    /// `origin` is where the item was opened from (Back returns there; next/prev keeps it, and
-    /// the session recomputes an index origin's page); `queue` is the queue it was opened from.
+    /// `from` is the view the item was opened from (Back returns there; next/prev keeps it, and
+    /// the session finds the item's page again in an index); `queue` is the queue it was opened from.
     Item {
         item: Box<ReadingItem>,
         page: usize,
-        origin: Origin,
+        from: Box<View>,
         queue: QueueId,
     },
     /// Settings, opened from the dashboard, an item or a book; Back returns to `from` exactly.
@@ -44,14 +30,14 @@ pub enum View {
         /// The shown tab (memory only; never saved).
         tab: SettingsTab,
     },
-    /// An open book at `section`, `page` of that section's layout; `origin` is where it was
-    /// opened from (the Bookshelf index page, or the dashboard tab). `rev` is the revision read.
+    /// An open book at `section`, `page` of that section's layout; `from` is the view it
+    /// was opened from (Back returns there). `rev` is the revision read.
     Book {
         id: String,
         rev: String,
         section: u32,
         page: usize,
-        origin: Origin,
+        from: Box<View>,
     },
     /// The book's table of contents (a paged list); Back returns to `from` (the book view).
     Toc {
@@ -76,22 +62,77 @@ pub enum View {
     Shelf {
         page: usize,
     },
-    /// A list of the exporter's books (online): `collection` (`None` = all) and `q` filter it,
-    /// `offset` is the list offset of the top row, `letters` shows the letter page instead of the
-    /// rows, and `from` is where `list` returns (the Shelf, or the search it came from).
-    Browse {
-        collection: Option<feeds::models::Collection>,
-        sort: BookSort,
-        q: String,
-        offset: u32,
-        letters: bool,
-        from: Box<View>,
-    },
+    /// A list of the exporter's books (online).
+    Browse(Browse),
+}
+
+/// A list of the exporter's books: `collection` (`None` = all) and `q` filter it, `offset` is the
+/// list offset of the top row, `letters` shows the letter page instead of the rows, and `from` is
+/// where `list` returns (the Shelf, or the search it came from).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Browse {
+    pub collection: Option<Collection>,
+    pub sort: BookSort,
+    pub q: String,
+    pub offset: u32,
+    pub letters: bool,
+    pub from: Box<View>,
+}
+
+impl Browse {
+    /// The list of `collection` / `q` from its start, sorted by author.
+    pub fn new(collection: Option<Collection>, q: String, from: View) -> Browse {
+        Browse {
+            collection,
+            sort: BookSort::Author,
+            q,
+            offset: 0,
+            letters: false,
+            from: Box::new(from),
+        }
+    }
+
+    /// Sort by `to` from the start; `false` = it already is.
+    pub fn sort_by(&mut self, to: BookSort) -> bool {
+        if self.sort == to {
+            return false;
+        }
+        (self.sort, self.offset, self.letters) = (to, 0, false);
+        true
+    }
+
+    /// Show the rows from list offset `to` (a letter's first book).
+    pub fn jump(&mut self, to: u32) {
+        (self.offset, self.letters) = (to, false);
+    }
+
+    /// One page of `n` rows forward or back in a list of `total` (`None` = not known yet);
+    /// `false` = there is none (or the letters are shown).
+    pub fn turn(&mut self, forward: bool, n: u32, total: Option<u32>) -> bool {
+        let next = self.offset.saturating_add(n);
+        if self.letters {
+            return false;
+        } else if forward && total.is_some_and(|t| next < t) {
+            self.offset = next;
+        } else if !forward && self.offset > 0 {
+            self.offset = self.offset.saturating_sub(n);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Move an offset past the end of a list of `total` to its last page of `n` rows.
+    pub fn clamp(&mut self, n: u32, total: u32) {
+        if total <= self.offset {
+            self.offset = total.saturating_sub(1) / n * n;
+        }
+    }
 }
 
 impl View {
-    /// The current page of a paged view.
-    pub fn page(&self) -> usize {
+    /// The current page, and `None` for a view that has none (an online list pages by offset).
+    fn page_ref(&self) -> Option<&usize> {
         match self {
             View::Index { page, .. }
             | View::Item { page, .. }
@@ -99,8 +140,59 @@ impl View {
             | View::Toc { page, .. }
             | View::Search { page, .. }
             | View::Shelf { page }
-            | View::Note { page, .. } => *page,
-            View::Dashboard | View::Settings { .. } | View::Browse { .. } => 0,
+            | View::Note { page, .. } => Some(page),
+            View::Dashboard | View::Settings { .. } | View::Browse(_) => None,
+        }
+    }
+
+    /// [`View::page_ref`], to move the view.
+    pub fn page_mut(&mut self) -> Option<&mut usize> {
+        match self {
+            View::Index { page, .. }
+            | View::Item { page, .. }
+            | View::Book { page, .. }
+            | View::Toc { page, .. }
+            | View::Search { page, .. }
+            | View::Shelf { page }
+            | View::Note { page, .. } => Some(page),
+            View::Dashboard | View::Settings { .. } | View::Browse(_) => None,
+        }
+    }
+
+    /// The current page (0 for a view that has none).
+    pub fn page(&self) -> usize {
+        self.page_ref().copied().unwrap_or(0)
+    }
+
+    /// The view this one was opened from, which Back returns to; `None` for the dashboard and the
+    /// lists right under it.
+    pub fn from(&self) -> Option<&View> {
+        match self {
+            View::Item { from, .. }
+            | View::Settings { from, .. }
+            | View::Book { from, .. }
+            | View::Toc { from, .. }
+            | View::Note { from, .. }
+            | View::Search { from, .. }
+            | View::Browse(Browse { from, .. }) => Some(from),
+            View::Dashboard | View::Index { .. } | View::Shelf { .. } => None,
+        }
+    }
+
+    /// The `from` of an item or book opened on this view: the view itself, and for next/prev from
+    /// an open item or book the view that one was opened from.
+    pub fn opener(&self) -> Box<View> {
+        match self {
+            View::Item { from, .. } | View::Book { from, .. } => from.clone(),
+            v => Box::new(v.clone()),
+        }
+    }
+
+    /// The online list on screen, to edit it.
+    pub fn browse_mut(&mut self) -> Option<&mut Browse> {
+        match self {
+            View::Browse(b) => Some(b),
+            _ => None,
         }
     }
 
@@ -115,17 +207,10 @@ impl View {
         }
     }
 
-    /// Move the view to `page` (the dashboard and Settings have none).
+    /// Move the view to page `to` (a view without pages stays).
     pub fn set_page(&mut self, to: usize) {
-        match self {
-            View::Index { page, .. }
-            | View::Item { page, .. }
-            | View::Book { page, .. }
-            | View::Toc { page, .. }
-            | View::Search { page, .. }
-            | View::Shelf { page }
-            | View::Note { page, .. } => *page = to,
-            View::Dashboard | View::Settings { .. } | View::Browse { .. } => {}
+        if let Some(page) = self.page_mut() {
+            *page = to;
         }
     }
 
@@ -136,13 +221,14 @@ impl View {
         }
     }
 
-    /// Reset to page 0 (pagination changes with orientation); sub-views reset the view they
-    /// return to.
+    /// Reset to page 0 (pagination changes with orientation); sub-views and an
+    /// online list reset the view they return to. An item, a book and the search keep theirs: its
+    /// page is found again or clamped on the way back.
     pub fn first_page(&mut self) {
         if let View::Settings { from, .. }
         | View::Toc { from, .. }
         | View::Note { from, .. }
-        | View::Browse { from, .. } = self
+        | View::Browse(Browse { from, .. }) = self
         {
             from.first_page();
         }
@@ -151,28 +237,25 @@ impl View {
 
     /// Clamp a paged view's page to the rendered page count (other views unchanged).
     pub fn clamp_page(&mut self, pages: usize) {
-        if self.paged() {
-            self.set_page(self.page().min(pages.max(1) - 1));
+        if let Some(page) = self.page_mut() {
+            *page = (*page).min(pages.max(1) - 1);
         }
     }
 
     /// The page a turn target moves to, if the turn is possible (`None` = clamped or not a turn).
     pub fn turned_page(&self, target: &Target, pages: usize) -> Option<usize> {
-        let last = pages.max(1) - 1;
-        if !self.paged() {
-            return None;
-        }
-        let page = self.page();
+        let page = *self.page_ref()?;
         match target {
             Target::PrevPage if page > 0 => Some(page - 1),
-            Target::NextPage if page < last => Some(page + 1),
+            Target::NextPage if page + 1 < pages => Some(page + 1),
             _ => None,
         }
     }
 
     /// What a tap on `target` does to the view; `None` = not a navigation. A dashboard
-    /// `Queue(q)` here is the "open list" action (the session decides tab select vs open).
-    pub fn navigate(&self, target: &Target, pages: usize) -> Option<View> {
+    /// `Queue(q)` here is the "open list" action (the session decides tab select vs open). Page
+    /// turns and the exits of an item or a book are the session's.
+    pub fn navigate(&self, target: &Target) -> Option<View> {
         match (self, target) {
             (View::Dashboard, Target::Queue(q)) => Some(View::Index { queue: *q, page: 0 }),
             (
@@ -182,7 +265,7 @@ impl View {
                 | View::Book { .. }
                 | View::Search { .. }
                 | View::Shelf { .. }
-                | View::Browse { .. },
+                | View::Browse(_),
                 Target::Settings,
             ) => Some(View::Settings {
                 from: Box::new(self.clone()),
@@ -194,15 +277,17 @@ impl View {
                 },
             }),
             (
-                View::Settings { from, .. } | View::Toc { from, .. } | View::Note { from, .. },
+                View::Settings { .. }
+                | View::Toc { .. }
+                | View::Note { .. }
+                | View::Search { .. }
+                | View::Browse(_),
                 Target::Back,
-            ) => Some((**from).clone()),
-            // The search view's Back returns to where it was opened; Home goes to the dashboard.
-            (View::Search { from, .. }, Target::Back) => Some((**from).clone()),
-            (View::Search { .. }, Target::Home) => Some(View::Dashboard),
-            (View::Shelf { .. }, Target::Back | Target::Home) => Some(View::Dashboard),
-            (View::Browse { .. }, Target::Home) => Some(View::Dashboard),
-            (View::Browse { from, .. }, Target::List | Target::Back) => Some((**from).clone()),
+            )
+            | (View::Browse(_), Target::List) => self.from().cloned(),
+            // `Home` on a list (the strip's home icon) goes to the dashboard like Back.
+            (View::Index { .. } | View::Shelf { .. }, Target::Back | Target::Home)
+            | (View::Search { .. } | View::Browse(_), Target::Home) => Some(View::Dashboard),
             (
                 View::Index {
                     queue: QueueId::Bookshelf,
@@ -210,64 +295,13 @@ impl View {
                 },
                 Target::List,
             ) => Some(View::Shelf { page: 0 }),
-            // A search origin is resolved by the session (it keeps the query and page).
-            (
-                View::Book {
-                    origin: Origin::Search | Origin::Browse,
-                    ..
-                }
-                | View::Item {
-                    origin: Origin::Search,
-                    ..
-                },
-                Target::Back,
-            ) => None,
-            (View::Book { origin, .. }, Target::Back) => Some(match origin {
-                Origin::Dashboard | Origin::Search | Origin::Browse => View::Dashboard,
-                Origin::Index(page) => View::Index {
-                    queue: QueueId::Bookshelf,
-                    page: *page,
-                },
-            }),
-            // `Home` on a list (the strip's home icon) goes to the dashboard like Back.
-            (View::Index { .. }, Target::Back | Target::Home) => Some(View::Dashboard),
-            (View::Item { origin, queue, .. }, Target::Back) => Some(match origin {
-                Origin::Dashboard | Origin::Search | Origin::Browse => View::Dashboard,
-                Origin::Index(page) => View::Index {
-                    queue: *queue,
-                    page: *page,
-                },
-            }),
-            (
-                View::Index { .. }
-                | View::Item { .. }
-                | View::Book { .. }
-                | View::Toc { .. }
-                | View::Search { .. }
-                | View::Shelf { .. }
-                | View::Note { .. },
-                Target::PrevPage | Target::NextPage,
-            ) => self.turned_page(target, pages).map(|p| {
-                let mut v = self.clone();
-                v.set_page(p);
-                v
-            }),
             _ => None,
         }
     }
 
+    /// Whether a swipe turns a page (an online list turns by offset).
     fn paged(&self) -> bool {
-        matches!(
-            self,
-            View::Index { .. }
-                | View::Item { .. }
-                | View::Book { .. }
-                | View::Toc { .. }
-                | View::Search { .. }
-                | View::Shelf { .. }
-                | View::Browse { .. }
-                | View::Note { .. }
-        )
+        self.page_ref().is_some() || matches!(self, View::Browse(_))
     }
 }
 
@@ -447,87 +481,33 @@ pub(crate) mod tests {
         )
     }
 
+    fn index(queue: QueueId, page: usize) -> View {
+        View::Index { queue, page }
+    }
+
     #[test]
     fn navigation() {
         let d = View::Dashboard;
         assert_eq!(
-            d.navigate(&Target::Queue(QueueId::Today), 1),
+            d.navigate(&Target::Queue(QueueId::Today)),
             Some(View::Index {
                 queue: QueueId::Today,
                 page: 0
             })
         );
-        assert_eq!(d.navigate(&Target::Back, 1), None);
+        assert_eq!(d.navigate(&Target::Back), None);
         let i = View::Index {
             queue: QueueId::Today,
             page: 0,
         };
-        assert_eq!(i.navigate(&Target::PrevPage, 3), None, "clamped at start");
-        assert_eq!(
-            i.navigate(&Target::NextPage, 3),
-            Some(View::Index {
-                queue: QueueId::Today,
-                page: 1
-            })
-        );
-        assert_eq!(
-            View::Index {
-                queue: QueueId::Today,
-                page: 2
-            }
-            .navigate(&Target::NextPage, 3),
-            None
-        );
-        assert_eq!(i.navigate(&Target::Back, 3), Some(View::Dashboard));
+        assert_eq!(i.navigate(&Target::Back), Some(View::Dashboard));
         let it = View::Item {
             item: item(),
             page: 0,
-            origin: Origin::Index(0),
+            from: Box::new(i),
             queue: QueueId::Today,
         };
-        assert_eq!(it.navigate(&Target::NextPage, 1), None);
-        assert_eq!(
-            it.navigate(&Target::Back, 1),
-            Some(View::Index {
-                queue: QueueId::Today,
-                page: 0
-            })
-        );
-        assert_eq!(it.navigate(&Target::Exit, 1), None);
-        let from2 = View::Item {
-            item: item(),
-            page: 1,
-            origin: Origin::Index(2),
-            queue: QueueId::Today,
-        };
-        let back = from2.navigate(&Target::Back, 4);
-        assert_eq!(
-            back,
-            Some(View::Index {
-                queue: QueueId::Today,
-                page: 2
-            })
-        );
-        let next = from2.navigate(&Target::NextPage, 4).unwrap();
-        assert_eq!(next.navigate(&Target::Back, 4), back);
-        assert_eq!(from2.turned_page(&Target::NextPage, 4), Some(2));
-        assert_eq!(from2.turned_page(&Target::Back, 4), None);
-        // A remembered page beyond the (re-paginated) index clamps to the last real page.
-        let far = View::Item {
-            item: item(),
-            page: 0,
-            origin: Origin::Index(5),
-            queue: QueueId::Today,
-        }
-        .navigate(&Target::Back, 1)
-        .unwrap();
-        assert_eq!(
-            far.clamped(3),
-            View::Index {
-                queue: QueueId::Today,
-                page: 2
-            }
-        );
+        assert_eq!(it.navigate(&Target::Exit), None);
         assert_eq!(
             View::Index {
                 queue: QueueId::Today,
@@ -546,40 +526,22 @@ pub(crate) mod tests {
     fn item_origin_dashboard_back_next_prev_and_settings() {
         let it = View::Item {
             item: item(),
-            page: 1,
-            origin: Origin::Dashboard,
+            page: 2,
+            from: Box::new(View::Dashboard),
             queue: QueueId::Works,
         };
-        assert_eq!(it.navigate(&Target::Back, 4), Some(View::Dashboard));
-        // Next/prev keeps the origin, and Back still lands on the dashboard.
-        let next = it.navigate(&Target::NextPage, 4).unwrap();
-        assert!(matches!(
-            next,
-            View::Item {
-                page: 2,
-                origin: Origin::Dashboard,
-                ..
-            }
-        ));
-        assert_eq!(next.navigate(&Target::Back, 4), Some(View::Dashboard));
         // Settings opened from the item and closed with Back returns it, origin intact.
-        let s = next.navigate(&Target::Settings, 4).unwrap();
-        assert_eq!(s.navigate(&Target::Back, 4), Some(next));
+        let s = it.navigate(&Target::Settings).unwrap();
+        assert_eq!(s.navigate(&Target::Back), Some(it.clone()));
         // Rotation resets the page, not the origin.
-        assert!(matches!(
-            it.reset(),
-            View::Item {
-                page: 0,
-                origin: Origin::Dashboard,
-                ..
-            }
-        ));
+        let it = it.reset();
+        assert_eq!((it.page(), it.from()), (0, Some(&View::Dashboard)));
         // A remembered page beyond the page count clamps for an item too.
         assert_eq!(
             View::Item {
                 item: item(),
                 page: 9,
-                origin: Origin::Dashboard,
+                from: Box::new(View::Dashboard),
                 queue: QueueId::Works,
             }
             .clamped(3)
@@ -592,41 +554,37 @@ pub(crate) mod tests {
     fn queue_open_per_queue_and_settings_round_trip() {
         for q in QueueId::ALL {
             assert_eq!(
-                View::Dashboard.navigate(&Target::Queue(q), 1),
+                View::Dashboard.navigate(&Target::Queue(q)),
                 Some(View::Index { queue: q, page: 0 })
             );
             let i = View::Index { queue: q, page: 2 };
-            assert_eq!(i.navigate(&Target::Back, 3), Some(View::Dashboard));
-            assert_eq!(i.navigate(&Target::Home, 3), Some(View::Dashboard));
+            assert_eq!(i.navigate(&Target::Back), Some(View::Dashboard));
+            assert_eq!(i.navigate(&Target::Home), Some(View::Dashboard));
             // The strip's gear opens Settings with that exact list page; Back returns to it.
-            let st = i.navigate(&Target::Settings, 3).unwrap();
+            let st = i.navigate(&Target::Settings).unwrap();
             assert!(matches!(&st, View::Settings { from, .. } if **from == i));
-            assert_eq!(st.navigate(&Target::Back, 3), Some(i.clone()));
+            assert_eq!(st.navigate(&Target::Back), Some(i.clone()));
         }
         // From the dashboard.
-        let s = View::Dashboard.navigate(&Target::Settings, 1).unwrap();
+        let s = View::Dashboard.navigate(&Target::Settings).unwrap();
         assert!(matches!(&s, View::Settings { from, .. } if **from == View::Dashboard));
-        assert_eq!(s.navigate(&Target::Back, 1), Some(View::Dashboard));
-        assert_eq!((s.page(), s.navigate(&Target::NextPage, 3)), (0, None));
+        assert_eq!(s.navigate(&Target::Back), Some(View::Dashboard));
+        assert_eq!((s.page(), s.navigate(&Target::NextPage)), (0, None));
         // From an item: Back returns to it exactly (page kept).
         let it = View::Item {
             item: item(),
             page: 3,
-            origin: Origin::Index(1),
+            from: Box::new(index(QueueId::Works, 1)),
             queue: QueueId::Works,
         };
-        let s = it.navigate(&Target::Settings, 5).unwrap();
-        assert_eq!(s.navigate(&Target::Back, 5), Some(it.clone()));
+        let s = it.navigate(&Target::Settings).unwrap();
+        assert_eq!(s.navigate(&Target::Back), Some(it.clone()));
         // Rotation inside Settings resets the page of the view it returns to.
-        let back = s.reset().navigate(&Target::Back, 5).unwrap();
+        let back = s.reset().navigate(&Target::Back).unwrap();
         assert_eq!(back.page(), 0);
         assert!(matches!(
-            back,
-            View::Item {
-                origin: Origin::Index(1),
-                queue: QueueId::Works,
-                ..
-            }
+            &back,
+            View::Item { from, queue: QueueId::Works, .. } if **from == index(QueueId::Works, 1)
         ));
     }
 
@@ -635,7 +593,7 @@ pub(crate) mod tests {
         let it = View::Item {
             item: item(),
             page: 0,
-            origin: Origin::Dashboard,
+            from: Box::new(View::Dashboard),
             queue: QueueId::Works,
         };
         let book = View::Book {
@@ -643,9 +601,9 @@ pub(crate) mod tests {
             rev: "r".into(),
             section: 0,
             page: 0,
-            origin: Origin::Dashboard,
+            from: Box::new(View::Dashboard),
         };
-        let tab = |v: &View| match v.navigate(&Target::Settings, 1) {
+        let tab = |v: &View| match v.navigate(&Target::Settings) {
             Some(View::Settings { tab, .. }) => tab,
             other => panic!("{other:?}"),
         };
@@ -696,18 +654,14 @@ pub(crate) mod tests {
         let v = View::Item {
             item: item(),
             page: 5,
-            origin: Origin::Index(2),
+            from: Box::new(index(QueueId::Today, 2)),
             queue: QueueId::Today,
         }
         .reset();
         assert!(matches!(
-            v,
-            View::Item {
-                page: 0,
-                origin: Origin::Index(2),
-                queue: QueueId::Today,
-                ..
-            }
+            &v,
+            View::Item { page: 0, from, queue: QueueId::Today, .. }
+                if **from == index(QueueId::Today, 2)
         ));
         assert_eq!(View::Dashboard.reset(), View::Dashboard);
     }
@@ -760,7 +714,7 @@ pub(crate) mod tests {
         let it = View::Item {
             item: item(),
             page: 1,
-            origin: Origin::Dashboard,
+            from: Box::new(View::Dashboard),
             queue: QueueId::Today,
         };
         for d in [Dir::Left, Dir::Right] {
@@ -801,34 +755,26 @@ pub(crate) mod tests {
             rev: "r".into(),
             section: 2,
             page: 3,
-            origin: Origin::Index(1),
+            from: Box::new(index(QueueId::Bookshelf, 1)),
         };
-        assert_eq!(
-            book.navigate(&Target::Back, 9),
-            Some(View::Index {
-                queue: QueueId::Bookshelf,
-                page: 1
-            })
-        );
         let toc = View::Toc {
             page: 0,
             from: Box::new(book.clone()),
         };
-        assert_eq!(toc.navigate(&Target::Back, 2), Some(book.clone()));
+        assert_eq!(toc.navigate(&Target::Back), Some(book.clone()));
         let note = View::Note {
             id: "n".into(),
             page: 1,
             from: Box::new(toc.clone()),
         };
-        assert_eq!(note.navigate(&Target::Back, 2), Some(toc.clone()));
+        assert_eq!(note.navigate(&Target::Back), Some(toc.clone()));
         assert_eq!(note.base(), &book);
-        assert_eq!(book.navigate(&Target::NextPage, 9).unwrap().page(), 4);
         // Settings opens from a book and Back returns to it exactly.
-        let s = book.navigate(&Target::Settings, 4).unwrap();
-        assert_eq!(s.navigate(&Target::Back, 4), Some(book.clone()));
+        let s = book.navigate(&Target::Settings).unwrap();
+        assert_eq!(s.navigate(&Target::Back), Some(book.clone()));
         // Rotation resets the page of the book and of its sub-views.
         assert_eq!(book.clone().reset().page(), 0);
-        assert_eq!(toc.reset().navigate(&Target::Back, 1).unwrap().page(), 0);
+        assert_eq!(toc.reset().navigate(&Target::Back).unwrap().page(), 0);
         assert_eq!(book.at_section(5, 2).page(), 2);
     }
 
@@ -843,25 +789,11 @@ pub(crate) mod tests {
             page: 1,
             from: Box::new(from.clone()),
         };
-        assert_eq!(sv.navigate(&Target::Home, 3), Some(View::Dashboard));
-        assert_eq!(sv.navigate(&Target::Back, 3), Some(from));
-        assert_eq!(sv.navigate(&Target::NextPage, 3).unwrap().page(), 2);
-        assert_eq!(
-            sv.navigate(&Target::NextPage, 2),
-            None,
-            "clamped at the end"
-        );
-        let st = sv.navigate(&Target::Settings, 3).unwrap();
-        assert_eq!(st.navigate(&Target::Back, 3), Some(sv.clone()));
+        assert_eq!(sv.navigate(&Target::Home), Some(View::Dashboard));
+        assert_eq!(sv.navigate(&Target::Back), Some(from));
+        let st = sv.navigate(&Target::Settings).unwrap();
+        assert_eq!(st.navigate(&Target::Back), Some(sv.clone()));
         assert_eq!(sv.clone().reset().page(), 0);
-        // A reader opened from search leaves its Back to the session (the query is kept there).
-        let it = View::Item {
-            item: item(),
-            page: 0,
-            origin: Origin::Search,
-            queue: QueueId::Works,
-        };
-        assert_eq!(it.navigate(&Target::Back, 1), None);
     }
 
     #[test]

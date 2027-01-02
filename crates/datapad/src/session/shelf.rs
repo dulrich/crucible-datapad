@@ -4,8 +4,8 @@
 use crate::net::{BrowseErr, Job};
 use crate::sched::Wave;
 use crate::session::{NetCmd, Req, Session};
-use crate::view::View;
-use feeds::models::{BookList, BookListQuery, BookSort, Collection, BOOK_LIST_MAX};
+use crate::view::{Browse, View};
+use feeds::models::{BookList, BookListQuery, BOOK_LIST_MAX};
 use ui::{BrowseBody, BrowseInput, BrowseRow, Frame};
 
 /// What the session holds for the online lists.
@@ -19,26 +19,12 @@ pub(super) struct Browsing {
     failed: Option<(BookListQuery, BrowseErr)>,
     /// A request was answered with a page during this stay in the online views.
     answered: bool,
-    /// The Browse view a book was opened from.
-    pub(super) last: Option<View>,
 }
 
 impl Browsing {
     /// The error tap: forget the failure, so the next step asks again.
     pub(super) fn retry(&mut self) {
         self.failed = None;
-    }
-}
-
-/// A Browse view of `collection` / `q` from its start, sorted by author.
-pub(super) fn browse_view(collection: Option<Collection>, q: String, from: View) -> View {
-    View::Browse {
-        collection,
-        sort: BookSort::Author,
-        q,
-        offset: 0,
-        letters: false,
-        from: Box::new(from),
     }
 }
 
@@ -127,23 +113,16 @@ impl Session {
 
     /// The query without page, the offset and the rows a page of the Browse view on screen.
     fn browse_need(&self) -> Option<(BookListQuery, u32, u32)> {
-        let View::Browse {
-            collection,
-            sort,
-            q,
-            offset,
-            ..
-        } = &self.view
-        else {
+        let View::Browse(b) = &self.view else {
             return None;
         };
         let base = BookListQuery {
-            collection: collection.clone(),
-            sort: *sort,
-            q: q.clone(),
+            collection: b.collection.clone(),
+            sort: b.sort,
+            q: b.q.clone(),
             ..BookListQuery::default()
         };
-        Some((base, *offset, ui::browse_rows(self.orientation)))
+        Some((base, b.offset, ui::browse_rows(self.orientation)))
     }
 
     /// The one request decision, run at the end of every handler that can change the view, the
@@ -199,11 +178,8 @@ impl Session {
             }
         };
         let n = ui::browse_rows(self.orientation);
-        let total = list.total;
-        if let View::Browse { offset, .. } = &mut self.view {
-            if total <= *offset {
-                *offset = total.saturating_sub(1) / n * n;
-            }
+        if let Some(b) = self.view.browse_mut() {
+            b.clamp(n, list.total);
         }
         self.browse.held = Some((base_of(&query), list));
         self.browse.failed = None;
@@ -237,27 +213,9 @@ impl Session {
     pub(super) fn turn_browse(&mut self, forward: bool) -> bool {
         let total = self.held_list().map(|l| l.total);
         let n = ui::browse_rows(self.orientation);
-        let View::Browse {
-            offset, letters, ..
-        } = &mut self.view
-        else {
-            return false;
-        };
-        if *letters {
-            return false;
-        }
-        let to = if forward {
-            match total {
-                Some(t) if offset.saturating_add(n) < t => *offset + n,
-                _ => return false,
-            }
-        } else if *offset > 0 {
-            offset.saturating_sub(n)
-        } else {
-            return false;
-        };
-        *offset = to;
-        true
+        self.view
+            .browse_mut()
+            .is_some_and(|b| b.turn(forward, n, total))
     }
 
     /// Open a row of an online list: the stored copy now (fetching a newer rev behind it), else
@@ -295,14 +253,14 @@ impl Session {
     }
 
     pub(super) fn browse_frame(&self) -> Frame {
-        let View::Browse {
+        let View::Browse(Browse {
             collection,
             sort,
             q,
             offset,
             letters,
             ..
-        } = &self.view
+        }) = &self.view
         else {
             return self.shelf_frame(0);
         };

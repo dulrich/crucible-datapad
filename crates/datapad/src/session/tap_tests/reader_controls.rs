@@ -5,8 +5,7 @@ use crate::net::{Job, NetDone};
 use crate::sched::Wave;
 use crate::session::testkit::*;
 use crate::session::{Draw, NetCmd, Req, Session};
-use crate::view::{drain_step, resolve};
-use crate::view::{Origin, View};
+use crate::view::{drain_step, resolve, View};
 use evdev::{RawEvent, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_SLOT, ABS_MT_TRACKING_ID};
 use feeds::cache::now_secs;
 use screen::Orientation;
@@ -402,9 +401,9 @@ fn list_from_a_note_opens_the_page_that_holds_it() {
     assert!(matches!(
         &s.view,
         View::Item {
-            origin: Origin::Dashboard,
+            from,
             ..
-        }
+        } if **from == View::Dashboard
     ));
     s.on_tap(Some(&Target::List), now, wall, no_drain);
     assert_eq!(
@@ -477,7 +476,8 @@ fn list_from_a_book_rejoins_the_shelf_and_finds_its_new_row() {
         page: pages - 1,
     };
     s.on_tap(Some(&Target::OpenBook("bk39".into())), now, wall, no_drain);
-    assert!(matches!(&s.view, View::Book { origin: Origin::Index(p), .. } if *p == pages - 1));
+    assert!(matches!(&s.view, View::Book { from, .. }
+        if **from == View::Index { queue: QueueId::Bookshelf, page: pages - 1 }));
     s.on_tap(Some(&Target::ShowControls), now, wall, no_drain);
     s.on_tap(Some(&Target::List), now, wall, no_drain);
     assert_eq!(
@@ -495,9 +495,9 @@ fn list_from_a_book_rejoins_the_shelf_and_finds_its_new_row() {
     assert!(matches!(
         &s.view,
         View::Book {
-            origin: Origin::Dashboard,
+            from,
             ..
-        }
+        } if **from == View::Dashboard
     ));
     std::fs::remove_file(root.join("index.json")).unwrap();
     s.on_tap(Some(&Target::List), now, wall, no_drain);
