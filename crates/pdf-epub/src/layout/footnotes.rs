@@ -4,7 +4,9 @@ use super::blocks::{append, extend, new_block};
 use super::hyphens::Hyphens;
 use super::learn::INDENT;
 use super::marker::{self, symbol, Marker};
-use super::{ends_sentence, text_of, Blk, Element, Facts, Kind, Learned, Line, Moved, Piece};
+use super::{
+    ends_sentence, text_of, Blk, Element, Facts, Kind, Learned, Line, Moved, NoteProblem, Piece,
+};
 
 /// Type this much smaller than the text at the foot of a page is a note even without a mark;
 /// block quotes are larger.
@@ -185,11 +187,9 @@ impl FootNotes {
                     }
                 }
                 _ => {
-                    facts.note_problems.push(format!(
-                        "page {}: a note at the foot has no mark in the text and stands after its paragraph: “{}”",
-                        page + 1,
-                        super::excerpt(&b.text(), 50)
-                    ));
+                    facts
+                        .note_problems
+                        .push(NoteProblem::NoMark(page, b.text()));
                     self.pending.push(b);
                     current = None;
                 }

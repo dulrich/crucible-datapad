@@ -2,7 +2,8 @@
 
 use super::blocks::heading_line;
 use super::{
-    ends_sentence, family, marker, norm, ChapterSource, Facts, Learned, Line, Removed, Style, Why,
+    ends_sentence, family, marker, norm, ChapterSource, ContentsProblem, Facts, IndexProblem,
+    Learned, Line, Removed, Style, Why,
 };
 use crate::Document;
 use std::collections::BTreeMap;
@@ -222,10 +223,7 @@ fn take_contents(doc: &Document, pages: &mut [Vec<Line>], facts: &mut Facts) -> 
             .checked_sub(1)
             .filter(|&r| rows[r].iter().all(|&i| is_contents(&page[i].text)));
         if !continued && titled.is_none() {
-            facts.outline.push(format!(
-                "a list of titles and numbers without a heading (page {}) was taken for the printed contents and left out",
-                n + 1
-            ));
+            facts.contents_problems.push(ContentsProblem::NoHeading(n));
         }
         let mut gone = vec![false; page.len()];
         for (r, row) in rows.iter().enumerate() {
@@ -329,6 +327,7 @@ fn from_outline(
     learned: &Learned,
     facts: &mut Facts,
 ) -> Vec<Start> {
+    let problems = &mut facts.contents_problems;
     let mut after_index = false;
     let mut usable = Vec::new();
     for e in &doc.outline {
@@ -338,10 +337,8 @@ fn from_outline(
         }
         after_index = is_index(&title);
         match e.page.filter(|p| *p < pages.len()) {
-            None => facts.outline.push(format!("“{title}” has no page")),
-            Some(p) if norm(&title).is_empty() => facts
-                .outline
-                .push(format!("an entry without a title points to page {}", p + 1)),
+            None => problems.push(ContentsProblem::NoPage(title)),
+            Some(p) if norm(&title).is_empty() => problems.push(ContentsProblem::NoTitle(p)),
             Some(p) => usable.push((e, title, p)),
         }
     }
@@ -360,10 +357,7 @@ fn from_outline(
         let found = find_title(lines, title).or_else(|| find_title(lines, without_number(title)));
         let sub = e.level > chapter_level;
         if sub && found.is_none() {
-            facts.outline.push(format!(
-                "“{title}” (page {}) is not printed there, so it is not in the contents",
-                page + 1
-            ));
+            problems.push(ContentsProblem::NotPrinted(title.clone(), *page));
             continue;
         }
         if let Some(l) = found.filter(|_| !sub).map(|i| &lines[i]) {
@@ -405,10 +399,7 @@ fn from_outline(
             .collect();
         let title = lines.join(" ");
         if !taken && !norm(&title).is_empty() && !is_contents(&title) {
-            facts.outline.push(format!(
-                "“{title}” (page {}) is missing there and was added as a chapter",
-                n + 1
-            ));
+            problems.push(ContentsProblem::Added(title.clone(), n));
             out.push(Start::chapter(title, n, 0.0));
         }
     }
@@ -421,7 +412,7 @@ fn from_contents(
     learned: &Learned,
     facts: &mut Facts,
 ) -> Vec<Start> {
-    let mut missed: Vec<String> = Vec::new();
+    let mut missed: Vec<ContentsProblem> = Vec::new();
     let mut out: Vec<Start> = Vec::new();
     let mut from = (0, 0.0);
     for e in entries {
@@ -447,16 +438,13 @@ fn from_contents(
                 chapter_top(&pages[page], i, learned),
             ));
         } else {
-            missed.push(format!(
-                "“{}” in the printed contents is not a title in the text",
-                super::excerpt(&e.title, 80)
-            ));
+            missed.push(ContentsProblem::NotInText(e.title.clone()));
         }
     }
     if (out.len() as f32) < FOUND_SHARE * entries.len() as f32 || out.len() < 2 {
         out.clear();
     } else {
-        facts.outline.extend(missed);
+        facts.contents_problems.extend(missed);
     }
     out
 }
@@ -598,9 +586,7 @@ pub(super) fn plan(
     facts: &mut Facts,
 ) -> Vec<Start> {
     if doc.outline_cut {
-        facts
-            .outline
-            .push("the outline is damaged or too large and was cut".to_owned());
+        facts.contents_problems.push(ContentsProblem::Cut);
     }
     let entries = take_contents(doc, pages, facts);
     let mut starts = from_outline(doc, pages, learned, facts);
@@ -638,20 +624,14 @@ pub(super) fn plan(
         if role == Role::Index && !keep_index {
             let (is_one, odd) = index_form(pages, &starts, i);
             if is_one {
-                for n in odd {
-                    facts.outline.push(format!(
-                        "page {} was left out with the index but does not look like one",
-                        n + 1
-                    ));
-                }
+                let odd = odd.into_iter().map(IndexProblem::OddPage);
+                facts.index_problems.extend(odd);
                 take_section(pages, &starts, i, Why::Index, facts);
                 keep[i] = false;
             } else {
-                facts.outline.push(format!(
-                    "“{}” (page {}) does not look like an index and was kept",
-                    starts[i].title,
-                    starts[i].page + 1
-                ));
+                facts
+                    .index_problems
+                    .push(IndexProblem::Kept(starts[i].title.clone(), starts[i].page));
                 role = Role::Prose;
             }
         }

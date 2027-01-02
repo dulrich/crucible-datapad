@@ -5,7 +5,7 @@ use super::notes;
 use super::sections::{Role, Start};
 use super::{
     ends_sentence, excerpt, norm, Blk, ChapterSource, Element, Facts, Kind, Options, Part, Piece,
-    Removed, Why,
+    Removed, TitleMismatch, Why,
 };
 use crate::{Block, Book, Chapter, Document, Image, Note, Span};
 use std::collections::BTreeMap;
@@ -53,9 +53,11 @@ fn settle_title(part: &mut Part, start: &Start, facts: &mut Facts) {
         }
     }
     facts.added_titles.push(start.title.clone());
-    facts
-        .title_mismatches
-        .push((start.page, start.title.clone(), printed.join(" / ")));
+    facts.title_mismatches.push(TitleMismatch {
+        page: start.page,
+        title: start.title.clone(),
+        printed,
+    });
 }
 
 /// Numbers the notes of one chapter in the order of their references.

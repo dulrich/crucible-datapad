@@ -1,9 +1,12 @@
 //! Verdict and report. The first six lines are a fixed contract for the intake script.
 
 use crate::compare::{Comparison, Stretch};
-use crate::layout::{ChapterSource, Facts, Why};
+use crate::layout::pictures::RULE_PX;
+use crate::layout::{
+    ChapterSource, ContentsProblem, Facts, IndexProblem, LeftPicture, NoteProblem, PictureWhy, Why,
+};
 use crate::run::{sha256_hex, Outcome, Request};
-use crate::{Book, Document, PageIssues, TextCount};
+use crate::{excerpt, Book, Document, PageIssues, TextCount};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
@@ -22,8 +25,8 @@ const SHAPELESS_PERCENT: usize = 50;
 const SHAPE_MIN: usize = 40;
 /// Entries of one list in the report.
 const LIST: usize = 200;
-/// Page numbers named in one reason.
-const PAGES: usize = 12;
+/// Numbers named in one reason or entry.
+const NAMED: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -69,7 +72,8 @@ pub struct Named {
     pub author: bool,
 }
 
-pub struct Findings<'a> {
+/// A finished conversion, to report on.
+pub struct Converted<'a> {
     pub doc: &'a Document,
     pub book: &'a Book,
     pub facts: &'a Facts,
@@ -141,14 +145,14 @@ pub fn refused(h: &Head, why: String) -> Outcome {
     }
 }
 
-// ---- reasons
+// ---- wording
 
 /// "page 3" or "pages 3, 5, 8 and 4 more"; indices count from 0, page numbers from 1.
 fn pages(list: impl IntoIterator<Item = usize>) -> String {
     let mut p: Vec<usize> = list.into_iter().map(|n| n + 1).collect();
     p.sort_unstable();
     p.dedup();
-    let named: Vec<String> = p.iter().take(PAGES).map(usize::to_string).collect();
+    let named: Vec<String> = p.iter().take(NAMED).map(usize::to_string).collect();
     let more = p.len() - named.len();
     let word = if p.len() == 1 { "page" } else { "pages" };
     let tail = if more > 0 {
@@ -163,18 +167,162 @@ fn many(n: usize, one: &str, more: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { more })
 }
 
-fn stretches(reasons: &mut Vec<String>, list: &[Stretch], what: &str) {
-    if !list.is_empty() {
-        let letters: usize = list.iter().map(|s| s.letters).sum();
-        reasons.push(format!(
-            "{} {what} ({letters} letters), {}.",
-            many(list.len(), "stretch of text", "stretches of text"),
-            pages(list.iter().map(|s| s.page))
-        ));
+fn numbers(list: &[u32]) -> String {
+    let mut v: Vec<String> = list.iter().take(NAMED).map(u32::to_string).collect();
+    if list.len() > v.len() {
+        v.push(format!("and {} more", list.len() - v.len()));
+    }
+    v.join(", ")
+}
+
+fn note_problem(p: &NoteProblem) -> String {
+    let name = |chapter: &Option<String>| match chapter {
+        Some(title) => format!("“{title}”"),
+        None => "“the text before the first chapter”".to_owned(),
+    };
+    match p {
+        NoteProblem::NoMark(page, text) => format!(
+            "page {}: a note at the foot has no mark in the text and stands after its paragraph: “{}”",
+            page + 1,
+            excerpt(text, 50)
+        ),
+        NoteProblem::NoNotes(chapter, refs) => format!(
+            "{}: {} superscript numbers, and no notes for them: {}",
+            name(chapter),
+            refs.len(),
+            numbers(refs)
+        ),
+        NoteProblem::NotLinked(chapter, why) => {
+            let parts = [
+                ("references without a note", &why.no_note),
+                ("notes without a reference", &why.no_reference),
+                ("numbers used twice", &why.twice),
+            ];
+            let parts = parts.iter().filter(|(_, v)| !v.is_empty());
+            let parts: Vec<String> = parts.map(|(k, v)| format!("{k}: {}", numbers(v))).collect();
+            format!(
+                "{}: its notes are not linked and stay in their own chapter ({})",
+                name(chapter),
+                parts.join("; ")
+            )
+        }
+        NoteProblem::OtherTitle(chapter, head) => format!(
+            "{}: its notes stand under “{}” and were matched by order and number only",
+            name(chapter),
+            excerpt(head, 60)
+        ),
+        NoteProblem::NoChapter(n, head) => format!(
+            "{n} notes under “{}” belong to no chapter with references",
+            excerpt(head, 60)
+        ),
     }
 }
 
-fn reader_reasons(doc: &Document, reasons: &mut Vec<String>) {
+fn contents_problem(p: &ContentsProblem) -> String {
+    match p {
+        ContentsProblem::Cut => "the outline is damaged or too large and was cut".to_owned(),
+        ContentsProblem::NoHeading(p) => format!("a list of titles and numbers without a heading (page {}) was taken for the printed contents and left out", p + 1),
+        ContentsProblem::NoPage(t) => format!("“{t}” has no page"),
+        ContentsProblem::NoTitle(p) => format!("an entry without a title points to page {}", p + 1),
+        ContentsProblem::NotPrinted(t, p) => format!("“{t}” (page {}) is not printed there, so it is not in the contents", p + 1),
+        ContentsProblem::Added(t, p) => format!("“{t}” (page {}) is missing there and was added as a chapter", p + 1),
+        ContentsProblem::NotInText(t) => format!("“{}” in the printed contents is not a title in the text", excerpt(t, 80)),
+    }
+}
+
+fn index_problem(p: &IndexProblem) -> String {
+    match p {
+        IndexProblem::OddPage(p) => format!(
+            "page {} was left out with the index but does not look like one",
+            p + 1
+        ),
+        IndexProblem::Kept(t, p) => format!(
+            "“{t}” (page {}) does not look like an index and was kept",
+            p + 1
+        ),
+    }
+}
+
+fn left_picture(why: &PictureWhy) -> String {
+    match why {
+        PictureWhy::Unread(reason) => reason.clone(),
+        PictureWhy::Rule => format!("a rule, {RULE_PX} pixels or less on one side"),
+        PictureWhy::Decoration(n) => format!("page decoration, at the same place on {n} pages"),
+        PictureWhy::Background => "background behind text, on more than one page".to_owned(),
+    }
+}
+
+// ---- findings
+
+/// Where a list stands in the report; lists of one place keep the order of [`findings`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Place {
+    Text,
+    Notes,
+    Contents,
+    Titles,
+    Layout,
+}
+
+/// A titled list, a reason to look at the book, or both. An empty one is not printed.
+struct Finding {
+    place: Place,
+    title: &'static str,
+    entries: Vec<String>,
+    pages: Vec<usize>,
+    reason: Option<String>,
+}
+
+impl Finding {
+    fn new(place: Place, title: &'static str, entries: Vec<String>, pages: Vec<usize>) -> Self {
+        Finding {
+            place,
+            title,
+            entries,
+            pages,
+            reason: None,
+        }
+    }
+
+    /// Gives what was found a reason, which ends with its pages; `text` gets their number.
+    fn because(mut self, text: impl FnOnce(usize) -> String) -> Self {
+        if !self.pages.is_empty() {
+            let n = self.pages.len();
+            self.reason = Some(format!(
+                "{}, {}.",
+                text(n),
+                pages(self.pages.iter().copied())
+            ));
+        } else if !self.entries.is_empty() {
+            self.reason = Some(format!("{}, listed below.", text(self.entries.len())));
+        }
+        self
+    }
+}
+
+/// A list of texts with their pages.
+fn paged(title: &'static str, list: impl IntoIterator<Item = (usize, String)>) -> Finding {
+    let entry = |(p, t)| (format!("page {}: {t}", p + 1), p);
+    let (entries, pages) = list.into_iter().map(entry).unzip();
+    Finding::new(Place::Layout, title, entries, pages)
+}
+
+/// Pages without a list.
+fn only_pages(pages: Vec<usize>, text: &str) -> Finding {
+    Finding::new(Place::Text, "", Vec::new(), pages).because(|_| text.to_owned())
+}
+
+fn stretches(title: &'static str, list: &[Stretch], what: &str) -> Finding {
+    let entry = |s: &Stretch| format!("page {}, {} letters: {}", s.page + 1, s.letters, s.excerpt);
+    let (entries, pages) = list.iter().map(|s| (entry(s), s.page)).unzip();
+    Finding::new(Place::Text, title, entries, pages).because(|n| {
+        let letters: usize = list.iter().map(|s| s.letters).sum();
+        let n = many(n, "stretch of text", "stretches of text");
+        format!("{n} {what} ({letters} letters)")
+    })
+}
+
+fn reader_reasons(doc: &Document) -> impl Iterator<Item = Finding> + '_ {
     type Count = fn(&PageIssues) -> u32;
     let kinds: [(Count, &str); 5] = [
         (
@@ -192,225 +340,186 @@ fn reader_reasons(doc: &Document, reasons: &mut Vec<String>) {
         ),
         (|i| i.annotations, "annotations were not read"),
     ];
-    for (count, what) in kinds {
-        let on: Vec<(usize, u32)> = doc
-            .pages
-            .iter()
-            .enumerate()
-            .map(|(n, p)| (n, count(&p.issues)))
-            .filter(|(_, c)| *c > 0)
-            .collect();
-        if !on.is_empty() {
-            let total: u32 = on.iter().map(|o| o.1).sum();
-            reasons.push(format!(
-                "{total} {what}, {}.",
-                pages(on.iter().map(|o| o.0))
-            ));
-        }
-    }
-}
-
-fn odd(n: usize, all: usize) -> bool {
-    n > ODD_FREE && n * 100 > all * ODD_PERCENT
-}
-
-fn reasons(f: &Findings) -> Vec<String> {
-    let (c, facts) = (f.comparison, f.facts);
-    let mut out = Vec::new();
-    stretches(
-        &mut out,
-        &c.lost,
-        "of the PDF missing in the EPUB without an explanation",
-    );
-    stretches(&mut out, &c.added, "in the EPUB that the PDF does not have");
-    stretches(
-        &mut out,
-        &c.moved,
-        "at another place than in the PDF without an explanation",
-    );
-    stretches(
-        &mut out,
-        &c.hidden,
-        "left out because it is invisible or turned",
-    );
-    reader_reasons(f.doc, &mut out);
-    if !c.marks.is_empty() {
-        let n: u32 = c.marks.iter().map(|m| m.2).sum();
-        out.push(format!(
-            "{n} sentence marks, quotation marks or unreadable characters are gone, {}.",
-            pages(c.marks.iter().map(|m| m.0))
-        ));
-    }
-    let pictures: Vec<usize> = facts
-        .pictures
-        .iter()
-        .filter(|p| !p.harmless)
-        .map(|p| p.page)
-        .collect();
-    if !pictures.is_empty() {
-        out.push(format!(
-            "{} left out, {}.",
-            many(pictures.len(), "picture was", "pictures were"),
-            pages(pictures)
-        ));
-    }
-    let guessed = &facts.hyphens.guessed;
-    if !guessed.is_empty() {
-        out.push(format!(
-            "{} divided at a line end, and the hyphen was guessed, {}.",
-            many(guessed.len(), "word was", "words were"),
-            pages(guessed.iter().map(|g| g.0))
-        ));
-    }
-    if !facts.column_pages.is_empty() {
-        out.push(format!(
-            "Two columns were read one after the other and their order was not checked, {}.",
-            pages(facts.column_pages.iter().copied())
-        ));
-    }
-    if !facts.note_problems.is_empty() {
-        out.push(format!(
-            "{}, listed below.",
-            many(
-                facts.note_problems.len(),
-                "note mismatch",
-                "note mismatches"
-            )
-        ));
-    }
-    if !facts.title_mismatches.is_empty() {
-        out.push(format!(
-            "{} not printed at the start of the chapter, {}.",
-            many(
-                facts.title_mismatches.len(),
-                "contents title is",
-                "contents titles are"
-            ),
-            pages(facts.title_mismatches.iter().map(|t| t.0))
-        ));
-    }
-    if !facts.outline.is_empty() {
-        out.push(format!(
-            "{} with the contents of the PDF, listed below.",
-            many(facts.outline.len(), "problem", "problems")
-        ));
-    }
-    match facts.source {
-        ChapterSource::Outline => {}
-        ChapterSource::PrintedContents => out.push(
-            "The PDF has no outline; the chapters come from the printed contents.".to_owned(),
-        ),
-        ChapterSource::HeadingStyle => out.push(
-            "The PDF has no outline; the chapters are guessed from the heading style.".to_owned(),
-        ),
-        ChapterSource::None => {
-            out.push("The PDF has no outline and no chapters were found.".to_owned())
-        }
-    }
-    if !f.named.title {
-        out.push("The PDF names no title; the file name is used.".to_owned());
-    }
-    if !f.named.author {
-        out.push("The PDF names no author.".to_owned());
-    }
-    let all = facts.paragraphs + facts.quotes;
-    if odd(facts.lower_starts.len(), all) {
-        out.push(format!(
-            "{} of {all} paragraphs start in lower case, {}.",
-            facts.lower_starts.len(),
-            pages(facts.lower_starts.iter().map(|l| l.0))
-        ));
-    }
-    if odd(facts.open_ends.len(), all) {
-        out.push(format!(
-            "{} of {all} paragraphs end without an end mark, {}.",
-            facts.open_ends.len(),
-            pages(facts.open_ends.iter().map(|l| l.0))
-        ));
-    }
-    out
-}
-
-// ---- lists
-
-/// A titled list; nothing when it is empty.
-fn section(out: &mut String, title: &str, entries: &[String]) {
-    if entries.is_empty() {
-        return;
-    }
-    let _ = writeln!(out, "\n{title} ({})", entries.len());
-    for e in entries.iter().take(LIST) {
-        let _ = writeln!(out, "- {e}");
-    }
-    if entries.len() > LIST {
-        let _ = writeln!(out, "- {} more entries are not shown", entries.len() - LIST);
-    }
-}
-
-fn on_page(list: &[(usize, String)]) -> Vec<String> {
-    list.iter()
-        .map(|(p, t)| format!("page {}: {t}", p + 1))
-        .collect()
-}
-
-fn shown(list: &[Stretch]) -> Vec<String> {
-    list.iter()
-        .map(|s| format!("page {}, {} letters: {}", s.page + 1, s.letters, s.excerpt))
-        .collect()
-}
-
-fn page_range(mut p: Vec<usize>) -> Option<String> {
-    p.sort_unstable();
-    let (a, b) = (p.first()? + 1, p.last()? + 1);
-    Some(if a == b {
-        format!("page {a}")
-    } else {
-        format!("pages {a} to {b}")
+    kinds.into_iter().map(|(count, what)| {
+        let counts = doc.pages.iter().map(|p| count(&p.issues)).enumerate();
+        let (on, counts): (Vec<usize>, Vec<u32>) = counts.filter(|(_, c)| *c > 0).unzip();
+        only_pages(on, &format!("{} {what}", counts.iter().sum::<u32>()))
     })
 }
 
-fn removed_lists(facts: &Facts, out: &mut String) {
-    let of = |why: Why| facts.removed.iter().filter(move |r| r.why == why);
-    let mut sections = Vec::new();
-    for (why, name) in [(Why::Contents, "Contents"), (Why::Index, "Index")] {
-        if let Some(range) = page_range(of(why).map(|r| r.page).collect()) {
-            sections.push(format!("{name}, {range}, {} lines", of(why).count()));
-        }
+/// Paragraphs with an odd start or end; only many of them are a reason.
+fn odd(title: &'static str, list: &[(usize, String)], all: usize, what: &str) -> Finding {
+    let found = paged(title, list.to_vec());
+    if list.len() > ODD_FREE && list.len() * 100 > all * ODD_PERCENT {
+        return found.because(|n| format!("{n} of {all} paragraphs {what}"));
     }
-    section(out, "Printed sections left out", &sections);
-    let titles: Vec<String> = of(Why::NotesTitle)
-        .chain(of(Why::Title))
-        .map(|r| format!("page {}: {}", r.page + 1, r.text))
-        .collect();
-    section(
-        out,
-        "Titles left out because they are shown elsewhere",
-        &titles,
-    );
-    let drawings: Vec<String> = of(Why::Drawing)
-        .map(|r| format!("page {}: stored as “{}”", r.page + 1, r.text.trim()))
-        .collect();
-    section(
-        out,
-        "Drawings left out, stored in the PDF as a letter or digit",
-        &drawings,
-    );
-    let mut headers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for r in of(Why::Header).chain(of(Why::BlankNotice)) {
-        headers.entry(&r.text).or_default().push(r.page);
-    }
-    let headers: Vec<String> = headers
-        .into_iter()
-        .map(|(t, p)| format!("{t} ({})", pages(p)))
-        .collect();
-    section(out, "Headers and notices left out", &headers);
-    let numbers: Vec<String> = of(Why::PageNumber)
-        .map(|r| format!("page {}: {}", r.page + 1, r.text))
-        .collect();
-    section(out, "Page numbers left out", &numbers);
+    found
 }
 
-fn body(f: &Findings, reasons: &[String]) -> String {
+/// Everything the report tells beside the counts, in the order of the reasons.
+fn findings(f: &Converted) -> Vec<Finding> {
+    let (c, facts) = (f.comparison, f.facts);
+    let mut out = vec![
+        stretches(
+            "Missing text",
+            &c.lost,
+            "of the PDF missing in the EPUB without an explanation",
+        ),
+        stretches(
+            "Added text",
+            &c.added,
+            "in the EPUB that the PDF does not have",
+        ),
+        stretches(
+            "Moved text",
+            &c.moved,
+            "at another place than in the PDF without an explanation",
+        ),
+        stretches(
+            "Invisible or turned text, left out",
+            &c.hidden,
+            "left out because it is invisible or turned",
+        ),
+    ];
+    out.extend(reader_reasons(f.doc));
+    let marks = c
+        .marks
+        .iter()
+        .map(|(p, kind, n)| (*p, format!("{n} {kind}")));
+    let mut marks = paged("Marks that are gone", marks).because(|_| {
+        let n: u32 = c.marks.iter().map(|m| m.2).sum();
+        format!("{n} sentence marks, quotation marks or unreadable characters are gone")
+    });
+    marks.place = Place::Text;
+    let (left, harmless): (Vec<&LeftPicture>, Vec<_>) = facts
+        .pictures
+        .iter()
+        .partition(|p| matches!(p.why, PictureWhy::Unread(_)));
+    let picture = |p: &LeftPicture| (p.page, left_picture(&p.why));
+    let guessed = facts.hyphens.guessed.iter().map(|g| {
+        let done = if g.kept { "kept" } else { "joined" };
+        (g.page, format!("{} ({done})", g.word))
+    });
+    let notes = facts.note_problems.iter().map(note_problem).collect();
+    let titles = facts.title_mismatches.iter().map(|m| {
+        let printed = Some(m.printed.join(" / ")).filter(|p| !p.is_empty());
+        let printed = printed.as_deref().unwrap_or("no heading");
+        (m.page, format!("“{}”, printed: {printed}", m.title))
+    });
+    let mut titles = paged("Contents titles that are not printed", titles).because(|n| {
+        let titles = many(n, "contents title is", "contents titles are");
+        format!("{titles} not printed at the start of the chapter")
+    });
+    titles.place = Place::Titles;
+    let contents = facts.contents_problems.iter().map(contents_problem);
+    let contents = contents
+        .chain(facts.index_problems.iter().map(index_problem))
+        .collect();
+    out.extend([
+        marks,
+        paged("Pictures left out", left.into_iter().map(picture))
+            .because(|n| many(n, "picture was", "pictures were") + " left out"),
+        paged(
+            "Rules and decoration left out",
+            harmless.into_iter().map(picture),
+        ),
+        paged("Hyphens settled by guess", guessed).because(|n| {
+            let words = many(n, "word was", "words were");
+            format!("{words} divided at a line end, and the hyphen was guessed")
+        }),
+        paged("Hyphens kept", facts.hyphens.kept.clone()),
+        only_pages(
+            facts.column_pages.clone(),
+            "Two columns were read one after the other and their order was not checked",
+        ),
+        Finding::new(Place::Notes, "Notes", notes, Vec::new())
+            .because(|n| many(n, "note mismatch", "note mismatches")),
+        titles,
+        Finding::new(Place::Contents, "Contents of the PDF", contents, Vec::new())
+            .because(|n| many(n, "problem", "problems") + " with the contents of the PDF"),
+    ]);
+    let source = match facts.source {
+        ChapterSource::Outline => None,
+        ChapterSource::PrintedContents => {
+            Some("The PDF has no outline; the chapters come from the printed contents.")
+        }
+        ChapterSource::HeadingStyle => {
+            Some("The PDF has no outline; the chapters are guessed from the heading style.")
+        }
+        ChapterSource::None => Some("The PDF has no outline and no chapters were found."),
+    };
+    let title = (!f.named.title).then_some("The PDF names no title; the file name is used.");
+    let author = (!f.named.author).then_some("The PDF names no author.");
+    out.extend(
+        [source, title, author]
+            .into_iter()
+            .flatten()
+            .map(|r| Finding {
+                reason: Some(r.to_owned()),
+                ..only_pages(Vec::new(), "")
+            }),
+    );
+    let all = facts.paragraphs + facts.quotes;
+    let (lower, open) = (&facts.lower_starts, &facts.open_ends);
+    out.extend([
+        odd(
+            "Paragraphs that start in lower case",
+            lower,
+            all,
+            "start in lower case",
+        ),
+        odd(
+            "Paragraphs without an end mark",
+            open,
+            all,
+            "end without an end mark",
+        ),
+        paged("Headings", facts.headings.clone()),
+    ]);
+    out.extend(removed(facts));
+    out
+}
+
+/// What the layout left out on purpose; none of it is a reason.
+fn removed(facts: &Facts) -> [Finding; 5] {
+    let of = |why: Why| {
+        let of = facts.removed.iter().filter(move |r| r.why == why);
+        of.map(|r| (r.page, r.text.clone()))
+    };
+    let sections = [(Why::Contents, "Contents"), (Why::Index, "Index")];
+    let sections = sections.into_iter().filter_map(|(why, name)| {
+        let on = || of(why).map(|r| r.0 + 1);
+        let range = match (on().min()?, on().max()?) {
+            (a, b) if a == b => format!("page {a}"),
+            (a, b) => format!("pages {a} to {b}"),
+        };
+        Some(format!("{name}, {range}, {} lines", on().count()))
+    });
+    let titles = of(Why::NotesTitle).chain(of(Why::Title));
+    let drawings = of(Why::Drawing).map(|(p, t)| (p, format!("stored as “{}”", t.trim())));
+    let mut headers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (page, text) in of(Why::Header).chain(of(Why::BlankNotice)) {
+        headers.entry(text).or_default().push(page);
+    }
+    let headers = headers
+        .into_iter()
+        .map(|(t, p)| format!("{t} ({})", pages(p)));
+    let plain = |title, entries| Finding::new(Place::Layout, title, entries, Vec::new());
+    [
+        plain("Printed sections left out", sections.collect()),
+        paged("Titles left out because they are shown elsewhere", titles),
+        paged(
+            "Drawings left out, stored in the PDF as a letter or digit",
+            drawings,
+        ),
+        plain("Headers and notices left out", headers.collect()),
+        paged("Page numbers left out", of(Why::PageNumber)),
+    ]
+}
+
+// ---- the report
+
+fn body(f: &Converted, reasons: &[String], lists: &[Finding]) -> String {
     let (facts, c, book) = (f.facts, f.comparison, f.book);
     let mut out = String::from("Reasons\n");
     if reasons.is_empty() {
@@ -420,32 +529,16 @@ fn body(f: &Findings, reasons: &[String]) -> String {
         let _ = writeln!(out, "- {r}");
     }
     let yes = |b: bool| if b { "yes" } else { "no" };
-    let _ = writeln!(out, "\nTitle: {}", book.title);
-    let _ = writeln!(out, "Author: {}", book.author.as_deref().unwrap_or("-"));
     let _ = writeln!(
         out,
-        "Options: title given {}, author given {}, index kept {}",
+        "\nTitle: {}\nAuthor: {}\nOptions: title given {}, author given {}, index kept {}\nWord list: {}\nCover: {}",
+        book.title,
+        book.author.as_deref().unwrap_or("-"),
         yes(f.request.title.is_some()),
         yes(f.request.author.is_some()),
-        yes(f.request.keep_index)
-    );
-    let _ = writeln!(
-        out,
-        "Word list: {}",
-        if f.request.word_list.is_some() {
-            "used"
-        } else {
-            "absent"
-        }
-    );
-    let _ = writeln!(
-        out,
-        "Cover: {}",
-        if book.cover.is_some() {
-            "picture of page 1"
-        } else {
-            "none"
-        }
+        yes(f.request.keep_index),
+        f.request.word_list.map_or("absent", |_| "used"),
+        book.cover.map_or("none", |_| "picture of page 1"),
     );
     let drawn = |get: fn(&PageIssues) -> u32| {
         f.doc
@@ -474,75 +567,32 @@ fn body(f: &Findings, reasons: &[String]) -> String {
         drawn(|i| i.overprinted),
         drawn(|i| i.off_page),
     );
-    section(&mut out, "Missing text", &shown(&c.lost));
-    section(&mut out, "Added text", &shown(&c.added));
-    section(&mut out, "Moved text", &shown(&c.moved));
-    section(
-        &mut out,
-        "Invisible or turned text, left out",
-        &shown(&c.hidden),
-    );
-    let marks: Vec<String> = c
-        .marks
-        .iter()
-        .map(|(p, k, n)| format!("page {}: {n} {k}", p + 1))
-        .collect();
-    section(&mut out, "Marks that are gone", &marks);
-    section(&mut out, "Notes", &facts.note_problems);
-    section(&mut out, "Contents of the PDF", &facts.outline);
-    let titles: Vec<String> = facts
-        .title_mismatches
-        .iter()
-        .map(|(p, t, got)| {
-            format!(
-                "page {}: “{t}”, printed: {}",
-                p + 1,
-                if got.is_empty() { "no heading" } else { got }
-            )
-        })
-        .collect();
-    section(&mut out, "Contents titles that are not printed", &titles);
-    let (harmless, left): (Vec<_>, Vec<_>) = facts.pictures.iter().partition(|p| p.harmless);
-    let picture = |p: &&crate::layout::LeftPicture| format!("page {}: {}", p.page + 1, p.reason);
-    section(
-        &mut out,
-        "Pictures left out",
-        &left.iter().map(picture).collect::<Vec<_>>(),
-    );
-    section(
-        &mut out,
-        "Rules and decoration left out",
-        &harmless.iter().map(picture).collect::<Vec<_>>(),
-    );
-    section(
-        &mut out,
-        "Hyphens settled by guess",
-        &on_page(&facts.hyphens.guessed),
-    );
-    section(&mut out, "Hyphens kept", &on_page(&facts.hyphens.kept));
-    section(
-        &mut out,
-        "Paragraphs that start in lower case",
-        &on_page(&facts.lower_starts),
-    );
-    section(
-        &mut out,
-        "Paragraphs without an end mark",
-        &on_page(&facts.open_ends),
-    );
-    section(&mut out, "Headings", &on_page(&facts.headings));
-    removed_lists(facts, &mut out);
+    for l in lists.iter().filter(|l| !l.entries.is_empty()) {
+        let n = l.entries.len();
+        let _ = writeln!(out, "\n{} ({n})", l.title);
+        for e in l.entries.iter().take(LIST) {
+            let _ = writeln!(out, "- {e}");
+        }
+        if n > LIST {
+            let _ = writeln!(out, "- {} more entries are not shown", n - LIST);
+        }
+    }
     out
 }
 
-pub fn finished(h: &Head, f: &Findings, epub: Vec<u8>) -> Outcome {
-    let reasons = reasons(f);
+pub fn finished(h: &Head, f: &Converted, epub: Vec<u8>) -> Outcome {
+    let mut findings = findings(f);
+    let reasons: Vec<String> = findings
+        .iter_mut()
+        .filter_map(|f| f.reason.take())
+        .collect();
+    findings.sort_by_key(|f| f.place);
     let verdict = if reasons.is_empty() {
         Verdict::Clean
     } else {
         Verdict::Check
     };
-    let report = head(h, verdict, &sha256_hex(&epub)) + &body(f, &reasons);
+    let report = head(h, verdict, &sha256_hex(&epub)) + &body(f, &reasons, &findings);
     Outcome {
         verdict,
         report,

@@ -3,13 +3,22 @@
 use super::Line;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A word divided at a line end that nothing decided.
+#[derive(Debug, Clone)]
+pub struct Guess {
+    pub page: usize,
+    /// With its hyphen.
+    pub word: String,
+    /// Whether the hyphen stays.
+    pub kept: bool,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct HyphenFacts {
     pub joined: usize,
     /// Page and word.
     pub kept: Vec<(usize, String)>,
-    /// Page, word and what was done.
-    pub guessed: Vec<(usize, String)>,
+    pub guessed: Vec<Guess>,
 }
 
 pub(super) struct Hyphens {
@@ -146,8 +155,7 @@ impl Hyphens {
                 // Most line-end hyphens only break the line, but a prefix keeps its own between
                 // two vowels ("pre-employment").
                 let kept = la.ends_with(is_vowel) && first_is_vowel && self.listed(lb);
-                let done = if kept { "kept" } else { "joined" };
-                self.facts.guessed.push((page, format!("{word} ({done})")));
+                self.facts.guessed.push(Guess { page, word, kept });
                 kept
             }
         })

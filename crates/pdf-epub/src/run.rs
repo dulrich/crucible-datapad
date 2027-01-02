@@ -113,7 +113,7 @@ pub fn convert(data: &[u8], request: &Request) -> Result<Outcome, String> {
     let comparison = compare(&doc, &bytes, &claims(&facts))?;
     Ok(report::finished(
         &head,
-        &report::Findings {
+        &report::Converted {
             doc: &doc,
             book: &book,
             facts: &facts,

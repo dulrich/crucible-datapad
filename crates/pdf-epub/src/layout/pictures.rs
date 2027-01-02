@@ -1,6 +1,6 @@
 //! Which pictures belong into the book, and where.
 
-use super::{Facts, LeftPicture, Line};
+use super::{Facts, LeftPicture, Line, PictureWhy};
 use crate::{Document, Picture};
 
 /// The exporter drops pictures with a side this short as rules.
@@ -29,17 +29,11 @@ pub(super) fn place(
             (w > 0.0 && h > 0.0 && w * h >= COVER_SHARE * p.width * p.height).then_some(c.image)
         })
     });
-    let mut left = |page: usize, reason: &str, harmless: bool| {
-        facts.pictures.push(LeftPicture {
-            page,
-            reason: reason.to_owned(),
-            harmless,
-        });
-    };
+    let mut left = |page, why| facts.pictures.push(LeftPicture { page, why });
     let mut out = Vec::new();
     for (n, p) in doc.pages.iter().enumerate() {
         for reason in &p.issues.pictures {
-            left(n, reason, false);
+            left(n, PictureWhy::Unread(reason.clone()));
         }
         let mut here: Vec<Placed> = Vec::new();
         for c in &p.pictures {
@@ -60,17 +54,13 @@ pub(super) fn place(
                     .count()
             });
             if image.width <= RULE_PX || image.height <= RULE_PX {
-                left(n, "a rule, 4 pixels or less on one side", true);
+                left(n, PictureWhy::Rule);
             } else if n == 0 && Some(c.image) == cover {
                 // Shown as the cover.
             } else if repeats >= DECORATION_PAGES {
-                left(
-                    n,
-                    &format!("page decoration, at the same place on {repeats} pages"),
-                    true,
-                );
+                left(n, PictureWhy::Decoration(repeats));
             } else if repeats > 1 && on_it > 2 {
-                left(n, "background behind text, on more than one page", true);
+                left(n, PictureWhy::Background);
             } else {
                 here.push((c.y0, c.image));
             }

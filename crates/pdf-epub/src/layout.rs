@@ -16,7 +16,7 @@ mod notes;
 pub(crate) mod pictures;
 mod sections;
 
-pub use hyphens::HyphenFacts;
+pub use hyphens::{Guess, HyphenFacts};
 
 use crate::{Book, Document};
 use learn::{family, Learned, Style};
@@ -73,15 +73,81 @@ pub enum ChapterSource {
     None,
 }
 
+/// Why a picture of the PDF is not in the book.
+#[derive(Debug, Clone)]
+pub enum PictureWhy {
+    /// Content that could not be taken over, with the reason of the reader.
+    Unread(String),
+    Rule,
+    /// Part of the page design, at one place on this many pages.
+    Decoration(usize),
+    /// Behind text, on more than one page.
+    Background,
+}
+
 #[derive(Debug, Clone)]
 pub struct LeftPicture {
     pub page: usize,
-    pub reason: String,
-    /// A rule, a cover repeat or page decoration, not content.
-    pub harmless: bool,
+    pub why: PictureWhy,
 }
 
-/// Page indices count from 0.
+/// What was wrong with the outline or the printed contents; numbers are pages.
+#[derive(Debug, Clone)]
+pub enum ContentsProblem {
+    /// The outline is damaged or too large.
+    Cut,
+    /// A list without a heading was taken for the printed contents.
+    NoHeading(usize),
+    NoPage(String),
+    NoTitle(usize),
+    /// The title of a heading below the chapters is not on its page.
+    NotPrinted(String, usize),
+    /// A printed chapter title the outline leaves out.
+    Added(String, usize),
+    /// A title of the printed contents that the text does not have.
+    NotInText(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum IndexProblem {
+    /// A page left out with the index that does not have its form.
+    OddPage(usize),
+    /// A section with the name of an index but not its form, and its page.
+    Kept(String, usize),
+}
+
+/// Superscript numbers of a chapter and numbers of its notes that do not match.
+#[derive(Debug, Clone)]
+pub struct Mismatch {
+    pub no_note: Vec<u32>,
+    pub no_reference: Vec<u32>,
+    pub twice: Vec<u32>,
+}
+
+/// An `Option` is the title of a chapter; `None` is the text before the first one.
+#[derive(Debug, Clone)]
+pub enum NoteProblem {
+    /// A note at the foot of this page has no mark in the text.
+    NoMark(usize, String),
+    /// Superscript numbers, and no notes for them.
+    NoNotes(Option<String>, Vec<u32>),
+    NotLinked(Option<String>, Mismatch),
+    /// Linked, although the notes stand under this other title.
+    OtherTitle(Option<String>, String),
+    /// This many notes under this title, and no chapter refers to them.
+    NoChapter(usize, String),
+}
+
+/// A contents title that the PDF does not print at the start of the chapter.
+#[derive(Debug, Clone)]
+pub struct TitleMismatch {
+    pub page: usize,
+    pub title: String,
+    /// The headings that stand there.
+    pub printed: Vec<String>,
+}
+
+/// What happened, as data; the report words it. Page indices count from 0.
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
     pub removed: Vec<Removed>,
@@ -89,14 +155,14 @@ pub struct Facts {
     /// Contents titles that the PDF does not print at their place.
     pub added_titles: Vec<String>,
     pub source: ChapterSource,
-    /// Outline entries that could not be used, in words.
-    pub outline: Vec<String>,
-    /// Page, title, printed headings.
-    pub title_mismatches: Vec<(usize, String, String)>,
+    pub contents_problems: Vec<ContentsProblem>,
+    pub index_problems: Vec<IndexProblem>,
+    pub title_mismatches: Vec<TitleMismatch>,
+    /// Page and excerpt, as in `lower_starts` and `open_ends`.
     pub headings: Vec<(usize, String)>,
     pub hyphens: HyphenFacts,
     pub pictures: Vec<LeftPicture>,
-    pub note_problems: Vec<String>,
+    pub note_problems: Vec<NoteProblem>,
     pub note_refs: usize,
     pub notes: usize,
     pub quotes: usize,

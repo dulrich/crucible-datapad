@@ -2,7 +2,7 @@
 
 use super::marker::leading_number;
 use super::sections::{Role, Start};
-use super::{excerpt, norm, Blk, Element, Facts, Moved, Part, Removed, Why};
+use super::{norm, Blk, Element, Facts, Mismatch, Moved, NoteProblem, Part, Removed, Why};
 
 #[derive(Default)]
 struct Group {
@@ -101,16 +101,8 @@ fn references(elements: &[Element]) -> Vec<u32> {
         .collect()
 }
 
-fn list(n: &[u32]) -> String {
-    let mut v: Vec<String> = n.iter().take(12).map(u32::to_string).collect();
-    if n.len() > v.len() {
-        v.push(format!("and {} more", n.len() - v.len()));
-    }
-    v.join(", ")
-}
-
-/// Describes why references and notes do not match; `None` when they do.
-fn mismatch(refs: &[u32], notes: &[u32]) -> Option<String> {
+/// Why references and notes do not match; `None` when they do.
+fn mismatch(refs: &[u32], notes: &[u32]) -> Option<Mismatch> {
     let lacking = |a: &[u32], b: &[u32]| {
         a.iter()
             .filter(|n| !b.contains(n))
@@ -126,26 +118,22 @@ fn mismatch(refs: &[u32], notes: &[u32]) -> Option<String> {
                 .map(|(_, n)| *n),
         );
     }
-    let parts: Vec<String> = [
-        ("references without a note", lacking(refs, notes)),
-        ("notes without a reference", lacking(notes, refs)),
-        ("numbers used twice", twice),
-    ]
-    .iter()
-    .filter(|(_, v)| !v.is_empty())
-    .map(|(what, v)| format!("{what}: {}", list(v)))
-    .collect();
-    (!parts.is_empty()).then(|| parts.join("; "))
+    let (no_note, no_reference) = (lacking(refs, notes), lacking(notes, refs));
+    let differ = !(no_note.is_empty() && no_reference.is_empty() && twice.is_empty());
+    differ.then_some(Mismatch {
+        no_note,
+        no_reference,
+        twice,
+    })
 }
 
 fn text_of(blocks: &[Blk]) -> String {
     blocks.iter().map(Blk::text).collect::<Vec<_>>().join(" ")
 }
 
-fn title_of<'s>(part: &Part, starts: &'s [Start]) -> &'s str {
-    part.start
-        .and_then(|i| starts.get(i))
-        .map_or("the text before the first chapter", |s| s.title.as_str())
+/// `None` for the text before the first chapter.
+fn title_of<'s>(part: &Part, starts: &'s [Start]) -> Option<&'s str> {
+    Some(starts.get(part.start?)?.title.as_str())
 }
 
 /// Gives every chapter its notes where references and notes match one to one.
@@ -170,7 +158,7 @@ pub(super) fn attach(parts: &mut Vec<Part>, starts: &[Start], facts: &mut Facts)
     let mut pairs: Vec<(usize, Vec<u32>, Option<Slot>)> = Vec::new();
     let mut used: Vec<(usize, usize)> = Vec::new();
     for (i, r) in refs {
-        let title = title_of(&parts[i], starts);
+        let title = title_of(&parts[i], starts).unwrap_or_default();
         let mut best: Option<(f32, (usize, usize))> = None;
         for (s, (_, _, gs)) in sections.iter().enumerate() {
             for (g, group) in gs.iter().enumerate() {
@@ -197,13 +185,9 @@ pub(super) fn attach(parts: &mut Vec<Part>, starts: &[Start], facts: &mut Facts)
     }
     let mut unlinked: Vec<Slot> = Vec::new();
     for (i, refs, at) in pairs {
-        let title = title_of(&parts[i], starts).to_owned();
+        let chapter = title_of(&parts[i], starts).map(str::to_owned);
         let Some((s, g)) = at else {
-            problems.push(format!(
-                "“{title}”: {} superscript numbers, and no notes for them: {}",
-                refs.len(),
-                list(&refs)
-            ));
+            problems.push(NoteProblem::NoNotes(chapter, refs));
             continue;
         };
         let slot = &mut sections[s].2[g];
@@ -212,18 +196,13 @@ pub(super) fn attach(parts: &mut Vec<Part>, starts: &[Start], facts: &mut Facts)
         };
         let numbers: Vec<u32> = group.notes.iter().map(|n| n.0).collect();
         if let Some(why) = mismatch(&refs, &numbers) {
-            problems.push(format!(
-                "“{title}”: its notes are not linked and stay in their own chapter ({why})"
-            ));
+            problems.push(NoteProblem::NotLinked(chapter, why));
             *slot = Some(group);
             unlinked.push((s, g));
             continue;
         }
         if by_place.contains(&(s, g)) && !group.head.is_empty() {
-            problems.push(format!(
-                "“{title}”: its notes stand under “{}” and were matched by order and number only",
-                excerpt(&text_of(&group.head), 60)
-            ));
+            problems.push(NoteProblem::OtherTitle(chapter, text_of(&group.head)));
         }
         for (_, note) in &group.notes {
             for b in note {
@@ -250,12 +229,8 @@ pub(super) fn attach(parts: &mut Vec<Part>, starts: &[Start], facts: &mut Facts)
             let Some(g) = g else {
                 continue;
             };
-            let n = g.notes.len();
             if !unlinked.contains(&(s, at)) {
-                let head = excerpt(&text_of(&g.head), 60);
-                problems.push(format!(
-                    "{n} notes under “{head}” belong to no chapter with references"
-                ));
+                problems.push(NoteProblem::NoChapter(g.notes.len(), text_of(&g.head)));
             }
             let notes = g.notes.into_iter().flat_map(|n| n.1);
             elements.extend(g.head.into_iter().chain(notes).map(Element::Text));
