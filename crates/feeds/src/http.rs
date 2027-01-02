@@ -1,5 +1,5 @@
 //! Minimal std-only HTTP/1.1 client: `http://host:port/path?query` only, `Connection: close`.
-//! [`get_with`] and [`post_json_with`] run over plain TCP; a caller with its own stream renders a
+//! [`get_with`] and [`over_tcp`] run over plain TCP; a caller with its own stream renders a
 //! [`Request`] and runs the same exchange over that.
 
 use std::fmt;
@@ -31,6 +31,8 @@ pub enum HttpError {
     Timeout,
     Status(u16),
     Malformed(String),
+    /// The caller's own rules forbid this request: nothing was sent.
+    Refused(String),
 }
 
 impl fmt::Display for HttpError {
@@ -41,6 +43,7 @@ impl fmt::Display for HttpError {
             HttpError::Timeout => write!(f, "timed out"),
             HttpError::Status(c) => write!(f, "http status {c}"),
             HttpError::Malformed(s) => write!(f, "malformed response: {s}"),
+            HttpError::Refused(s) => write!(f, "io error: refused: {s}"),
         }
     }
 }
@@ -92,17 +95,6 @@ pub fn get_with(url: &str, timeout: Duration, bearer: Option<&str>) -> Result<Re
     over_tcp(&Request::get(url, bearer)?, timeout)
 }
 
-/// POST a JSON `body` (sent with `Content-Type: application/json` and `Content-Length`), with the
-/// same URL, bearer, timeout and response rules as [`get_with`]. Non-2xx is `HttpError::Status`.
-pub fn post_json_with(
-    url: &str,
-    timeout: Duration,
-    bearer: Option<&str>,
-    body: &str,
-) -> Result<Response, HttpError> {
-    over_tcp(&Request::post_json(url, bearer, body)?, timeout)
-}
-
 /// One checked request, ready to send over any connected stream. It holds the bearer token, so it
 /// has no `Debug`.
 pub struct Request {
@@ -116,6 +108,7 @@ impl Request {
         Request::new("GET", url, bearer, None)
     }
 
+    /// POST a JSON `body` (sent with `Content-Type: application/json` and `Content-Length`).
     pub fn post_json(url: &str, bearer: Option<&str>, body: &str) -> Result<Request, HttpError> {
         Request::new("POST", url, bearer, Some(body))
     }
@@ -165,7 +158,8 @@ impl Request {
     }
 }
 
-fn over_tcp(req: &Request, timeout: Duration) -> Result<Response, HttpError> {
+/// Send `req` over plain TCP. `timeout` bounds connect and each read. Non-2xx is `HttpError::Status`.
+pub fn over_tcp(req: &Request, timeout: Duration) -> Result<Response, HttpError> {
     let addr = (req.host.as_str(), req.port)
         .to_socket_addrs()
         .map_err(HttpError::Io)?
@@ -267,6 +261,15 @@ mod tests {
 
     fn get(url: &str, timeout: Duration) -> Result<Response, HttpError> {
         get_with(url, timeout, None)
+    }
+
+    fn post_json_with(
+        url: &str,
+        timeout: Duration,
+        bearer: Option<&str>,
+        body: &str,
+    ) -> Result<Response, HttpError> {
+        over_tcp(&Request::post_json(url, bearer, body)?, timeout)
     }
 
     /// Serve one connection: capture the request head, write `reply`, optionally stall.

@@ -1,0 +1,7 @@
+# Every request of the device goes through `net::Transport`, whose one `send` holds the only exception: with a `tunnel` key in `config.json` nothing may leave in the clear.
+disallowed-methods = [
+    { path = "feeds::http::get_with", reason = "plain TCP: use net::Transport" },
+    { path = "feeds::http::over_tcp", reason = "plain TCP: use net::Transport" },
+    { path = "std::net::TcpStream::connect", reason = "plain TCP: use net::Transport" },
+    { path = "std::net::TcpStream::connect_timeout", reason = "plain TCP: use net::Transport" },
+]

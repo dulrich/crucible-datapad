@@ -15,6 +15,7 @@ use crate::sysops::tests::Fake;
 use crate::view::View;
 use feeds::cache::{now_secs, Cache};
 use feeds::models::item_key;
+use feeds::wifi::WifiError;
 use screen::Orientation;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -255,8 +256,8 @@ pub(super) fn note_anchor_of(s: &Session, id: &str) -> (u32, u32) {
     (a.block, a.char)
 }
 
-pub(super) fn wedge(s: &mut Session, e: &str) {
-    s.on_net(NetDone::Refreshed(Err(e.into())));
+pub(super) fn wedge(s: &mut Session, e: WifiError) {
+    s.on_net(NetDone::Refreshed(Err(e)));
 }
 
 // ---- books (WP-5) ----

@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 
 use feeds::cache::Cache;
+use feeds::wifi::WifiError;
 use serde_json::{json, Value};
 use tunnel::testkit::{ms, Reply, Server};
 
@@ -65,8 +66,8 @@ impl Bed {
     fn block(&self, address: &str) -> Value {
         let c = &self.server.config;
         let (key, psk) = (self.dir.join("key"), self.dir.join("psk"));
-        std::fs::write(&key, base64(&c.private) + "\n").unwrap();
-        std::fs::write(&psk, base64(&c.preshared.unwrap()) + "\n").unwrap();
+        std::fs::write(&key, base64(&c.private.0) + "\n").unwrap();
+        std::fs::write(&psk, base64(&c.preshared.as_ref().unwrap().0) + "\n").unwrap();
         json!({
             "endpoint": c.endpoint.to_string(),
             "server_public_key": base64(&c.server_public),
@@ -76,8 +77,8 @@ impl Bed {
         })
     }
 
-    /// The device side with every feed on `base`; `block` = the `tunnel` value.
-    fn net(&self, base: &str, block: Option<Value>) -> DeviceNet {
+    /// Makes the device side of each window, with every feed on `base`; `block` = the `tunnel` value.
+    fn net(&self, base: &str, block: Option<Value>) -> impl Fn() -> DeviceNet {
         let mut c = json!({
             "weather_url": format!("{base}/api/w"),
             "rate_limits_url": format!("{base}/api/r"),
@@ -90,10 +91,11 @@ impl Bed {
         }
         let (cfg, e) = Config::parse(&c.to_string());
         assert_eq!(e, None);
-        DeviceNet::new(cfg, Cache::new(self.dir.join("cache")))
+        let dir = self.dir.join("cache");
+        move || DeviceNet::new(cfg.clone(), Cache::new(dir.clone()))
     }
 
-    fn inside(&self) -> DeviceNet {
+    fn inside(&self) -> impl Fn() -> DeviceNet {
         self.net(INSIDE, Some(self.block("198.51.100.2/24")))
     }
 
@@ -122,16 +124,19 @@ impl Bed {
 /// Wi-Fi that is always there.
 struct Up;
 impl Wifi for Up {
-    fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String> {
+    fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), WifiError> {
         f();
         Ok(())
     }
 }
 
-fn worker(net: DeviceNet, outbox: &Arc<Mutex<Outbox>>) -> (NetHandle, mpsc::Receiver<NetDone>) {
+fn worker(
+    make: impl FnMut() -> DeviceNet + Send + 'static,
+    outbox: &Arc<Mutex<Outbox>>,
+) -> (NetHandle, mpsc::Receiver<NetDone>) {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
-    let h = NetHandle::spawn(net, Up, Arc::clone(outbox), Duration::ZERO, move |d| {
+    let h = NetHandle::spawn(make, Up, Arc::clone(outbox), Duration::ZERO, move |d| {
         let _ = lock(&tx).send(d);
     });
     (h, rx)
@@ -177,17 +182,18 @@ fn nothing_connects_in_the_clear() {
         (&ip, b.block("127.0.0.2/8"), "this device's clock", true),
     ] {
         let before = b.datagrams();
-        let mut net = b.net(base, Some(block)).with_limit(ms(200));
+        let window = b.net(base, Some(block));
+        let mut net = window().with_limit(ms(200));
         let stop = AtomicBool::new(false);
-        net.window_opened();
         let e = net.post_read("a", true, &stop).unwrap_err();
         assert!(e.contains(why), "{e}");
+        assert_eq!(e.starts_with("io error: refused: "), !handshake, "{e}");
         assert!(!e.contains("s3cret"));
         assert!(!net.fetch_item("a", &stop).json);
         net.refresh(&stop);
         assert!(!net.refresh_books(&stop));
-        net.window_closed();
-        // outside a window nothing goes out either
+        // outside a window there is no value to call; the next window is refused as well
+        net = window().with_limit(ms(200));
         assert!(net.post_read("a", true, &stop).is_err());
         let e = host.accept().map(|_| ()).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::WouldBlock, "{why}");
@@ -211,9 +217,7 @@ fn without_the_block_calls_are_plain_tcp() {
         }
         c.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
     });
-    let r = b
-        .net(&base, None)
-        .post_read("a", true, &AtomicBool::new(false));
+    let r = b.net(&base, None)().post_read("a", true, &AtomicBool::new(false));
     assert_eq!(r, Ok(204));
     served.join().unwrap();
     assert_eq!(b.datagrams(), 0);
@@ -223,9 +227,10 @@ fn without_the_block_calls_are_plain_tcp() {
 fn each_window_handshakes_once_and_starts_with_a_write_or_a_read() {
     let b = bed("windows", false);
     let outbox = b.outbox(&["gone", "m"]);
+    let inside = b.inside();
     // One `cc.db` row, so the refresh has an id to look up.
     let rows = Arc::new(Mutex::new(Some(vec!["x".to_string()])));
-    let (h, _rx) = worker(b.inside().with_shelf_ids(rows), &outbox);
+    let (h, _rx) = worker(move || inside().with_shelf_ids(Arc::clone(&rows)), &outbox);
     run_window(&h, vec![Job::Refresh]);
     let hits = std::mem::take(&mut *lock(&b.hits));
     assert_eq!(hits[0], "POST /reading/gone/read HTTP/1.1");
@@ -244,7 +249,8 @@ fn blocked_udp_costs_one_timeout_and_keeps_the_outbox() {
     let b = bed("blocked", false);
     b.mute(true);
     let outbox = b.outbox(&["x", "y", "z"]);
-    let (h, rx) = worker(b.inside().with_limit(ms(400)), &outbox);
+    let inside = b.inside();
+    let (h, rx) = worker(move || inside().with_limit(ms(400)), &outbox);
     let t0 = Instant::now();
     run_window(&h, vec![Job::Refresh]);
     // 9 calls: one that waits, and its single initiation
@@ -266,9 +272,8 @@ fn blocked_udp_costs_one_timeout_and_keeps_the_outbox() {
 #[test]
 fn a_forgotten_session_costs_one_call() {
     let b = bed("forgot", false);
-    let mut net = b.inside().with_limit(ms(1000));
+    let mut net = b.inside()().with_limit(ms(1000));
     let stop = AtomicBool::new(false);
-    net.window_opened();
     assert_eq!(net.post_read("a", true, &stop), Ok(200));
     b.server.forget_sessions();
     let e = net.post_read("b", true, &stop).unwrap_err();

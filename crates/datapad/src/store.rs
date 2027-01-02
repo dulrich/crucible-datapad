@@ -144,8 +144,8 @@ fn record_rev(cache: &Cache, id: &str) {
 /// The book ids of the `cc.db` rows, shared by the session (writer) and the network worker.
 pub type ShelfIds = Arc<Mutex<Option<Vec<String>>>>;
 
-/// The device side of [`Net`]: HTTP into the file cache (runs on the worker thread). Every request
-/// goes through `http`, the only way off the device.
+/// The device side of [`Net`], one per Wi-Fi window: HTTP into the file cache (runs on the worker
+/// thread). Every request goes through `http`, the only way off the device.
 pub struct DeviceNet {
     cfg: Config,
     cache: Cache,
@@ -240,14 +240,6 @@ impl DeviceNet {
 }
 
 impl Net for DeviceNet {
-    fn window_opened(&mut self) {
-        self.http.open();
-    }
-
-    fn window_closed(&mut self) {
-        self.http.close();
-    }
-
     fn refresh(&mut self, stop: &AtomicBool) {
         // The mode is re-read from `state.json` (saved on every mode tap) on each refresh, so a
         // change on the device takes effect for the index and image prefetch without a restart.

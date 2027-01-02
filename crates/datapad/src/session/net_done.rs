@@ -9,6 +9,7 @@ use crate::session::{Draw, NetCmd, Req, Session, STUCK_HINT, WEDGE_RUN};
 use crate::store::evict_images;
 use crate::view::View;
 use feeds::cache::now_secs;
+use feeds::wifi::WifiError;
 use std::collections::HashSet;
 use std::time::Instant;
 use ui::QueueId;
@@ -17,7 +18,7 @@ impl Session {
     /// A finished Refresh (worker result): clear busy, note Wi-Fi, set `last_refresh`, evict images
     /// the cached index no longer lists (on every outcome, success or failure), and on success
     /// prune confirmed marks it no longer lists. Returns the index ids in order.
-    fn refresh_done(&mut self, r: &Result<(), String>) -> Vec<String> {
+    fn refresh_done(&mut self, r: &Result<(), WifiError>) -> Vec<String> {
         self.busy = false;
         match r {
             Ok(()) => {
@@ -173,26 +174,27 @@ mod tests {
     use crate::net::NetDone;
     use crate::session::testkit::*;
     use crate::session::STUCK_HINT;
+    use feeds::wifi::WifiError;
 
     #[test]
     fn stuck_hint_after_three_wedge_failures_cleared_by_success() {
         let mut t = session("stuck");
         let s = &mut t.s;
         for n in 1..=2 {
-            wedge(s, "lipc: cmState");
+            wedge(s, WifiError::Lipc("cmState".into()));
             assert_eq!((s.wifi_note.as_str(), s.wifi_wedged), ("refused", n));
         }
         // OTA / cancel / unexpected prior neither count nor reset.
-        wedge(s, "cancelled");
-        wedge(s, "unexpected wirelessEnable value \"x\"");
+        wedge(s, WifiError::Cancelled);
+        wedge(s, WifiError::UnexpectedPrior("x".into()));
         assert_eq!((s.wifi_note.as_str(), s.wifi_wedged), ("refused", 2));
-        wedge(s, "timed out waiting for CONNECTED");
+        wedge(s, WifiError::ConnectTimeout);
         assert_eq!(s.wifi_note, STUCK_HINT);
-        wedge(s, "cancelled");
+        wedge(s, WifiError::Cancelled);
         assert_eq!((s.wifi_note.as_str(), s.wifi_wedged), (STUCK_HINT, 3));
         s.on_net(NetDone::Refreshed(Ok(())));
         assert_eq!((s.wifi_note.as_str(), s.wifi_wedged), ("off", 0));
-        wedge(s, "lipc: cmState");
+        wedge(s, WifiError::Lipc("cmState".into()));
         assert_eq!(s.wifi_note, "refused", "the run starts over");
     }
 

@@ -42,12 +42,22 @@ const SEND_BUFFER: usize = 16 * 1024;
 const COOKIE_AGE: Duration = Duration::from_secs(115);
 const MAX_RETRY: Duration = Duration::from_secs(5);
 
+/// A secret key; its `Debug` never shows it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Key(pub [u8; 32]);
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Key(..)")
+    }
+}
+
 /// The peer and this device's side of the tunnel.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub server_public: [u8; 32],
-    pub private: [u8; 32],
-    pub preshared: Option<[u8; 32]>,
+    pub private: Key,
+    pub preshared: Option<Key>,
     pub endpoint: SocketAddrV4,
     /// This device's address inside the tunnel.
     pub address: Ipv4Addr,
@@ -258,12 +268,12 @@ impl Tunnel {
         // the kernel then drops datagrams from any other address
         udp.connect(c.endpoint)?;
         udp.set_write_timeout(Some(SLICE))?;
-        let secret = x25519_dalek::StaticSecret::from(c.private);
+        let secret = x25519_dalek::StaticSecret::from(c.private.0);
         let peer = Peer {
             public: (&secret).into(),
             secret,
             server: c.server_public.into(),
-            psk: c.preshared.unwrap_or_default(),
+            psk: c.preshared.as_ref().map(|k| k.0).unwrap_or_default(),
         };
         let mut q = Queues::new(c.mtu);
         let iface = interface(c.address, &mut q)?;

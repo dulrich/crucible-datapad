@@ -390,7 +390,7 @@ fn reading_feed_is_read_once_until_a_refresh() {
 
 #[test]
 fn a_refresh_result_clears_the_memo() {
-    for result in [Ok(()), Err("net down".to_string())] {
+    for result in [Ok(()), Err(feeds::wifi::WifiError::Cancelled)] {
         let mut t = session("memo-refreshed");
         let s = &mut t.s;
         let now = now_secs();

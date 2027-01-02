@@ -32,12 +32,9 @@ pub struct Fetched {
     pub complete: bool,
 }
 
-/// Network I/O, called only inside a Wi-Fi window by the worker.
+/// Network I/O of one Wi-Fi window: the worker makes the value once the window is open (CONNECTED,
+/// route up) and drops it, with everything made for the window, before the radio is restored.
 pub trait Net {
-    /// A Wi-Fi window opened (CONNECTED, route up); called before any other method in it.
-    fn window_opened(&mut self) {}
-    /// The window ends: nothing made for it may outlive this call (the radio is restored next).
-    fn window_closed(&mut self) {}
     /// Fetch every feed and the reading index into the cache (stop checked between requests).
     fn refresh(&mut self, stop: &AtomicBool);
     /// Uncached or stale (see [`needs_fetch`]).
@@ -74,7 +71,7 @@ pub trait Net {
 pub trait Wifi {
     /// `stop` is the worker's cancel flag: a connect wait in progress gives up (restoring the prior
     /// radio state) when it is set.
-    fn window(&self, stop: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String>;
+    fn window(&self, stop: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), WifiError>;
 }
 
 /// The device: `with_wifi` (OTA check, enable, wait for CONNECTED, restore on drop), then a short
@@ -92,7 +89,7 @@ pub fn radio_on_by_window() -> bool {
 }
 
 impl Wifi for RealWifi {
-    fn window(&self, stop: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String> {
+    fn window(&self, stop: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), WifiError> {
         // Record the prior before `with_wifi` can enable (a failed read counts as "off": a spurious
         // `wirelessEnable 0` write on the exit path is harmless, a radio left on is not).
         let was_off = RealLipc
@@ -116,7 +113,7 @@ impl Wifi for RealWifi {
         });
         // `with_wifi` has restored the prior value on every path by now.
         RADIO_ON_BY_WINDOW.store(false, Ordering::SeqCst);
-        r.map_err(|e| e.to_string())
+        r
     }
 }
 
@@ -237,18 +234,17 @@ fn force_radio_off(
     }
 }
 
-/// Whether a refused window's error text is the wedge kind: a lipc failure or the CONNECTED
-/// timeout (`feeds::wifi::WifiError::{Lipc, ConnectTimeout}`, as rendered by `to_string`). OTA not
-/// blocked, an unexpected prior value and a cancel are not.
-pub fn is_wedge(err: &str) -> bool {
-    err.starts_with("lipc: ") || err == WifiError::ConnectTimeout.to_string()
+/// Whether a refused window's error is the wedge kind: a lipc failure or the CONNECTED timeout. OTA
+/// not blocked, an unexpected prior value and a cancel are not.
+pub fn is_wedge(err: &WifiError) -> bool {
+    matches!(err, WifiError::Lipc(_) | WifiError::ConnectTimeout)
 }
 
 /// Results for the main loop (sent as `In::Net`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetDone {
     /// A Refresh finished; `Err` = the window was refused (OTA, lipc, connect timeout).
-    Refreshed(Result<(), String>),
+    Refreshed(Result<(), WifiError>),
     /// A user-requested Fetch finished; `ok` = the item JSON is cached.
     Fetched { id: String, ok: bool },
     /// A `Job::BookOpen` finished; `ok` = a complete rev is readable (possibly the old one).
@@ -277,8 +273,8 @@ mod tests {
             WifiError::UnexpectedPrior("maybe".into()),
             WifiError::Cancelled,
         ];
-        assert!(wedge.iter().all(|e| is_wedge(&e.to_string())));
-        assert!(!other.iter().any(|e| is_wedge(&e.to_string())));
+        assert!(wedge.iter().all(is_wedge));
+        assert!(!other.iter().any(is_wedge));
     }
 
     #[test]

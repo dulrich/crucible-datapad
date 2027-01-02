@@ -2,8 +2,15 @@ use super::*;
 use crate::net::test_support::{bi, ids, tmp};
 use crate::net::{bounded_exit, Fetched};
 use feeds::models::{BookIndexEntry, BookList, BookListQuery};
+use feeds::wifi::WifiError;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
+
+/// The same fake in every window.
+fn each<N: Clone>(net: &N) -> impl FnMut() -> N {
+    let net = net.clone();
+    move || net.clone()
+}
 
 #[derive(Clone, Default)]
 struct BookNet {
@@ -45,7 +52,7 @@ fn worker_runs_book_jobs_and_reports() {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let mut h = NetHandle::spawn(
-        net.clone(),
+        each(&net),
         FakeWifi::default(),
         outbox,
         Duration::from_secs(60),
@@ -93,7 +100,7 @@ struct FakeWifi {
 }
 
 impl Wifi for FakeWifi {
-    fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String> {
+    fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), WifiError> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         struct Restore<'a>(&'a AtomicUsize);
         impl Drop for Restore<'_> {
@@ -109,8 +116,8 @@ impl Wifi for FakeWifi {
 
 struct NoWifi;
 impl Wifi for NoWifi {
-    fn window(&self, _: &AtomicBool, _: &mut dyn FnMut()) -> Result<(), String> {
-        Err("OTA not blocked".into())
+    fn window(&self, _: &AtomicBool, _: &mut dyn FnMut()) -> Result<(), WifiError> {
+        Err(WifiError::OtaNotBlocked(vec!["x".into()]))
     }
 }
 
@@ -118,7 +125,7 @@ impl Wifi for NoWifi {
 /// A window stuck inside its jobs (e.g. a connect wait) until released.
 struct SlowTeardown(Mutex<mpsc::Receiver<()>>);
 impl Wifi for SlowTeardown {
-    fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String> {
+    fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), WifiError> {
         f();
         let _ = lock(&self.0).recv();
         Ok(())
@@ -159,7 +166,7 @@ fn worker_one_window_flush_first_and_prompt_join() {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let mut h = NetHandle::spawn(
-        net.clone(),
+        each(&net),
         wifi.clone(),
         Arc::clone(&outbox),
         Duration::from_secs(60),
@@ -214,12 +221,6 @@ fn worker_one_window_flush_first_and_prompt_join() {
 fn the_net_window_closes_before_the_radio_is_restored() {
     struct Trace(Arc<Mutex<Vec<&'static str>>>, bool);
     impl Net for Trace {
-        fn window_opened(&mut self) {
-            lock(&self.0).push("open");
-        }
-        fn window_closed(&mut self) {
-            lock(&self.0).push("close");
-        }
         fn refresh(&mut self, _: &AtomicBool) {
             lock(&self.0).push("refresh");
             assert!(!self.1, "a panic inside the window");
@@ -235,9 +236,14 @@ fn the_net_window_closes_before_the_radio_is_restored() {
             Ok(200)
         }
     }
+    impl Drop for Trace {
+        fn drop(&mut self) {
+            lock(&self.0).push("close");
+        }
+    }
     struct Radio(Arc<Mutex<Vec<&'static str>>>);
     impl Wifi for Radio {
-        fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String> {
+        fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), WifiError> {
             struct Restore<'a>(&'a Radio);
             impl Drop for Restore<'_> {
                 fn drop(&mut self) {
@@ -254,8 +260,12 @@ fn the_net_window_closes_before_the_radio_is_restored() {
         let mut outbox = Outbox::empty(&d.join("o.json"));
         outbox.toggle("m");
         let log = Arc::new(Mutex::new(Vec::new()));
+        let made = Arc::clone(&log);
         let mut h = NetHandle::spawn(
-            Trace(Arc::clone(&log), panics),
+            move || {
+                lock(&made).push("open");
+                Trace(Arc::clone(&made), panics)
+            },
             Radio(Arc::clone(&log)),
             Arc::new(Mutex::new(outbox)),
             Duration::ZERO,
@@ -280,7 +290,7 @@ fn idle_only_after_the_window_has_returned() {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let h = NetHandle::spawn(
-        FakeNet::default(),
+        FakeNet::default,
         SlowTeardown(Mutex::new(gate)),
         outbox,
         Duration::ZERO,
@@ -316,7 +326,7 @@ fn usb_exit_is_bounded_and_restores_the_radio() {
     let outbox = Arc::new(Mutex::new(Outbox::empty(&d.join("o.json"))));
     let (release, gate) = mpsc::channel();
     let mut h = NetHandle::spawn(
-        FakeNet::default(),
+        FakeNet::default,
         SlowTeardown(Mutex::new(gate)),
         outbox,
         Duration::ZERO,
@@ -352,7 +362,7 @@ fn usb_exit_is_bounded_and_restores_the_radio() {
     // A window that did not enable the radio is left alone.
     let mut ops2 = crate::sysops::tests::Fake::default();
     let mut h2 = NetHandle::spawn(
-        FakeNet::default(),
+        FakeNet::default,
         FakeWifi::default(),
         Arc::new(Mutex::new(Outbox::empty(&d.join("o2.json")))),
         Duration::ZERO,
@@ -377,7 +387,7 @@ fn refused_window_fails_queued_jobs() {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let h = NetHandle::spawn(
-        FakeNet::default(),
+        FakeNet::default,
         NoWifi,
         outbox,
         Duration::from_secs(60),
@@ -388,7 +398,9 @@ fn refused_window_fails_queued_jobs() {
     h.enqueue(Job::Refresh);
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(5)),
-        Ok(NetDone::Refreshed(Err("OTA not blocked".into())))
+        Ok(NetDone::Refreshed(Err(WifiError::OtaNotBlocked(vec![
+            "x".into()
+        ]))))
     );
     assert!(h.enqueue(Job::Refresh), "a failed refresh is not 'running'");
     drop(h);
@@ -430,7 +442,7 @@ impl Net for ListNet {
 struct Gated(Mutex<mpsc::Receiver<()>>);
 
 impl Wifi for Gated {
-    fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), String> {
+    fn window(&self, _: &AtomicBool, f: &mut dyn FnMut()) -> Result<(), WifiError> {
         let _ = lock(&self.0).recv();
         f();
         Ok(())
@@ -455,7 +467,7 @@ fn holding<W: Wifi + Send + 'static>(
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let linger = Duration::from_millis(50);
-    let h = NetHandle::spawn_holding(net, wifi, outbox, linger, hold, move |d| {
+    let h = NetHandle::spawn_holding(each(&net), wifi, outbox, linger, hold, move |d| {
         let _ = lock(&tx).send(d);
     });
     (h, rx)
@@ -594,19 +606,19 @@ fn stop_cancels_a_stuck_connect_wait_within_the_bound() {
     /// A window whose connect wait only ends when the stop flag fires, as `with_wifi` does.
     struct Connecting(Arc<AtomicBool>);
     impl Wifi for Connecting {
-        fn window(&self, stop: &AtomicBool, _: &mut dyn FnMut()) -> Result<(), String> {
+        fn window(&self, stop: &AtomicBool, _: &mut dyn FnMut()) -> Result<(), WifiError> {
             self.0.store(true, Ordering::SeqCst);
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Err("cancelled".into())
+            Err(WifiError::Cancelled)
         }
     }
     let d = tmp("cancelwait");
     let outbox = Arc::new(Mutex::new(Outbox::empty(&d.join("o.json"))));
     let entered = Arc::new(AtomicBool::new(false));
     let mut h = NetHandle::spawn(
-        FakeNet::default(),
+        FakeNet::default,
         Connecting(Arc::clone(&entered)),
         outbox,
         Duration::ZERO,

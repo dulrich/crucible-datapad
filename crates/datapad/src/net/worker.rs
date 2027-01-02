@@ -39,23 +39,24 @@ pub struct NetHandle {
 }
 
 impl NetHandle {
+    /// `make` builds the [`Net`] of each Wi-Fi window, inside it.
     pub fn spawn<N, W>(
-        net: N,
+        make: impl FnMut() -> N + Send + 'static,
         wifi: W,
         outbox: Arc<Mutex<Outbox>>,
         linger: Duration,
         done: impl Fn(NetDone) + Send + 'static,
     ) -> NetHandle
     where
-        N: Net + Send + 'static,
+        N: Net + 'static,
         W: Wifi + Send + 'static,
     {
-        Self::spawn_holding(net, wifi, outbox, linger, BROWSE_HOLD, done)
+        Self::spawn_holding(make, wifi, outbox, linger, BROWSE_HOLD, done)
     }
 
     /// [`NetHandle::spawn`] with the browsing hold given (tests).
     fn spawn_holding<N, W>(
-        mut net: N,
+        mut make: impl FnMut() -> N + Send + 'static,
         wifi: W,
         outbox: Arc<Mutex<Outbox>>,
         linger: Duration,
@@ -63,13 +64,13 @@ impl NetHandle {
         done: impl Fn(NetDone) + Send + 'static,
     ) -> NetHandle
     where
-        N: Net + Send + 'static,
+        N: Net + 'static,
         W: Wifi + Send + 'static,
     {
         let shared = Arc::new(Shared::default());
         let sh = Arc::clone(&shared);
         let join = std::thread::spawn(move || {
-            worker_loop(&sh, &mut net, &wifi, &outbox, (linger, hold), &done);
+            worker_loop(&sh, &mut make, &wifi, &outbox, (linger, hold), &done);
         });
         NetHandle {
             shared,
@@ -164,25 +165,9 @@ impl Drop for NetHandle {
     }
 }
 
-/// Pairs [`Net::window_opened`] with [`Net::window_closed`] on every way out of the window.
-struct OpenWindow<'a, N: Net>(&'a mut N);
-
-impl<'a, N: Net> OpenWindow<'a, N> {
-    fn new(net: &'a mut N) -> Self {
-        net.window_opened();
-        OpenWindow(net)
-    }
-}
-
-impl<N: Net> Drop for OpenWindow<'_, N> {
-    fn drop(&mut self) {
-        self.0.window_closed();
-    }
-}
-
 fn worker_loop<N: Net, W: Wifi>(
     sh: &Shared,
-    net: &mut N,
+    make: &mut dyn FnMut() -> N,
     wifi: &W,
     outbox: &Mutex<Outbox>,
     (linger, hold): (Duration, Duration),
@@ -207,13 +192,14 @@ fn worker_loop<N: Net, W: Wifi>(
         let t = Instant::now();
         let mut jobs = 0usize;
         let r = wifi.window(stop, &mut || {
-            let open = OpenWindow::new(net);
+            // Dropped as this closure ends, also by a panic: before `window` restores the radio.
+            let mut net = make();
             if lock(outbox).pending() {
-                flush(outbox, &mut |id, v| open.0.post_read(id, v, stop), stop);
+                flush(outbox, &mut |id, v| net.post_read(id, v, stop), stop);
             }
             while let Some(job) = next_job(sh, linger, hold) {
                 jobs += 1;
-                run_job(sh, open.0, outbox, job, done);
+                run_job(sh, &mut net, outbox, job, done);
             }
         });
         logf!("net: window jobs={jobs} ms={}", t.elapsed().as_millis());

@@ -66,8 +66,8 @@ fn args() -> Result<Option<Args>, String> {
     Ok(Some(Args {
         config: Config {
             server_public: server.ok_or_else(|| need("--server-key"))?,
-            private: private.ok_or_else(|| need("--key"))?,
-            preshared,
+            private: tunnel::Key(private.ok_or_else(|| need("--key"))?),
+            preshared: preshared.map(tunnel::Key),
             endpoint: endpoint.ok_or_else(|| need("--endpoint"))?,
             address: address.ok_or_else(|| need("--address"))?,
             mtu,

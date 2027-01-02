@@ -493,12 +493,15 @@ fn setup(cfg: Config, mut disp: Display, state: State, light_ok: bool) -> Live {
         outbox,
         state_path(),
     );
+    let (net_cfg, shelf_ids) = (s.cfg.clone(), Arc::clone(&s.shelf_ids));
     let net = NetHandle::spawn(
-        DeviceNet::new(
-            s.cfg.clone(),
-            Cache::new(feeds::cache::DEFAULT_DIR).with_write_guard(lifecycle::writes_allowed),
-        )
-        .with_shelf_ids(Arc::clone(&s.shelf_ids)),
+        move || {
+            DeviceNet::new(
+                net_cfg.clone(),
+                Cache::new(feeds::cache::DEFAULT_DIR).with_write_guard(lifecycle::writes_allowed),
+            )
+            .with_shelf_ids(Arc::clone(&shelf_ids))
+        },
         RealWifi,
         Arc::clone(&s.outbox),
         linger,

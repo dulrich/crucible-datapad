@@ -276,7 +276,9 @@ mod tests {
         assert!(s.busy);
         let r = s.on_tap(Some(&Target::Refresh), Instant::now(), 0, no_drain);
         assert_eq!((r.net, r.draws), (vec![NetCmd::Refresh], vec![]));
-        let r = s.on_net(NetDone::Refreshed(Err("ota".into())));
+        let r = s.on_net(NetDone::Refreshed(Err(
+            feeds::wifi::WifiError::OtaNotBlocked(vec!["ota".into()]),
+        )));
         assert!(!s.busy);
         assert_eq!(s.wifi_note, "refused");
         assert_eq!(r.net, [NetCmd::Prefetch(vec![])]);

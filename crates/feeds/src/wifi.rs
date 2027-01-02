@@ -60,7 +60,7 @@ fn lipc(tool: &str, args: &[&str], stdout: Stdio) -> Result<Vec<u8>, String> {
     Ok(o.stdout)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WifiError {
     /// OTA check failed; Wi-Fi was never touched.
     OtaNotBlocked(Vec<String>),

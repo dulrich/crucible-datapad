@@ -93,7 +93,7 @@ fn an_upload_larger_than_the_send_buffer_arrives() {
 fn a_wrong_key_is_a_handshake_timeout_within_the_limit() {
     let s = server(Some([1; 32]));
     let mut wrong = [s.config.clone(), s.config.clone(), s.config.clone()];
-    wrong[0].private = random().unwrap();
+    wrong[0].private = Key(random().unwrap());
     wrong[1].preshared = None;
     wrong[2].server_public = PublicKey::from(&StaticSecret::from([5; 32])).to_bytes();
     s.ctl.mute.store(false, Ordering::Relaxed);

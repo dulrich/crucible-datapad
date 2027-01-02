@@ -105,8 +105,8 @@ impl Server {
         };
         let config = Config {
             server_public: PublicKey::from(&secret).to_bytes(),
-            private: client.to_bytes(),
-            preshared,
+            private: Key(client.to_bytes()),
+            preshared: preshared.map(Key),
             endpoint,
             address: CLIENT_IP,
             mtu: DEFAULT_MTU,

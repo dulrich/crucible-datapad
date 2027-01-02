@@ -3,9 +3,11 @@
 //! must not leave the device in the clear because of a typo.
 
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::Ipv4Addr;
+use std::ops::Deref;
 
 use serde_json::Value;
+use tunnel::Key;
 
 /// What `config.json` says about the tunnel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,25 +20,31 @@ pub enum TunnelMode {
     On(TunnelSettings),
 }
 
-/// A secret key; its `Debug` never shows it.
+/// A [`tunnel::Config`] (read through `Deref`) and the one thing it does not know: the subnet.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Key(pub [u8; 32]);
+pub struct TunnelSettings {
+    config: tunnel::Config,
+    /// With the config's `address` it defines the tunnel subnet.
+    pub prefix: u8,
+}
 
-impl fmt::Debug for Key {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Key(..)")
+impl Deref for TunnelSettings {
+    type Target = tunnel::Config;
+    fn deref(&self) -> &tunnel::Config {
+        &self.config
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TunnelSettings {
-    pub endpoint: SocketAddrV4,
-    pub server_public: [u8; 32],
-    /// This device's address in the tunnel; with `prefix` it defines the tunnel subnet.
-    pub address: Ipv4Addr,
-    pub prefix: u8,
-    pub private: Key,
-    pub preshared: Option<Key>,
+/// Names the keys, which [`tunnel::Config`] leaves out; [`Key`] hides what they hold.
+impl fmt::Debug for TunnelSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TunnelSettings")
+            .field("config", &self.config)
+            .field("prefix", &self.prefix)
+            .field("private", &self.private)
+            .field("preshared", &self.preshared)
+            .finish()
+    }
 }
 
 impl TunnelSettings {
@@ -97,17 +105,18 @@ fn parse(v: &Value) -> Result<TunnelSettings, String> {
             "address prefix /{prefix} is not in 1..=30 (it defines the tunnel subnet)"
         ));
     }
-    Ok(TunnelSettings {
+    let config = tunnel::Config {
         endpoint,
         server_public,
         address,
-        prefix,
         private: key_file("private_key_file", text("private_key_file")?)?,
         preshared: match m.contains_key("preshared_key_file") {
             true => Some(key_file("preshared_key_file", text("preshared_key_file")?)?),
             false => None,
         },
-    })
+        mtu: tunnel::DEFAULT_MTU,
+    };
+    Ok(TunnelSettings { config, prefix })
 }
 
 fn key_file(field: &str, path: &str) -> Result<Key, String> {
