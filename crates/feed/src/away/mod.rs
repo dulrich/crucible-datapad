@@ -19,16 +19,16 @@ use std::time::Duration;
 
 mod fortunes;
 mod gallery;
+mod note;
 mod quotes;
-mod sections;
 
-pub use fortunes::{fortune_id, fortune_sets, parse_fortunes, FortuneScan, FortuneSet};
+pub use fortunes::{fortune_id, fortune_sets, parse_fortunes, FortuneScan};
 pub use gallery::{
     build_gallery, encode_for, encode_landscape, gallery_files, pgm_header, rotate_pgm,
     GalleryCache, MAX_GALLERY, MAX_GALLERY_BYTES,
 };
-pub use quotes::{dedupe_key, quote_window, vault_quotes, QuoteScan, SetPool};
-pub use sections::{extract_ideas, extract_question, NEWSLETTER_AUTHOR};
+pub use note::{extract_ideas, extract_question, Found, NEWSLETTER_AUTHOR};
+pub use quotes::{dedupe_key, extract_quotes, quote_window, vault_pools};
 
 /// Default `--quote-window`: 0 = serve the whole merged pool, so the device's persisted rotation
 /// cycles every quote; `--quote-window N` still caps the daily window (the operational fallback if
@@ -62,44 +62,104 @@ pub type AwaySlot = Arc<Mutex<Option<Arc<Away>>>>;
 /// fortune sets are dropped (last first); the vault sets are never dropped.
 pub const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
 
-/// One quote set as built this round: its served quotes plus pool and skip counts for the log.
-#[derive(Debug, Clone)]
-struct BuiltSet {
-    id: String,
-    label: String,
-    quotes: Vec<Quote>,
-    pool: usize,
-    skipped: usize,
+/// One quote set: every quote found for it, or the day's window of them once
+/// [`AwayBuilder::window`] has run.
+#[derive(Debug, Default, Clone)]
+pub struct Pool {
+    pub id: String,
+    pub label: String,
+    pub quotes: Vec<Quote>,
+    /// Quotes the day's window left out.
+    pub unserved: usize,
+    /// Entries left out: malformed, empty or oversize, and a fortune file's duplicates.
+    pub skipped: usize,
+    /// Vault notes that had this set's section.
+    pub notes: usize,
 }
 
-/// The vault-derived sets in their fixed order: (id, label).
-const VAULT_SETS: [(&str, &str); 3] = [
-    (SET_321_QUOTES, "3-2-1 quotes"),
-    (SET_321_IDEAS, "3-2-1 ideas"),
-    (SET_321_QUESTIONS, "3-2-1 questions"),
+impl Pool {
+    /// The set as the index lists it; `None` for an empty one, which is not listed.
+    fn entry(&self) -> Option<QuoteSet> {
+        (!self.quotes.is_empty()).then(|| QuoteSet {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            count: u32::try_from(self.quotes.len()).unwrap_or(u32::MAX),
+        })
+    }
+}
+
+/// A 3-2-1 note section served as a set: its label, and its parser (`None` without the section).
+struct Section {
+    label: &'static str,
+    extract: fn(&str) -> Option<Found>,
+}
+
+/// The vault-derived sets by id, in their served order.
+const VAULT_SETS: [(&str, Section); 3] = [
+    (
+        SET_321_QUOTES,
+        Section {
+            label: "3-2-1 quotes",
+            extract: extract_quotes,
+        },
+    ),
+    (
+        SET_321_IDEAS,
+        Section {
+            label: "3-2-1 ideas",
+            extract: extract_ideas,
+        },
+    ),
+    (
+        SET_321_QUESTIONS,
+        Section {
+            label: "3-2-1 questions",
+            extract: extract_question,
+        },
+    ),
 ];
 
-fn assemble(gallery: Vec<GalleryEntry>, sets: &[BuiltSet], images: AwayImages) -> Away {
+fn encode<T: serde::Serialize + ?Sized>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_else(|e| {
+        eprintln!("datapad-feed: away index encode: {e}");
+        "{}".into()
+    })
+}
+
+/// The encoded index length with the first `i` of `sets`, for each `i` in `0..=sets.len()`.
+fn index_lens(gallery: &[GalleryEntry], sets: &[Pool]) -> Vec<usize> {
+    const BRACKETS: usize = "[]".len();
+    let mut len = encode(&AwayIndex::default()).len() - BRACKETS + encode(gallery).len();
+    let mut lens = vec![len];
+    let mut commas = 0; // one in `quotes` and one in `sets`, before every set but the first
+    for s in sets {
+        if let Some(entry) = s.entry() {
+            len += encode(&s.quotes).len() - BRACKETS + encode(&entry).len() + commas;
+            commas = 2;
+        }
+        lens.push(len);
+    }
+    lens
+}
+
+/// How many sets to serve: the most whose index length is within `max`, and never fewer than the
+/// `keep` leading ones, even over it. `lens` is [`index_lens`].
+fn fit(lens: &[usize], keep: usize, max: usize) -> usize {
+    (keep..lens.len())
+        .rev()
+        .find(|&n| lens[n] <= max)
+        .unwrap_or(keep)
+}
+
+fn assemble(gallery: Vec<GalleryEntry>, sets: &[Pool], images: AwayImages) -> Away {
     let index = AwayIndex {
         gallery,
         quotes: sets.iter().flat_map(|s| s.quotes.iter().cloned()).collect(),
-        sets: sets
-            .iter()
-            .filter(|s| !s.quotes.is_empty())
-            .map(|s| QuoteSet {
-                id: s.id.clone(),
-                label: s.label.clone(),
-                count: u32::try_from(s.quotes.len()).unwrap_or(u32::MAX),
-            })
-            .collect(),
+        sets: sets.iter().filter_map(Pool::entry).collect(),
     };
-    let index_json = serde_json::to_string(&index).unwrap_or_else(|e| {
-        eprintln!("datapad-feed: away index encode: {e}");
-        "{}".into()
-    });
     Away {
+        index_json: encode(&index),
         index,
-        index_json,
         images,
     }
 }
@@ -123,7 +183,7 @@ pub struct AwayBuilder {
     cache: GalleryCache,
     prev: Option<Arc<Away>>,
     /// The vault sets served last round with quotes (the last-good retention).
-    prev_vault: Vec<BuiltSet>,
+    prev_vault: Vec<Pool>,
     stale: bool,
     quote_window: usize,
     max_index_bytes: usize,
@@ -164,34 +224,36 @@ impl AwayBuilder {
         self
     }
 
-    /// The window of set `id` served on `day` from `pool`. The first pick of a day
-    /// ([`quote_window`]) is pinned by dedupe key, per set; later rounds that day re-resolve those
-    /// keys against the new pool, so notes only being added never move it (even a window that
-    /// wraps the pool's end). A pinned quote gone from the pool (removed or its text changed)
-    /// re-picks; a new day picks anew. Nothing persists: a restart may pick a different window.
-    fn window(&mut self, id: &str, pool: &[Quote], day: i64) -> Vec<Quote> {
-        let n = self.quote_window;
-        if n == 0 || n >= pool.len() {
-            self.pinned.remove(id);
-            return pool.to_vec();
+    /// `pool` cut to the window served on `day`. The first pick of a day ([`quote_window`]) is
+    /// pinned by dedupe key, per set; later rounds that day re-resolve those keys against the new
+    /// pool, so notes only being added never move it (even a window that wraps the pool's end). A
+    /// pinned quote gone from the pool (removed or its text changed) re-picks; a new day picks
+    /// anew. Nothing persists: a restart may pick a different window.
+    fn window(&mut self, mut pool: Pool, day: i64) -> Pool {
+        let (n, found) = (self.quote_window, pool.quotes.len());
+        if n == 0 || n >= found {
+            self.pinned.remove(&pool.id);
+            return pool;
         }
-        if let Some((_, keys)) = self.pinned.get(id).filter(|(d, _)| *d == day) {
-            let by_key: HashMap<String, &Quote> =
-                pool.iter().map(|q| (dedupe_key(&q.text), q)).collect();
-            let kept: Vec<Quote> = keys
+        let pinned = self.pinned.get(&pool.id).filter(|(d, _)| *d == day);
+        let kept = pinned.and_then(|(_, keys)| {
+            let by_key: HashMap<String, &Quote> = pool
+                .quotes
                 .iter()
-                .filter_map(|k| by_key.get(k).map(|q| (*q).clone()))
+                .map(|q| (dedupe_key(&q.text), q))
                 .collect();
-            if kept.len() == keys.len() {
-                return kept;
-            }
-        }
-        let w = quote_window(pool, n, day);
-        self.pinned.insert(
-            id.to_string(),
-            (day, w.iter().map(|q| dedupe_key(&q.text)).collect()),
-        );
-        w
+            keys.iter()
+                .map(|k| by_key.get(k).copied().cloned())
+                .collect()
+        });
+        pool.quotes = kept.unwrap_or_else(|| {
+            let w = quote_window(&pool.quotes, n, day);
+            let keys = w.iter().map(|q| dedupe_key(&q.text)).collect();
+            self.pinned.insert(pool.id.clone(), (day, keys));
+            w
+        });
+        pool.unserved = found - pool.quotes.len();
+        pool
     }
 
     /// One round on the host's current local day; returns the snapshot to publish.
@@ -203,126 +265,87 @@ impl AwayBuilder {
     }
 
     /// The vault sets this round: windowed from a non-empty scan, else the previous ones.
-    fn vault_sets(
-        &mut self,
-        vault: Option<&Path>,
-        scan: Option<&QuoteScan>,
-        day: i64,
-    ) -> Vec<BuiltSet> {
+    fn vault_sets(&mut self, vault: Option<&Path>, day: i64, log: &mut Vec<String>) -> Vec<Pool> {
+        let scan = vault.map(vault_pools).unwrap_or_default();
         let prev_quotes: usize = self.prev_vault.iter().map(|s| s.quotes.len()).sum();
-        let keep = scan.is_none_or(QuoteScan::is_empty) && prev_quotes > 0;
+        let keep = prev_quotes > 0 && scan.iter().all(|p| p.quotes.is_empty());
         if keep && !self.stale {
-            eprintln!(
-                "datapad-feed: quotes: {} this round; keeping the previous {prev_quotes} (3-2-1 sets)",
-                if vault.is_none() {
-                    "no vault"
-                } else {
-                    "0 found"
-                }
-            );
+            let why = vault.map_or("no vault", |_| "0 found");
+            log.push(format!(
+                "quotes: {why} this round; keeping the previous {prev_quotes} (3-2-1 sets)"
+            ));
         }
         self.stale = keep;
-        if keep {
-            return self.prev_vault.clone();
+        if !keep {
+            self.prev_vault = scan.into_iter().map(|p| self.window(p, day)).collect();
         }
-        let Some(s) = scan else {
-            return Vec::new();
-        };
-        let pools = [
-            (&s.quotes, s.skipped),
-            (&s.ideas.quotes, s.ideas.skipped),
-            (&s.questions.quotes, s.questions.skipped),
-        ];
-        let sets: Vec<BuiltSet> = VAULT_SETS
-            .iter()
-            .zip(pools)
-            .map(|((id, label), (pool, skipped))| BuiltSet {
-                id: (*id).to_string(),
-                label: (*label).to_string(),
-                quotes: self.window(id, pool, day),
-                pool: pool.len(),
-                skipped,
-            })
-            .collect();
-        self.prev_vault = sets.clone();
-        sets
+        self.prev_vault.clone()
     }
 
-    /// One round for local day number `day` (the quote window's rotation).
+    /// One round for local day number `day` (the quote window's rotation), logged.
     pub fn step_on(&mut self, vault: Option<&Path>, day: i64) -> Arc<Away> {
+        let (away, log) = self.round(vault, day);
+        for line in log {
+            eprintln!("datapad-feed: {line}");
+        }
+        away
+    }
+
+    /// The round itself: the snapshot, and the lines to log for it.
+    fn round(&mut self, vault: Option<&Path>, day: i64) -> (Arc<Away>, Vec<String>) {
+        let mut log = Vec::new();
         let (gallery, images) = build_gallery(&self.gallery_dir, &mut self.cache);
-        let scan = vault.map(vault_quotes);
-        let mut sets = self.vault_sets(vault, scan.as_ref(), day);
+        let mut sets = self.vault_sets(vault, day, &mut log);
         let vault_len = sets.len();
         let fortunes = self
             .fortunes_dir
             .as_deref()
             .map(fortune_sets)
             .unwrap_or_default();
-        for f in &fortunes.sets {
-            let quotes = self.window(&f.id, &f.quotes, day);
-            sets.push(BuiltSet {
-                id: f.id.clone(),
-                label: f.label.clone(),
-                quotes,
-                pool: f.quotes.len(),
-                skipped: f.skipped,
-            });
+        sets.extend(fortunes.sets.into_iter().map(|p| self.window(p, day)));
+
+        let max = self.max_index_bytes;
+        let lens = index_lens(&gallery, &sets);
+        let dropped = sets.split_off(fit(&lens, vault_len, max));
+        let a = Arc::new(assemble(gallery, &sets, images));
+        let prev = self.prev.replace(a.clone());
+        if prev.is_some_and(|p| p.index_json == a.index_json) {
+            return (a, log);
         }
-        let mut a = assemble(gallery, &sets, images);
-        let mut dropped = Vec::new();
-        while a.index_json.len() > self.max_index_bytes && sets.len() > vault_len {
-            let gone = sets.pop().map(|s| s.id).unwrap_or_default();
-            dropped.push(format!(
-                "datapad-feed: away index {} bytes over {}: dropped set {gone}",
-                a.index_json.len(),
-                self.max_index_bytes
+
+        if let Some(s) = sets[..vault_len].first().filter(|_| !self.stale) {
+            let (served, skipped, notes) = (s.quotes.len(), s.skipped, s.notes);
+            log.push(format!(
+                "quotes: {} in pool, {served} served, {skipped} skipped from {notes} notes",
+                served + s.unserved
             ));
-            let (gallery, images) = (a.index.gallery, a.images);
-            a = assemble(gallery, &sets, images);
         }
-        let changed = self
-            .prev
-            .as_ref()
-            .is_none_or(|p| p.index_json != a.index_json);
-        if changed {
-            if let Some(s) = scan.as_ref().filter(|_| !self.stale) {
-                eprintln!(
-                    "datapad-feed: quotes: {} in pool, {} served, {} skipped from {} notes",
-                    s.quotes.len(),
-                    sets.first().map_or(0, |q| q.quotes.len()),
-                    s.skipped,
-                    s.notes
-                );
-            }
-            for n in &fortunes.notes {
-                eprintln!("datapad-feed: fortunes: {n}");
-            }
-            for d in &dropped {
-                eprintln!("{d}");
-            }
-            for s in &sets {
-                eprintln!(
-                    "datapad-feed: set {}: {} in pool, {} served, {} skipped",
-                    s.id,
-                    s.pool,
-                    s.quotes.len(),
-                    s.skipped
-                );
-            }
-            eprintln!(
-                "datapad-feed: away rebuilt: {} gallery ({} reused, {} encoded), {} quotes in {} sets, {} bytes",
-                a.index.gallery.len(),
-                self.cache.reused,
-                self.cache.encoded,
-                a.index.quotes.len(),
-                a.index.sets.len(),
-                a.index_json.len()
-            );
+        log.extend(fortunes.notes.iter().map(|n| format!("fortunes: {n}")));
+        for (s, len) in dropped.iter().zip(&lens[sets.len() + 1..]).rev() {
+            log.push(format!(
+                "away index {len} bytes over {max}: dropped set {}",
+                s.id
+            ));
         }
-        let a = Arc::new(a);
-        self.prev = Some(a.clone());
-        a
+        for s in &sets {
+            let served = s.quotes.len();
+            log.push(format!(
+                "set {}: {} in pool, {served} served, {} skipped",
+                s.id,
+                served + s.unserved,
+                s.skipped
+            ));
+        }
+        log.push(format!(
+            "away rebuilt: {} gallery ({} reused, {} encoded), {} quotes in {} sets, {} bytes",
+            a.index.gallery.len(),
+            self.cache.reused,
+            self.cache.encoded,
+            a.index.quotes.len(),
+            a.index.sets.len(),
+            a.index_json.len()
+        ));
+        (a, log)
     }
 }
 
@@ -548,6 +571,28 @@ mod tests {
             .with_max_index_bytes(1)
             .step_on(Some(&v), 0);
         assert_eq!(tiny.index.sets.len(), 3);
+    }
+
+    #[test]
+    fn vault_sets_and_gallery_are_served_over_the_bound() {
+        let d = tmp("soft-bound");
+        let (g, v, f) = (d.join("g"), d.join("v"), d.join("f"));
+        for dir in [&g, &f, &v.join("quotes/c")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(g.join("a.pgm"), pgm(1072, 1448)).unwrap();
+        assess_all(&g, &["a.pgm"]);
+        fs::write(v.join("quotes/c/2026-01-01.md"), NOTE).unwrap();
+        let alone = AwayBuilder::new(g.clone()).step_on(Some(&v), 0);
+        assert_eq!((alone.index.gallery.len(), alone.index.sets.len()), (1, 3));
+        fs::write(f.join("wisdom"), "Be wise.\n").unwrap();
+        let bound = alone.index_json.len() - 1;
+        let a = AwayBuilder::new(g)
+            .with_fortunes(f)
+            .with_max_index_bytes(bound)
+            .step_on(Some(&v), 0);
+        assert_eq!(a.index_json, alone.index_json, "only the fortune set goes");
+        assert!(a.index_json.len() > bound);
     }
 
     #[test]

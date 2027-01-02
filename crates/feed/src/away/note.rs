@@ -1,16 +1,66 @@
-//! The 3-2-1 "ideas" (`## 3 IDEAS FROM ME`) and "question" (`## 1 QUESTION FOR YOU`) sections.
+//! The note parser for quote sets: a note's sections, their roman-numeral entries and
+//! paragraphs, the per-quote size caps, and on top of them the 3-2-1 "ideas"
+//! (`## 3 IDEAS FROM ME`) and "question" (`## 1 QUESTION FOR YOU`) sections.
 //!
-//! Each section is found on its own (case-insensitive heading), independent of the quotes
-//! section, so a note with a malformed quotes section still yields its ideas and question.
+//! Each section is found on its own (case-insensitive heading), independent of the others, so a
+//! note with a malformed quotes section still yields its ideas and question.
 
-use super::quotes::{clean_field, roman};
+use crate::markdown::{clean_inline, normalise_chars};
 use feeds::models::{Quote, SET_321_IDEAS, SET_321_QUESTIONS};
+
+/// Per-quote size caps: they make the served window bounded.
+pub const MAX_QUOTE_TEXT_BYTES: usize = 4096;
+pub const MAX_QUOTE_FIELD_BYTES: usize = 512;
 
 /// The newsletter author: every idea, and a question without a named source.
 pub const NEWSLETTER_AUTHOR: &str = "James Clear";
 
+/// Parsed quotes, and the count of entries that gave none.
+pub type Found = (Vec<Quote>, usize);
+
+pub(super) fn within_caps(q: &Quote) -> bool {
+    q.text.len() <= MAX_QUOTE_TEXT_BYTES
+        && q.who.len() <= MAX_QUOTE_FIELD_BYTES
+        && q.source
+            .as_ref()
+            .is_none_or(|s| s.len() <= MAX_QUOTE_FIELD_BYTES)
+}
+
+/// The parsed entries that are quotes within the size caps, and the count of the others.
+pub(super) fn usable(parsed: impl Iterator<Item = Option<Quote>>) -> Found {
+    let (mut quotes, mut skipped) = (Vec::new(), 0);
+    for q in parsed {
+        match q.filter(within_caps) {
+            Some(q) => quotes.push(q),
+            None => skipped += 1,
+        }
+    }
+    (quotes, skipped)
+}
+
+/// A roman-numeral entry marker (`II.`); leading invisible characters (zero-width space, word
+/// joiner, BOM) are ignored.
+pub(super) fn roman(line: &str) -> bool {
+    line.trim_start_matches(['\u{200B}', '\u{2060}', '\u{FEFF}'])
+        .strip_suffix('.')
+        .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b"IVXLC".contains(&b)))
+}
+
+/// One quote field for the wire, through the reading-note cleaner: invisible characters dropped
+/// ([`normalise_chars`]), then links and emphasis stripped and whitespace collapsed
+/// ([`clean_inline`]) line by line, so the breaks between quote paragraphs stay (`\n`-joined,
+/// empty lines dropped).
+pub(super) fn clean_field(s: &str) -> String {
+    normalise_chars(s)
+        .lines()
+        .map(clean_inline)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The lines of the `heading` section (matched case-insensitively, trailing space ignored), up to
-/// the next `## ` heading. `None` without the section.
+/// the next `## ` heading or `%%` comment. `None` without the section.
 pub(super) fn section<'a>(note: &'a str, heading: &str) -> Option<Vec<&'a str>> {
     let mut lines = note
         .lines()
@@ -24,8 +74,25 @@ pub(super) fn section<'a>(note: &'a str, heading: &str) -> Option<Vec<&'a str>> 
     )
 }
 
+/// A section's lines split at its roman numerals, a numeral with text on its line
+/// (`II. Author **Name** on …`) included; lines before the first numeral belong to no entry.
+pub(super) fn entries<'a>(section: &[&'a str]) -> Vec<Vec<&'a str>> {
+    let mut out: Vec<Vec<&str>> = Vec::new();
+    for &l in section {
+        let t = l.trim();
+        if roman(t) {
+            out.push(Vec::new());
+        } else if let Some((_, rest)) = t.split_once(' ').filter(|(head, _)| roman(head)) {
+            out.push(vec![rest]);
+        } else if let Some(e) = out.last_mut() {
+            e.push(l);
+        }
+    }
+    out
+}
+
 /// Blank-line separated paragraphs, each its trimmed lines.
-fn paragraphs<'a>(lines: &[&'a str]) -> Vec<Vec<&'a str>> {
+pub(super) fn paragraphs<'a>(lines: &[&'a str]) -> Vec<Vec<&'a str>> {
     let mut out: Vec<Vec<&str>> = Vec::new();
     let mut cur = Vec::new();
     for l in lines.iter().map(|l| l.trim()) {
@@ -62,32 +129,24 @@ fn body_text(paras: &[Vec<&str>]) -> String {
 }
 
 /// Ideas in a note's `## 3 IDEAS FROM ME` section: one per roman-numeral entry (paragraphs and
-/// list lines kept as lines), by [`NEWSLETTER_AUTHOR`], plus the count of empty entries.
-pub fn extract_ideas(note: &str) -> Option<(Vec<Quote>, usize)> {
+/// list lines kept as lines), by [`NEWSLETTER_AUTHOR`], plus the count of empty or
+/// oversize entries.
+pub fn extract_ideas(note: &str) -> Option<Found> {
     let section = section(note, "## 3 IDEAS FROM ME")?;
-    let mut entries: Vec<Vec<&str>> = Vec::new();
-    for l in section {
-        if roman(l.trim()) {
-            entries.push(Vec::new());
-        } else if let Some(e) = entries.last_mut() {
-            e.push(l);
-        }
-    }
-    let (mut ideas, mut skipped) = (Vec::new(), 0);
-    for e in &entries {
-        let text = body_text(&paragraphs(e));
-        if text.is_empty() {
-            skipped += 1;
-            continue;
-        }
-        ideas.push(Quote {
-            text,
-            who: NEWSLETTER_AUTHOR.into(),
-            source: None,
-            set: SET_321_IDEAS.into(),
-        });
-    }
-    Some((ideas, skipped))
+    let ideas = entries(&section)
+        .into_iter()
+        .map(|e| by_author(body_text(&paragraphs(&e)), None, SET_321_IDEAS));
+    Some(usable(ideas))
+}
+
+/// `text` by `who`, else by [`NEWSLETTER_AUTHOR`]; `None` when it is empty.
+fn by_author(text: String, who: Option<String>, set: &str) -> Option<Quote> {
+    (!text.is_empty()).then(|| Quote {
+        text,
+        who: who.unwrap_or_else(|| NEWSLETTER_AUTHOR.into()),
+        source: None,
+        set: set.into(),
+    })
 }
 
 /// A sign-off line: the newsletter's closing ("Until next week,", the signature, "p.s.").
@@ -108,7 +167,7 @@ fn sign_off(line: &str) -> bool {
 
 /// The person a lead-in line names: a bold name, else the first link text, else the capitalized
 /// name after the last " from " (role words before it, or a comma-separated role, skipped).
-pub(super) fn lead_in_author(raw: &str) -> Option<String> {
+fn lead_in_author(raw: &str) -> Option<String> {
     let tidy = |s: &str| {
         let s = clean_field(s);
         let s = s.trim().trim_end_matches([',', ':', ';', '.']).trim();
@@ -170,8 +229,8 @@ fn is_lead_in(p: &[&str], rest: &[Vec<&str>]) -> bool {
 /// The question in a note's `## 1 QUESTION FOR YOU` section. A leading lead-in paragraph and the
 /// sign-off (and everything after it) are not part of the text; `who` is the author the lead-in
 /// names when it ends with `:`, else [`NEWSLETTER_AUTHOR`]. The count is 1 when the section has
-/// no question text.
-pub fn extract_question(note: &str) -> Option<(Vec<Quote>, usize)> {
+/// no question text, or one over the size caps.
+pub fn extract_question(note: &str) -> Option<Found> {
     let section = section(note, "## 1 QUESTION FOR YOU")?;
     let body: Vec<&str> = section
         .into_iter()
@@ -189,19 +248,8 @@ pub fn extract_question(note: &str) -> Option<(Vec<Quote>, usize)> {
             who = lead_in_author(&lead.join(" "));
         }
     }
-    let text = body_text(&paras);
-    if text.is_empty() {
-        return Some((Vec::new(), 1));
-    }
-    Some((
-        vec![Quote {
-            text,
-            who: who.unwrap_or_else(|| NEWSLETTER_AUTHOR.into()),
-            source: None,
-            set: SET_321_QUESTIONS.into(),
-        }],
-        0,
-    ))
+    let question = by_author(body_text(&paras), who, SET_321_QUESTIONS);
+    Some(usable(std::iter::once(question)))
 }
 
 #[cfg(test)]
@@ -230,6 +278,15 @@ mod tests {
             "Patterns, not plans."
         );
         assert_eq!(extract_ideas("## 2 QUOTES FROM OTHERS\n"), None);
+    }
+
+    #[test]
+    fn idea_with_its_numeral_on_the_text_line_is_its_own_idea() {
+        let note = "## 3 IDEAS FROM ME\n\nI.\n\n“One.”\n\n\u{200B}II. “Two,\n\nin two parts.”\n\nIII. Three.\n";
+        let (ideas, skipped) = extract_ideas(note).unwrap();
+        let texts: Vec<&str> = ideas.iter().map(|q| q.text.as_str()).collect();
+        assert_eq!(texts, ["One.", "Two,\nin two parts.", "Three."]);
+        assert_eq!(skipped, 0);
     }
 
     #[test]

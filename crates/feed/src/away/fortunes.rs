@@ -1,8 +1,11 @@
 //! Fortune files (the classic `fortune(6)` format) as quote sets: every regular file in the
 //! fortunes directory is one set `fortune-<stem>`. Host data only; nothing is vendored.
 
-use super::quotes::{dedupe_key, MAX_FILES_PER_COLLECTION, MAX_QUOTE_NOTE_BYTES};
-use super::quotes::{MAX_COLLECTIONS, MAX_QUOTE_FIELD_BYTES, MAX_QUOTE_TEXT_BYTES, READ_FACTOR};
+use super::note::*;
+use super::quotes::{
+    dedupe, MAX_COLLECTIONS, MAX_FILES_PER_COLLECTION, MAX_QUOTE_NOTE_BYTES, READ_FACTOR,
+};
+use super::Pool;
 use feeds::models::Quote;
 use std::collections::HashSet;
 use std::path::Path;
@@ -21,21 +24,11 @@ pub(super) const FORTUNE_CAPS: FortuneCaps = FortuneCaps {
     bytes: MAX_QUOTE_NOTE_BYTES,
 };
 
-/// One fortune file's quotes.
-#[derive(Debug, Default, Clone)]
-pub struct FortuneSet {
-    pub id: String,
-    pub label: String,
-    pub quotes: Vec<Quote>,
-    /// Entries skipped: column-dependent (art, indentation), empty, oversize or duplicate.
-    pub skipped: usize,
-}
-
 /// Outcome of a fortunes directory scan.
 #[derive(Debug, Default)]
 pub struct FortuneScan {
     /// In file-name byte order; one per normalized id.
-    pub sets: Vec<FortuneSet>,
+    pub sets: Vec<Pool>,
     /// One line per file left out (bad stem, id collision, unreadable, oversize).
     pub notes: Vec<String>,
 }
@@ -68,9 +61,6 @@ pub fn parse_entry(entry: &str, set: &str) -> Option<Quote> {
     while lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
     }
-    while lines.first().is_some_and(|l| l.is_empty()) {
-        lines.remove(0);
-    }
     let mut who = String::new();
     if let Some(at) = lines
         .iter()
@@ -82,9 +72,6 @@ pub fn parse_entry(entry: &str, set: &str) -> Option<Quote> {
             parts.extend(tail.iter().map(|l| l.trim()));
             who = parts.join(" ");
             lines.truncate(at);
-            while lines.last().is_some_and(|l| l.is_empty()) {
-                lines.pop();
-            }
         }
     }
     if lines
@@ -93,38 +80,23 @@ pub fn parse_entry(entry: &str, set: &str) -> Option<Quote> {
     {
         return None;
     }
-    let mut paras: Vec<String> = Vec::new();
-    let mut cur: Vec<&str> = Vec::new();
-    for l in lines.iter().chain(std::iter::once(&"")) {
-        if l.is_empty() {
-            if !cur.is_empty() {
-                paras.push(
-                    cur.join(" ")
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                );
-                cur.clear();
-            }
-        } else {
-            cur.push(l);
-        }
-    }
-    let text = paras.join("\n");
-    let ok = !text.is_empty()
-        && text.len() <= MAX_QUOTE_TEXT_BYTES
-        && who.len() <= MAX_QUOTE_FIELD_BYTES;
-    ok.then(|| Quote {
-        text,
+    let unwrap = |p: &Vec<&str>| {
+        let words = p.iter().flat_map(|l| l.split_whitespace());
+        words.collect::<Vec<_>>().join(" ")
+    };
+    let paras: Vec<String> = paragraphs(&lines).iter().map(unwrap).collect();
+    let quote = Quote {
+        text: paras.join("\n"),
         who,
         source: None,
         set: set.to_string(),
-    })
+    };
+    (!quote.text.is_empty() && within_caps(&quote)).then_some(quote)
 }
 
 /// A fortune file's entries (split on lines that are exactly `%`), at most `max_entries`
-/// examined, deduped by [`dedupe_key`]; returns the quotes and the skipped count.
-pub fn parse_fortunes(text: &str, set: &str, max_entries: usize) -> (Vec<Quote>, usize) {
+/// examined, deduped ([`dedupe`]); returns the quotes and the skipped count.
+pub fn parse_fortunes(text: &str, set: &str, max_entries: usize) -> Found {
     let mut entries: Vec<String> = vec![String::new()];
     for l in text.lines() {
         if l == "%" {
@@ -134,18 +106,13 @@ pub fn parse_fortunes(text: &str, set: &str, max_entries: usize) -> (Vec<Quote>,
             e.push('\n');
         }
     }
-    let (mut out, mut skipped, mut seen) = (Vec::new(), 0, HashSet::new());
-    for e in entries
+    let examined = entries
         .iter()
         .filter(|e| !e.trim().is_empty())
-        .take(max_entries)
-    {
-        match parse_entry(e, set) {
-            Some(q) if seen.insert(dedupe_key(&q.text)) => out.push(q),
-            _ => skipped += 1,
-        }
-    }
-    (out, skipped)
+        .take(max_entries);
+    let (mut quotes, skipped) = usable(examined.map(|e| parse_entry(e, set)));
+    let duplicates = dedupe(&mut quotes);
+    (quotes, skipped + duplicates)
 }
 
 pub(super) fn scan_with(dir: &Path, caps: FortuneCaps) -> FortuneScan {
@@ -195,11 +162,12 @@ pub(super) fn scan_with(dir: &Path, caps: FortuneCaps) -> FortuneScan {
                 .push(format!("{name}: no usable entries ({skipped} skipped)"));
             continue;
         }
-        scan.sets.push(FortuneSet {
+        scan.sets.push(Pool {
             id,
             label: stem.to_string(),
             quotes,
             skipped,
+            ..Pool::default()
         });
     }
     scan

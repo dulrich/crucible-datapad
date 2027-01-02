@@ -6,6 +6,7 @@ All notable changes to crucible-datapad. One version covers the whole workspace.
 
 - datapad-probe: the `overlap` subcommand and its launcher were removed.
 - pdf-epub: new command that converts a PDF of a prose book to EPUB (`pdf-epub convert PDF --out DIR`), with chapters, quotes, emphasis, pictures and tappable notes. It compares the finished EPUB with the text of the PDF and writes a report that says `clean`, `check` or `refused`, and what to look at on which page. Scans are refused within seconds, also when they carry an invisible text layer. A line that repeats at the top or the bottom of some pages but also stands inside the text, such as the dates of a diary, is kept and not taken for a page header.
+- Away screen: a vault comment (`%%`) after the quotes of a 3-2-1 note no longer shows up as part of a quote, and an idea whose numeral stands on the same line as its text is shown as its own idea instead of being glued to the one before.
 - pdf-epub: a chapter keeps its foot notes when its title only contains a back-matter word inside another word ("Human Resources"), and a section titled "Index" that is kept because it does not look like an index is laid out as ordinary text.
 
 ## 0.21.1 — 2026-12-25
