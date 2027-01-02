@@ -4,13 +4,13 @@ use crate::books;
 use crate::logf;
 use crate::net::Job;
 use crate::sched::Wave;
-use crate::session::reading::{BookSrc, Reading};
+use crate::session::reading::{BookSrc, PageImages, Reading};
 use crate::session::{NetCmd, Req, Resume, Session};
 use crate::view;
 use crate::view::{BookTurn, View};
 use feeds::cache::now_secs;
 use feeds::models::Book;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 impl Session {
     /// Open a Bookshelf row's converted book: from the store now (refreshing in the background
@@ -73,11 +73,8 @@ impl Session {
                 queued: HashSet::new(),
             }),
             sec: None,
-            images: HashMap::new(),
+            images: PageImages::default(),
             images_for: None,
-            heads: HashMap::new(),
-            loaded: Vec::new(),
-            warned: HashSet::new(),
         });
         self.controls = false;
         self.go(View::Book {
@@ -202,17 +199,12 @@ impl Session {
         }
     }
 
-    /// Re-read the open section's images from disk; when more have landed, re-lay the section
-    /// out and keep the reading position by its anchor (not its page). `true` = redraw.
+    /// Re-read the headers of the open section's images while some are missing; when more have landed, re-lay the section out and keep the reading position by its anchor (not its page). `true` = redraw.
     pub fn refresh_images(&mut self) -> bool {
-        let View::Book {
-            id, rev, section, ..
-        } = &self.view
-        else {
+        let View::Book { section, .. } = self.view else {
             return false;
         };
-        let (id, rev, section) = (id.clone(), rev.clone(), *section);
-        let Some(r) = self.read.as_ref() else {
+        let Some(r) = self.read.as_mut() else {
             return false;
         };
         let Some(bk) = &r.book else {
@@ -223,18 +215,11 @@ impl Session {
             .sections
             .get(section as usize)
             .map_or(0, |i| i.images as usize);
-        if r.images_for != Some(section) || r.images.len() >= want {
-            return false;
-        }
-        let fresh = self.store.load_section_images(&id, &rev, section);
-        if fresh.len() <= r.images.len() {
+        if r.images_for != Some(section) || !r.images.recheck(want) {
             return false;
         }
         self.hold();
-        if let Some(r) = self.read.as_mut() {
-            r.images = fresh;
-            r.sec = None;
-        }
+        self.drop_layouts();
         self.settle();
         true
     }

@@ -365,7 +365,9 @@ fn images_section_plus_one_skip_present_and_never_other_rev() {
     assert!(s.fetch_images("b1", "r1", 0, &mut |p| f.get(p), &stop));
     assert!(d.join("b1/r1/img/0.pgm").is_file() && d.join("b1/r1/img/1.pgm").is_file());
     assert!(!d.join("b1/r1/img/2.pgm").exists(), "section + one only");
-    assert_eq!(s.load_section_images("b1", "r1", 0).len(), 1);
+    let sec = s.load_section("b1", "r1", 0).unwrap();
+    let files = s.section_images("b1", "r1", &sec);
+    assert_eq!(crate::store::image_heads(&files).len(), 1);
     let n = f.log.borrow().len();
     assert!(s.fetch_images("b1", "r1", 0, &mut |p| f.get(p), &stop));
     assert_eq!(f.log.borrow().len(), n, "present images are skipped");

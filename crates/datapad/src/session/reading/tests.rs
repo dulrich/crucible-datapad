@@ -487,9 +487,9 @@ fn a_note_whose_first_page_has_no_image_reads_no_body() {
     open_img(s);
     let (with, _) = image_pages(s);
     assert!(with[0] > 0, "the fixture pushes the first image off page 0");
-    assert_eq!(s.read.as_ref().unwrap().heads.len(), 2);
+    assert_eq!(s.read.as_ref().unwrap().images.heads.len(), 2);
     assert_eq!(crate::store::body_reads(), before, "open + page 0: no body");
-    assert!(s.read.as_ref().unwrap().images.is_empty());
+    assert!(s.read.as_ref().unwrap().images.bodies.is_empty());
 }
 
 #[test]
@@ -510,12 +510,12 @@ fn drawing_an_image_page_reads_only_its_images_and_a_redraw_reads_none() {
     s.controls = false;
     s.render(0);
     assert_eq!(crate::store::body_reads() - before, per[p].len());
-    assert_eq!(s.read.as_ref().unwrap().images.len(), per[p].len());
+    assert_eq!(s.read.as_ref().unwrap().images.bodies.len(), per[p].len());
     // A page of the other image replaces it; a text-only page holds none.
     show(s, *with.last().unwrap());
-    assert!(s.read.as_ref().unwrap().images.len() <= 1);
+    assert!(s.read.as_ref().unwrap().images.bodies.len() <= 1);
     show(s, 0);
-    assert!(s.read.as_ref().unwrap().images.is_empty());
+    assert!(s.read.as_ref().unwrap().images.bodies.is_empty());
 }
 
 #[test]
@@ -542,7 +542,13 @@ fn a_vanished_or_resized_file_draws_the_placeholder_without_reflow() {
             }
             _ => {
                 assert!(count(s, 0x77) < 600 * 300, "{scenario}: placeholder");
-                assert!(s.read.as_ref().unwrap().warned.contains("img/img/0.pgm"));
+                assert!(s
+                    .read
+                    .as_ref()
+                    .unwrap()
+                    .images
+                    .warned
+                    .contains("img/img/0.pgm"));
             }
         }
         // The layout is the one made at open, and a re-layout from the record equals it.
@@ -570,4 +576,81 @@ fn a_pgm_whose_size_differs_from_its_block_lays_out_as_the_placeholder() {
         show(s, p);
     }
     assert_eq!(crate::store::body_reads(), before);
+}
+
+/// A 300x1200 and a 600x300 image in a long section, neither on disk, and the directory their files land in.
+fn image_book(tag: &str) -> (T, std::path::PathBuf) {
+    let (t, root) = book_session(tag);
+    let mut sec = text_section(0, 100);
+    for (at, n, w, h) in [(90, 1, 600, 300), (50, 0, 300, 1200)] {
+        let src = format!("bk1/r1/img/{n}.pgm");
+        sec.insert(
+            at,
+            json!({"kind": "image", "src": src, "alt": "pic", "w": w, "h": h}),
+        );
+    }
+    put_book(&root, "bk1", "r1", &[sec], json!([]), json!([]));
+    (t, root.join("bk1/r1/img"))
+}
+
+#[test]
+fn a_book_recheck_reads_headers_only_and_a_page_reads_only_its_images() {
+    let (mut t, dir) = image_book("bkimg-reads");
+    let s = &mut t.s;
+    put_pgm(&dir.join("0.pgm"), 300, 1200, 0x77);
+    let start = crate::store::body_reads();
+    open_bk(s, "bk1");
+    assert_eq!(s.read.as_ref().unwrap().images.heads.len(), 1);
+    assert_eq!(crate::store::body_reads(), start, "open + page 0: no body");
+    // The page of the landed image reads that one body; a redraw reads none.
+    let (with, per) = image_pages(s);
+    assert_eq!((with.len(), per[with[0]].len()), (1, 1));
+    show(s, with[0]);
+    assert_eq!(crate::store::body_reads() - start, 1);
+    assert!(count(s, 0x77) >= 300 * 1000, "the page draws its raster");
+    s.render(0);
+    // The re-check, with the other image missing and then landed, reads no body.
+    let before = crate::store::body_reads();
+    assert_eq!(before - start, 1, "a redraw reads none");
+    assert!(!s.refresh_images(), "still missing");
+    put_pgm(&dir.join("1.pgm"), 600, 300, 0x66);
+    assert!(s.refresh_images(), "landed");
+    assert!(!s.refresh_images(), "nothing left to look for");
+    assert_eq!(crate::store::body_reads(), before, "headers only");
+    let (with, per) = image_pages(s);
+    assert_eq!(with.len(), 2);
+    show(s, with[1]);
+    assert_eq!(crate::store::body_reads() - before, per[with[1]].len());
+    assert!(count(s, 0x66) >= 600 * 300);
+    // Every page draws what it draws with all of the section's bodies in hand.
+    for p in 0..per.len() {
+        show(s, p);
+        let drawn = s.frame.as_ref().unwrap().surface.data().to_vec();
+        let images = &mut s.read.as_mut().unwrap().images;
+        let all = images.files.iter();
+        let all = all.map(|(src, f)| (src.clone(), std::fs::read(f).unwrap()));
+        let page_only = std::mem::replace(&mut images.bodies, all.collect());
+        assert!(s.reading_frame(0).unwrap().surface.data() == drawn, "{p}");
+        s.read.as_mut().unwrap().images.bodies = page_only;
+    }
+}
+
+#[test]
+fn a_broken_or_vanished_book_image_draws_the_placeholder() {
+    let (mut t, dir) = image_book("bkimg-broken");
+    let s = &mut t.s;
+    // A short raster is not found at open: the layout is the one of a missing file.
+    std::fs::write(dir.join("0.pgm"), b"P5\n300 1200\n255\n\x77").unwrap();
+    put_pgm(&dir.join("1.pgm"), 600, 300, 0x66);
+    open_bk(s, "bk1");
+    let (with, per) = image_pages(s);
+    assert_eq!(
+        (with.len(), per[with[0]].as_slice()),
+        (1, &["bk1/r1/img/1.pgm".to_string()][..])
+    );
+    // A file gone since open leaves its page's placeholder and the page breaks as they were.
+    std::fs::remove_file(dir.join("1.pgm")).unwrap();
+    show(s, with[0]);
+    assert!(count(s, 0x66) < 600 * 300);
+    assert_eq!(image_pages(s).1, per);
 }

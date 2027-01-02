@@ -11,7 +11,8 @@ use feeds::cache::{now_secs, Cache};
 use feeds::http::HttpError;
 pub use feeds::models::item_key;
 use feeds::models::{
-    parse_image_src, valid_item_id, AwayIndex, BlockKind, BookIndexEntry, BookList, BookListQuery,
+    parse_image_src, valid_item_id, AwayIndex, Block, BlockKind, BookIndexEntry, BookList,
+    BookListQuery,
 };
 use ui::{ReadingIndex, ReadingItem};
 
@@ -390,22 +391,31 @@ fn image_path(cache_dir: &Path, item_id: &str, n: u32) -> PathBuf {
         .join(format!("{n}.pgm"))
 }
 
-/// Valid `(src, n)` pairs of an item's image blocks (invalid srcs are logged and skipped).
-fn item_images(item: &ReadingItem) -> Vec<(String, u32)> {
-    let mut v = Vec::new();
-    for b in &item.blocks {
-        if b.kind != BlockKind::Image {
-            continue;
-        }
+/// The `(src, file)` pairs of the image blocks in `blocks`, each `src` once, in order: the one image lister of notes and books. `file_of` gives the file of a valid `src`; one it refuses is logged under `what` and skipped.
+pub fn image_files(
+    what: &str,
+    blocks: &[Block],
+    file_of: impl Fn(&str) -> Option<PathBuf>,
+) -> Vec<(String, PathBuf)> {
+    let mut v: Vec<(String, PathBuf)> = Vec::new();
+    for b in blocks.iter().filter(|b| b.kind == BlockKind::Image) {
         let Some(src) = b.src.as_deref() else {
             continue;
         };
-        match image_index(&item.id, src) {
-            Some(n) => v.push((src.to_string(), n)),
-            None => logf!("item {}: refusing image src {src:?}", item.id),
+        match file_of(src) {
+            Some(_) if v.iter().any(|(s, _)| s == src) => {}
+            Some(path) => v.push((src.to_string(), path)),
+            None => logf!("{what}: refusing image src {src:?}"),
         }
     }
     v
+}
+
+/// [`image_files`] of a note, under the feed cache.
+pub fn item_images(cache_dir: &Path, item: &ReadingItem) -> Vec<(String, PathBuf)> {
+    image_files(&format!("item {}", item.id), &item.blocks, |src| {
+        image_index(&item.id, src).map(|n| image_path(cache_dir, &item.id, n))
+    })
 }
 
 /// Write an image file (parent dir, tmp + rename): refused once storage was handed back to USB.
@@ -458,11 +468,10 @@ fn fetch_item_images(
     stop: &AtomicBool,
 ) -> bool {
     let mut ok = true;
-    for (src, n) in item_images(item) {
+    for (src, path) in item_images(cache.dir(), item) {
         if stop.load(Ordering::SeqCst) {
             return false;
         }
-        let path = image_path(cache.dir(), &item.id, n);
         ok &= fetch_image(http, &format!("{base}/reading/{src}"), bearer, &path, stop);
     }
     ok
@@ -507,15 +516,11 @@ fn head_of(path: &Path) -> Option<ImgHead> {
     }
 }
 
-/// The open-time record of an item's on-disk images, keyed by `src`: a file with a valid header
-/// (a missing file, garbage, a foreign-id or null `src` has no entry). Reads headers only.
-pub fn image_heads(cache_dir: &Path, item: &ReadingItem) -> HashMap<String, ImgHead> {
-    item_images(item)
-        .into_iter()
-        .filter_map(|(src, n)| {
-            let head = head_of(&image_path(cache_dir, &item.id, n))?;
-            Some((src, head))
-        })
+/// The header record of `files` ([`image_files`]), keyed by `src`: a file with a valid header (a missing file or garbage has no entry). Reads headers only.
+pub fn image_heads(files: &[(String, PathBuf)]) -> HashMap<String, ImgHead> {
+    files
+        .iter()
+        .filter_map(|(src, path)| Some((src.clone(), head_of(path)?)))
         .collect()
 }
 
@@ -531,13 +536,11 @@ pub fn body_reads() -> usize {
     BODY_READS.with(std::cell::Cell::get)
 }
 
-/// The whole file of an item's image `src` (keyed to `item_id`, as at open); `None` when `src` is
-/// not this item's or the file cannot be read.
-pub fn read_image_body(cache_dir: &Path, item_id: &str, src: &str) -> Option<Vec<u8>> {
-    let n = image_index(item_id, src)?;
+/// The whole image file at `path` (one of [`image_files`]); `None` when it cannot be read.
+pub fn read_image_body(path: &Path) -> Option<Vec<u8>> {
     #[cfg(test)]
     BODY_READS.with(|c| c.set(c.get() + 1));
-    std::fs::read(image_path(cache_dir, item_id, n)).ok()
+    std::fs::read(path).ok()
 }
 
 /// Eviction selection: the image directories (names) whose item id is not in `keep`.
@@ -694,7 +697,7 @@ mod tests {
         std::fs::write(dir.join("4.pgm"), &long).unwrap();
         // A zero side is never readable.
         std::fs::write(dir.join("5.pgm"), b"P5\n0 1\n255\n").unwrap();
-        let m = image_heads(&d, &it);
+        let m = image_heads(&item_images(&d, &it));
         let head = |w, h, readable| ImgHead { w, h, readable };
         assert_eq!(m.len(), 4, "good, short, long-header and zero-side only");
         assert_eq!(m["abc/img/0.pgm"], head(2, 1, true));

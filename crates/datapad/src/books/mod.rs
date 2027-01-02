@@ -15,7 +15,7 @@
 //!
 //! # WP-5's API (reads, no network)
 //! [`BookStore::load_index`], [`BookStore::load_book`] (`(Book, rev)` of the current complete rev),
-//! [`BookStore::load_section`], [`BookStore::load_section_images`], [`BookStore::is_complete`],
+//! [`BookStore::load_section`], [`BookStore::section_images`], [`BookStore::is_complete`],
 //! [`BookStore::touch`] (record a use for the LRU), [`set_in_use`] (pin the open `(id, rev)` so a
 //! swap or eviction never deletes it), [`join`] (Bookshelf rows). Network work goes through the
 //! worker jobs `Job::BookOpen` and `Job::BookImages`.
@@ -43,11 +43,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use feeds::cache::{now_secs, write_atomic};
 use feeds::models::{
-    book_lookup_path, valid_item_id, BlockKind, Book, BookCollections, BookFile, BookIndex,
-    BookIndexEntry, BookPath, BookSection, BOOK_COLLECTIONS_PATH, BOOK_LOOKUP_MAX,
+    book_lookup_path, valid_item_id, Book, BookCollections, BookFile, BookIndex, BookIndexEntry,
+    BookPath, BookSection, BOOK_COLLECTIONS_PATH, BOOK_LOOKUP_MAX,
 };
 
 use crate::logf;
+use crate::store::image_files;
 
 pub const BOOKS_DIR: &str = "/mnt/us/datapad/books/";
 /// Total store size cap (`/mnt/us` has ~2.3 GB free).
@@ -84,28 +85,6 @@ pub fn image_index(id: &str, rev: &str, src: &str) -> Option<u32> {
         BookFile::Image(k) => Some(k),
         BookFile::Manifest | BookFile::Section(_) => None,
     }
-}
-
-/// Valid `(src, k)` image pairs of a section (foreign srcs are logged and skipped).
-fn section_images(id: &str, rev: &str, sec: &BookSection) -> Vec<(String, u32)> {
-    let mut v: Vec<(String, u32)> = Vec::new();
-    for b in &sec.blocks {
-        if b.kind != BlockKind::Image {
-            continue;
-        }
-        let Some(src) = b.src.as_deref() else {
-            continue;
-        };
-        match image_index(id, rev, src) {
-            Some(k) => {
-                if !v.iter().any(|(_, j)| *j == k) {
-                    v.push((src.to_string(), k));
-                }
-            }
-            None => logf!("book {id}: refusing image src {src:?}"),
-        }
-    }
-    v
 }
 
 /// Safe as a directory name; the exporter's revs are hex, which is narrower.
@@ -227,20 +206,11 @@ impl BookStore {
         (sec.index == n).then_some(sec)
     }
 
-    /// The on-disk images of section `n`, keyed by `src` (raw PGM; same shape as
-    /// `store::load_images`).
-    pub fn load_section_images(&self, id: &str, rev: &str, n: u32) -> HashMap<String, Vec<u8>> {
-        let Some(sec) = self.load_section(id, rev, n) else {
-            return HashMap::new();
-        };
-        section_images(id, rev, &sec)
-            .into_iter()
-            .filter_map(|(src, k)| {
-                let bytes = std::fs::read(self.file_path(id, rev, BookFile::Image(k))).ok()?;
-                ui::parse_pgm(&bytes)?;
-                Some((src, bytes))
-            })
-            .collect()
+    /// The image files of section `sec` of rev `rev`, on disk or not ([`image_files`]).
+    pub fn section_images(&self, id: &str, rev: &str, sec: &BookSection) -> Vec<(String, PathBuf)> {
+        image_files(&format!("book {id}"), &sec.blocks, |src| {
+            image_index(id, rev, src).map(|k| self.file_path(id, rev, BookFile::Image(k)))
+        })
     }
 
     /// `rev` is the book's current, fully fetched rev.
@@ -448,16 +418,14 @@ impl BookStore {
                 all = false;
                 continue;
             };
-            for (src, k) in section_images(id, rev, &sec) {
-                let file = BookFile::Image(k);
-                let path = self.file_path(id, rev, file);
+            for (src, path) in self.section_images(id, rev, &sec) {
                 if path.is_file() {
                     continue;
                 }
                 if stop.load(Ordering::SeqCst) {
                     return false;
                 }
-                let body = match get(&BookPath { id, rev, file }.route()) {
+                let body = match get(&format!("books/{src}")) {
                     Ok(b) if ui::parse_pgm(&b).is_some() => b,
                     Ok(_) => {
                         logf!("books: image {src}: not a PGM");
